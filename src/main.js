@@ -6,6 +6,11 @@ const path = require('node:path');
 const { fileURLToPath } = require('node:url');
 const { app, BrowserWindow, WebContentsView, ipcMain, dialog, clipboard, shell } = require('electron');
 
+const SELFTEST = process.argv.includes('--selftest');
+if (SELFTEST && !process.env.AGY_SELFTEST_REAL_ACCOUNTS) {
+  process.env.AGY_SELFTEST_DEMO_ACCOUNTS = '1';
+}
+
 const status = require('./lib/status');
 const store = require('./lib/store');
 const prompt = require('./lib/prompt');
@@ -239,8 +244,10 @@ function showOffice(bounds) {
   const height = Math.max(0, Math.round(Number(bounds.height) || 0));
   if (width <= 0 || height <= 0) return false;
   const v = ensureOfficeView();
-  if (!mainWin.contentView.children.includes(v)) mainWin.contentView.addChildView(v);
+  const wasAttached = mainWin.contentView.children.includes(v);
+  if (!wasAttached) mainWin.contentView.addChildView(v);
   v.setBounds({ x, y, width, height });
+  if (!wasAttached) resetOfficeViewInput(false);
   const cur = v.webContents.getURL();
   if (!cur || !isOfficeOrigin(cur)) v.webContents.loadURL(office.URL);
   return true;
@@ -254,7 +261,6 @@ function hideOffice() {
   return true;
 }
 
-const SELFTEST = process.argv.includes('--selftest');
 function selftestOutDir() {
   if (process.env.AGY_TEAM_SELFTEST_OUT) return process.env.AGY_TEAM_SELFTEST_OUT;
   const base = app && typeof app.getPath === 'function' ? app.getPath('temp') : os.tmpdir();
@@ -411,6 +417,12 @@ function registerIpc() {
   });
 
   handleIpc('nicks:catalog', () => buildNickCatalogResponse());
+  handleIpc('nicks:refreshQuota', async () => {
+    if (typeof status.refreshModelsLive === 'function') {
+      await status.refreshModelsLive(store.FILES.models).catch(() => {});
+    }
+    return buildNickCatalogResponse();
+  });
   handleIpc('nicks:save', async (_e, nickInput) => {
     if (!nickInput || typeof nickInput !== 'object') throw new Error('Dữ liệu nick không hợp lệ');
     const id = ensureSafeNickId(nickInput);
@@ -473,14 +485,22 @@ function registerIpc() {
   });
   handleIpc('nicks:login', (_e, idOrObj) =>
     withPoolLock(async () => {
-      const nickId = typeof idOrObj === 'string' ? idOrObj : idOrObj && typeof idOrObj.id === 'string' ? idOrObj.id : '';
+      const rawId = typeof idOrObj === 'string' ? idOrObj : idOrObj && typeof idOrObj.id === 'string' ? idOrObj.id : '';
+      const nickId = rawId.trim();
       if (!nickId) throw new Error('Nick ID không hợp lệ');
       const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
       const catalog = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : [];
       let nick = catalog.find((n) => n.id === nickId) || saved.find((n) => n.id === nickId) || null;
       if (!nick && nickId === 'ag-default') nick = { id: 'ag-default', authMode: 'ag-default' };
       if (!nick && nickId === 'codex-default') nick = { id: 'codex-default', authMode: 'codex-default' };
+      if (!nick && /^ag-ck-[a-z0-9_-]{1,34}$/.test(nickId)) {
+        nick = { id: nickId, label: nickId, provider: 'antigravity', authMode: 'ag-profile', builtIn: true };
+      }
       if (!nick) throw new Error('Không tìm thấy hồ sơ nick.');
+      if (nick.authMode === 'ag-profile') {
+        const safeId = ensureSafeNickId(nick);
+        nick = { ...nick, id: safeId, profileDir: createIsolatedNickProfileDir(safeId) };
+      }
       if (nick.authMode === 'byom-chatgpt' && nick.byomAccountId) {
         const conflict = findRunningByomPoolConflict(nick.byomAccountId, null, catalog);
         if (conflict) throw new Error(conflict);
@@ -717,6 +737,32 @@ function registerIpc() {
   handleIpc('acct:loginChatGPT', () => accounts.loginChatGPT());
   handleIpc('acct:loginCodex', () => accounts.loginCodex());
   handleIpc('acct:openAntigravity', () => (typeof accounts.openAgentApp === 'function' ? accounts.openAgentApp() : accounts.openAntigravity()));
+  handleIpc('acct:openCockpit', () => accounts.openCockpitTools());
+  handleIpc('acct:verifyWeb', (_e, idOrObj) =>
+    withPoolLock(async () => {
+      const rawId =
+        typeof idOrObj === 'string'
+          ? idOrObj
+          : idOrObj && typeof idOrObj === 'object' && typeof idOrObj.id === 'string'
+          ? idOrObj.id
+          : '';
+      const nickId = rawId.trim();
+      let nick = null;
+      if (nickId) {
+        const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
+        const catalog = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : [];
+        nick = catalog.find((n) => n && n.id === nickId) || saved.find((n) => n && n.id === nickId) || null;
+        if (!nick && /^ag-ck-[a-z0-9_-]{1,34}$/.test(nickId)) {
+          nick = { id: nickId, label: nickId, provider: 'antigravity', authMode: 'ag-profile', builtIn: true };
+        }
+        if (nick && nick.authMode === 'ag-profile') {
+          const safeId = ensureSafeNickId(nick);
+          nick = { ...nick, id: safeId, profileDir: createIsolatedNickProfileDir(safeId) };
+        }
+      }
+      return accounts.verifyNickWeb(nick);
+    })
+  );
   handleIpc('acct:openAiStudioKeyPage', () => shell.openExternal('https://aistudio.google.com/apikey'));
   handleIpc('acct:chatgptAction', (_e, action, id) =>
     withPoolLock(async () => {
@@ -802,7 +848,7 @@ function createWindow() {
     minWidth: 960,
     minHeight: 600,
     show: true,
-    ...(SELFTEST ? { x: 40, y: 40, skipTaskbar: true } : {}),
+    ...(SELFTEST ? { width: 1360, height: 860, x: 40, y: 40, skipTaskbar: true } : {}),
     backgroundColor: '#0e0f12',
     title: 'AGY Team Console',
     autoHideMenuBar: true,
@@ -818,6 +864,9 @@ function createWindow() {
     e.preventDefault();
   });
   win.on('blur', () => {
+    resetOfficeViewInput(false);
+  });
+  win.on('resize', () => {
     resetOfficeViewInput(false);
   });
   win.on('closed', () => {
@@ -843,6 +892,11 @@ async function runSelftest(win) {
     const steps = [
       ['board', 'window.__ui.setTheme("midnight","blue"); window.__ui.view("board")', 8000],
       ['task', 'window.__ui.openFirstTask()', 2000],
+      [
+        'task-resized',
+        'if (window.__ui && window.__ui.setDrawerSize) window.__ui.setDrawerSize(1120, 740); const agGrid = document.getElementById("d-agents"); if (agGrid) agGrid.scrollIntoView({ block: "nearest" })',
+        1500,
+      ],
       ['accounts', 'window.__ui.view("accounts")', 2500],
       ['theme', 'window.__ui.view("board"); window.__ui.setTheme("forest","violet"); window.__ui.openThemePicker(true)', 1200],
       ['office', 'window.__ui.openThemePicker(false); window.__ui.setTheme("midnight","blue"); window.__ui.view("office")', 8000],
@@ -895,8 +949,59 @@ async function runSelftest(win) {
       const prevClip = clipboard.readText();
       try {
         const e2eJson = await win.webContents.executeJavaScript(`(async () => {
+          window.__ui.view('accounts');
+          await new Promise(r => setTimeout(r, 250));
+          const cockpitCardsCount = document.querySelectorAll('.ck-card').length;
+
           window.__ui.view('board');
           document.getElementById('btn-new').click();
+          await new Promise(r => setTimeout(r, 150));
+
+          const measureTile = () => {
+            const tile = document.querySelector('#d-agents .agent') || document.querySelector('.agent');
+            const drawer = document.getElementById('drawer');
+            const tr = tile ? tile.getBoundingClientRect() : null;
+            const dr = drawer ? drawer.getBoundingClientRect() : null;
+            return {
+              drawerWidth: dr ? Math.round(dr.width) : 0,
+              drawerHeight: dr ? Math.round(dr.height) : 0,
+              tileWidth: tr ? Math.round(tr.width) : 0,
+              tileHeight: tr ? Math.round(tr.height) : 0,
+              isSquare: Boolean(tr && tr.width > 0 && Math.abs(tr.width - tr.height) <= 4),
+            };
+          };
+
+          if (window.__ui && typeof window.__ui.setDrawerSize === 'function') {
+            window.__ui.setDrawerSize(680, 580);
+            await new Promise(r => setTimeout(r, 100));
+          }
+          const before = measureTile();
+
+          let medium = null;
+          if (window.__ui && typeof window.__ui.setDrawerSize === 'function') {
+            window.__ui.setDrawerSize(760, 640);
+            await new Promise(r => setTimeout(r, 100));
+            medium = measureTile();
+          }
+
+          let setDrawerResult = null;
+          if (window.__ui && typeof window.__ui.setDrawerSize === 'function') {
+            setDrawerResult = window.__ui.setDrawerSize(1120, 740);
+            await new Promise(r => setTimeout(r, 100));
+          }
+          const after = measureTile();
+
+          const squareTileInfo = {
+            before,
+            medium,
+            after,
+            setDrawerResult,
+            drawerExpanded: after.drawerWidth > before.drawerWidth,
+            tileAdapted: after.tileWidth !== before.tileWidth || Boolean(medium && medium.tileWidth > before.tileWidth),
+            isSquareBefore: before.isSquare,
+            isSquareAfter: after.isSquare,
+          };
+
           const defaultProj = document.getElementById('d-project').value;
           await window.__ui.copyCurrentPrompt();
           const copyBtnText = document.getElementById('d-copy').textContent;
@@ -908,7 +1013,7 @@ async function runSelftest(win) {
           const mouseLabelAfter = document.getElementById('office-mouse-btn').textContent;
           document.getElementById('office-mouse-btn').click();
           await new Promise(r => setTimeout(r, 150));
-          return { defaultProj, copyBtnText, langAfter, mouseLabelAfter };
+          return { defaultProj, copyBtnText, langAfter, mouseLabelAfter, cockpitCardsCount, squareTileInfo };
         })()`);
         const copiedText = clipboard.readText();
         result.e2e = {
@@ -940,6 +1045,9 @@ async function runSelftest(win) {
 
 if (app && typeof app.whenReady === 'function') {
   app.whenReady().then(() => {
+    if (SELFTEST && !process.env.AGY_SELFTEST_REAL_ACCOUNTS) {
+      process.env.AGY_SELFTEST_DEMO_ACCOUNTS = '1';
+    }
     registerIpc();
     const win = createWindow();
     if (SELFTEST) runSelftest(win);
