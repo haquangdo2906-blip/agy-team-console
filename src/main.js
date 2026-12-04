@@ -118,12 +118,14 @@ function healTaskConversationPath(rawTask) {
     chatMode: 'existing',
   };
 }
-function resetOfficeViewInput(exitLock = true) {
+function resetOfficeViewInput(exitLock = true, clearKeys = true) {
   if (!officeView || !officeView.webContents) return;
   if (typeof officeView.webContents.isDestroyed === 'function' && officeView.webContents.isDestroyed()) return;
   if (!isOfficeOrigin(officeView.webContents.getURL())) return;
   officeView.webContents
-    .executeJavaScript(`window.__agyResetOfficeInput && window.__agyResetOfficeInput({ exitLock: ${Boolean(exitLock)} });`)
+    .executeJavaScript(
+      `window.__agyResetOfficeInput && window.__agyResetOfficeInput({ exitLock: ${Boolean(exitLock)}, clearKeys: ${Boolean(clearKeys)} });`
+    )
     .catch(() => {});
 }
 
@@ -265,7 +267,7 @@ function showOffice(bounds) {
   const wasAttached = mainWin.contentView.children.includes(v);
   if (!wasAttached) mainWin.contentView.addChildView(v);
   v.setBounds({ x, y, width, height });
-  if (!wasAttached) resetOfficeViewInput(false);
+  if (!wasAttached) resetOfficeViewInput(false, false);
   const cur = v.webContents.getURL();
   if (!cur || !isOfficeOrigin(cur)) v.webContents.loadURL(office.URL);
   return true;
@@ -435,11 +437,54 @@ function registerIpc() {
   });
 
   handleIpc('nicks:catalog', () => buildNickCatalogResponse());
-  handleIpc('nicks:refreshQuota', async () => {
-    if (typeof status.refreshModelsLive === 'function') {
-      await status.refreshModelsLive(store.FILES.models).catch(() => {});
+  handleIpc('nicks:refreshQuota', async (_e, idOrObj) => {
+    const rawId =
+      typeof idOrObj === 'string'
+        ? idOrObj
+        : idOrObj && typeof idOrObj === 'object' && typeof idOrObj.id === 'string'
+        ? idOrObj.id
+        : '';
+    const nickId = rawId.trim();
+    let refreshError = null;
+    try {
+      let nick = null;
+      if (nickId) {
+        const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
+        const catalog = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : [];
+        nick = catalog.find((n) => n && n.id === nickId) || saved.find((n) => n && n.id === nickId) || null;
+      }
+      if (nick && nick.authMode === 'ag-adc' && nick.profileDir && nick.gcpProject) {
+        const safeProfileDir =
+          typeof store.verifySafeNickPath === 'function'
+            ? store.verifySafeNickPath(path.resolve(store.DATA_DIR, 'nicks'), nick.profileDir)
+            : nick.profileDir;
+        const qRes = await status.getAgyQuota({
+          CLOUDSDK_CONFIG: safeProfileDir,
+          AGY_ADC_AUTH: 'true',
+          GOOGLE_CLOUD_QUOTA_PROJECT: nick.gcpProject,
+        });
+        if (qRes && qRes.ok === false) {
+          throw new Error(qRes.error || 'Không lấy được hạn mức Google Cloud ADC');
+        }
+      } else if (nick && (nick.authMode === 'codex-default' || nick.authMode === 'codex-home')) {
+        const cxRes = await status.getCodexStatus();
+        if (cxRes && cxRes.ok === false) {
+          throw new Error(cxRes.error || cxRes.login || 'Không kiểm tra được trạng thái Codex');
+        }
+      } else if (typeof status.refreshModelsLive === 'function') {
+        await status.refreshModelsLive(store.FILES.models);
+      }
+    } catch (err) {
+      const rawMsg = (err && err.message) || String(err || 'Lỗi khi làm mới hạn mức');
+      refreshError = typeof status.redactSecrets === 'function' ? status.redactSecrets(rawMsg) : office.redactSecrets(rawMsg);
     }
-    return buildNickCatalogResponse();
+    const catalogRes = await buildNickCatalogResponse();
+    return {
+      ok: !refreshError,
+      refreshError: refreshError || null,
+      refreshedAt: new Date().toISOString(),
+      ...catalogRes,
+    };
   });
   handleIpc('nicks:save', async (_e, nickInput) => {
     if (!nickInput || typeof nickInput !== 'object') throw new Error('Dữ liệu nick không hợp lệ');
@@ -514,8 +559,11 @@ function registerIpc() {
       if (!nick && /^ag-ck-[a-z0-9_-]{1,34}$/.test(nickId)) {
         nick = { id: nickId, label: nickId, provider: 'antigravity', authMode: 'ag-profile', builtIn: true };
       }
+      if (!nick && /^cx-ck-[a-z0-9_-]{1,34}$/.test(nickId)) {
+        nick = { id: nickId, label: nickId, provider: 'codex', authMode: 'codex-home', builtIn: true };
+      }
       if (!nick) throw new Error('Không tìm thấy hồ sơ nick.');
-      if (nick.authMode === 'ag-profile') {
+      if (nick.authMode === 'ag-profile' || nick.authMode === 'codex-home') {
         const safeId = ensureSafeNickId(nick);
         nick = { ...nick, id: safeId, profileDir: createIsolatedNickProfileDir(safeId) };
       }
@@ -596,14 +644,15 @@ function registerIpc() {
     });
     return prompt.buildTaskPrompt(norm, store.FILES.models, nicks);
   });
-  handleIpc('tasks:secondaryAgPrompt', async (_e, rawT) => {
+  handleIpc('tasks:secondaryAgPrompt', async (_e, rawT, targetNickId) => {
     const healed = healTaskConversationPath(rawT || {});
     const norm = store.normalizeTask(healed);
     if (!norm.title) norm.title = norm.goal ? norm.goal.slice(0, 48) : 'Việc mới';
     if (!norm.project) norm.project = defaultAgConversationsDir();
     const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
     const nicks = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : [];
-    return prompt.buildSecondaryAgPrompt(norm, store.FILES.models, nicks);
+    const cleanTargetId = typeof targetNickId === 'string' && targetNickId.trim() ? targetNickId.trim() : null;
+    return prompt.buildSecondaryAgPrompt(norm, store.FILES.models, nicks, cleanTargetId);
   });
   handleIpc('tasks:prepareDispatch', (_e, rawT) =>
     withPoolLock(async () => {
@@ -924,10 +973,10 @@ function createWindow() {
     e.preventDefault();
   });
   win.on('blur', () => {
-    resetOfficeViewInput(false);
+    resetOfficeViewInput(false, true);
   });
   win.on('resize', () => {
-    resetOfficeViewInput(false);
+    resetOfficeViewInput(false, false);
   });
   win.on('closed', () => {
     if (mainWin === win) mainWin = null;

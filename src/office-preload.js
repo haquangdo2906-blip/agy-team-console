@@ -143,33 +143,39 @@ function installOfficeInputGuard(win, initialOptions) {
     if (el.style.userSelect !== 'none') el.style.userSelect = 'none';
   }
 
-  function releaseAllSceneCaptures(specificId) {
+  function releaseScenePointerCapture(pointerId) {
+    if (pointerId === undefined || pointerId === null) return;
     const scene = doc && typeof doc.getElementById === 'function' ? doc.getElementById('scene') : null;
-    const ids = specificId !== undefined ? [specificId, ...activeScenePointerIds] : [...activeScenePointerIds];
-    for (const pid of ids) {
-      if (pid === undefined || pid === null) continue;
-      if (scene && typeof scene.releasePointerCapture === 'function') {
-        try {
-          if (typeof scene.hasPointerCapture !== 'function' || scene.hasPointerCapture(pid)) {
-            scene.releasePointerCapture(pid);
-          }
-        } catch {
-          // Ignore
+    if (scene && typeof scene.releasePointerCapture === 'function') {
+      try {
+        if (typeof scene.hasPointerCapture !== 'function' || scene.hasPointerCapture(pointerId)) {
+          scene.releasePointerCapture(pointerId);
         }
+      } catch {
+        // Ignore
       }
-      activeScenePointerIds.delete(pid);
+    }
+    activeScenePointerIds.delete(pointerId);
+  }
+
+  function releaseAllSceneCaptures() {
+    for (const pid of [...activeScenePointerIds]) {
+      releaseScenePointerCapture(pid);
     }
   }
 
   function resetOfficeInput(resetOpts) {
     const ro = resetOpts && typeof resetOpts === 'object' ? resetOpts : {};
+    const shouldClearKeys = ro.clearKeys !== false;
     releaseAllSceneCaptures();
     const player = getPlayer();
     if (player) {
       player.drag = null;
       player.lockPending = false;
-      if (typeof player.clearKeys === 'function') player.clearKeys();
-      else if (player.keys && typeof player.keys.clear === 'function') player.keys.clear();
+      if (shouldClearKeys) {
+        if (typeof player.clearKeys === 'function') player.clearKeys();
+        else if (player.keys && typeof player.keys.clear === 'function') player.keys.clear();
+      }
       player.escDownAt = 0;
       player.lockOnEscUp = false;
       player.lockAfter = false;
@@ -287,7 +293,8 @@ function installOfficeInputGuard(win, initialOptions) {
   );
 
   const releaseCanvasCapture = (e) => {
-    if (e && isSceneCanvas(e.target) && typeof e.target.releasePointerCapture === 'function' && e.pointerId !== undefined) {
+    if (!e || e.pointerId === undefined || e.pointerId === null) return;
+    if (isSceneCanvas(e.target) && typeof e.target.releasePointerCapture === 'function') {
       try {
         if (typeof e.target.hasPointerCapture !== 'function' || e.target.hasPointerCapture(e.pointerId)) {
           e.target.releasePointerCapture(e.pointerId);
@@ -296,17 +303,19 @@ function installOfficeInputGuard(win, initialOptions) {
         // Ignore
       }
       activeScenePointerIds.delete(e.pointerId);
+      return;
     }
+    releaseScenePointerCapture(e.pointerId);
   };
 
   win.addEventListener(
     'pointerup',
     (e) => {
       releaseCanvasCapture(e);
-      releaseAllSceneCaptures(e && e.pointerId);
       if (!e || !isSceneCanvas(e.target)) {
         if (!doc || !doc.pointerLockElement) {
-          resetOfficeInput({ exitLock: false });
+          const p = getPlayer();
+          if (p) p.drag = null;
         }
         return;
       }
@@ -321,7 +330,7 @@ function installOfficeInputGuard(win, initialOptions) {
           const p = getPlayer();
           if (p) p.drag = null;
         });
-      } else if (e.pointerType && e.pointerType !== 'mouse') {
+      } else if (e.pointerType && e.pointerType !== 'mouse' && activeScenePointerIds.size === 0) {
         Promise.resolve().then(() => {
           const p = getPlayer();
           if (p) p.drag = null;
@@ -335,7 +344,8 @@ function installOfficeInputGuard(win, initialOptions) {
     'mouseup',
     (e) => {
       if ((!e || !isSceneCanvas(e.target)) && (!doc || !doc.pointerLockElement)) {
-        resetOfficeInput({ exitLock: false });
+        const p = getPlayer();
+        if (p) p.drag = null;
       }
     },
     true
@@ -345,7 +355,8 @@ function installOfficeInputGuard(win, initialOptions) {
     'mouseout',
     (e) => {
       if (e && !e.relatedTarget && !e.toElement && (!doc || !doc.pointerLockElement)) {
-        resetOfficeInput({ exitLock: false });
+        const p = getPlayer();
+        if (p) p.drag = null;
       }
     },
     true
@@ -362,9 +373,13 @@ function installOfficeInputGuard(win, initialOptions) {
 
   win.addEventListener(
     'lostpointercapture',
-    () => {
+    (e) => {
+      if (e && e.pointerId !== undefined && e.pointerId !== null) {
+        activeScenePointerIds.delete(e.pointerId);
+      }
       if (!doc || !doc.pointerLockElement) {
-        resetOfficeInput({ exitLock: false });
+        const p = getPlayer();
+        if (p) p.drag = null;
       }
     },
     true
@@ -375,7 +390,8 @@ function installOfficeInputGuard(win, initialOptions) {
       'pointerleave',
       () => {
         if (!doc.pointerLockElement) {
-          resetOfficeInput({ exitLock: false });
+          const p = getPlayer();
+          if (p) p.drag = null;
         }
       },
       true
@@ -386,7 +402,7 @@ function installOfficeInputGuard(win, initialOptions) {
         if (isSceneCanvas(e.target)) {
           e.preventDefault();
         } else {
-          resetOfficeInput({ exitLock: false });
+          resetOfficeInput({ exitLock: false, clearKeys: false });
         }
       },
       true
@@ -515,12 +531,13 @@ function installOfficeInputGuard(win, initialOptions) {
   );
 
   win.addEventListener('blur', () => resetOfficeInput({ exitLock: false }), true);
-  win.addEventListener('resize', () => resetOfficeInput({ exitLock: false }), true);
+  win.addEventListener('resize', () => resetOfficeInput({ exitLock: false, clearKeys: false }), true);
   win.addEventListener(
     'focus',
     () => {
       if (!doc || !doc.pointerLockElement) {
-        resetOfficeInput({ exitLock: false });
+        const p = getPlayer();
+        if (p) p.drag = null;
       }
     },
     true
