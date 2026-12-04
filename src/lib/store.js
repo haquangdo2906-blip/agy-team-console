@@ -311,6 +311,12 @@ function inferNickProvider(nick, authMode) {
   return 'antigravity';
 }
 
+function sanitizeEmail(raw) {
+  if (raw == null) return null;
+  const cleaned = String(raw).trim().replace(/[\r\n\t<>'"`\\]/g, '');
+  return cleaned ? cleaned : null;
+}
+
 function normalizeNick(nick, { allowAutoId = true } = {}) {
   const src = nick && typeof nick === 'object' ? nick : {};
   let id = src.id != null ? String(src.id).trim().toLowerCase() : '';
@@ -371,7 +377,7 @@ function normalizeNick(nick, { allowAutoId = true } = {}) {
     byomProviderId,
     gcpProject: src.gcpProject != null && String(src.gcpProject).trim() !== '' ? String(src.gcpProject).trim() : null,
     modelIds,
-    email: src.email != null && String(src.email).trim() !== '' ? String(src.email).trim() : null,
+    email: sanitizeEmail(src.email),
     createdAt: src.createdAt || now,
     updatedAt: now,
   };
@@ -454,12 +460,20 @@ function availableNickModels(catalogNicks) {
       ? catalogNicks
       : [];
   return list
-    .filter((n) => Boolean(n && n.loggedIn && n.canPin))
+    .filter((n) => Boolean(n && n.loggedIn && n.canPin && n.readyState !== 'needs_verification' && n.readyState !== 'exhausted'))
     .map((n) => {
       const baseModels = Array.isArray(n.models) ? n.models : Array.isArray(n.availableModels) ? n.availableModels : [];
       const filtered = filterQuotaAvailableModels(baseModels);
+      const readyState = n.readyState || (filtered.length > 0 || baseModels.length === 0 ? 'ready' : 'exhausted');
+      const isReady = n.isReady !== undefined ? Boolean(n.isReady) : Boolean(readyState === 'ready' && n.loggedIn && n.canPin);
       return {
         ...n,
+        email: sanitizeEmail(n.email),
+        planTier: n.planTier || null,
+        readyState,
+        isReady,
+        isCurrent: Boolean(n.isCurrent),
+        quotaGrid: Array.isArray(n.quotaGrid) ? n.quotaGrid : null,
         models: filtered,
         availableModels: filtered,
       };
@@ -596,7 +610,10 @@ function validateTask(t, availableIds = null, nickCatalog = null) {
       if (nick.authMode === 'byom-chatgpt') {
         byomPoolAccounts.add(nick.byomAccountId || nick.id);
       }
-      if (!nick.loggedIn) {
+      if (nick.readyState === 'needs_verification') {
+        errors.push(`Agent ${i + 1}: nick "${nick.email || nick.label}" cần xác minh web trước khi dùng.`);
+        if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
+      } else if (!nick.loggedIn) {
         errors.push(`Agent ${i + 1}: nick "${nick.label}" chưa đăng nhập.`);
         if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
       } else if (!nick.canPin) {
@@ -666,6 +683,7 @@ module.exports = {
   availableModels,
   verifySafeNickPath,
   nickProfileDir,
+  normalizeNick,
   loadNicks,
   saveNicks,
   upsertNick,

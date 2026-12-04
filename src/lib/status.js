@@ -533,6 +533,737 @@ const DEFAULT_AG_MODELS = [
   { id: 'gemini-4-carbon-high', displayName: 'Gemini 4 Carbon (High)', provider: 'gemini' },
 ];
 
+const DEFAULT_AG_COCKPIT_MODELS = [
+  ...DEFAULT_AG_MODELS,
+  { id: 'gemini-3-flash', displayName: 'Gemini 3 Flash', provider: 'gemini' },
+  { id: 'claude-opus-5-5-high', displayName: 'Claude Opus 5.5 (High)', provider: 'claude' },
+  { id: 'claude-sonnet-5-5-high', displayName: 'Claude Sonnet 5.5 (High)', provider: 'claude' },
+];
+
+const VERIFY_GOOGLE_URL = 'https://accounts.google.com/AccountChooser';
+
+const COCKPIT_BUCKET_METRICS = new Set([
+  'gemini-5h',
+  'gemini-weekly',
+  '3p-5h',
+  '3p-weekly',
+  'claude-5h',
+  'claude-weekly',
+]);
+
+let cachedDatabaseSync = undefined;
+function getSqliteDatabaseSync() {
+  if (cachedDatabaseSync !== undefined) return cachedDatabaseSync;
+  try {
+    const mod = require('node:sqlite');
+    cachedDatabaseSync = mod && typeof mod.DatabaseSync === 'function' ? mod.DatabaseSync : null;
+  } catch {
+    cachedDatabaseSync = null;
+  }
+  return cachedDatabaseSync;
+}
+
+function withReadOnlySqlite(dbPath, fn) {
+  if (!dbPath || typeof dbPath !== 'string' || !fs.existsSync(dbPath)) return null;
+  const DatabaseSync = getSqliteDatabaseSync();
+  if (!DatabaseSync) return null;
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    return fn(db);
+  } catch {
+    return null;
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
+
+function toIsoTimestamp(raw) {
+  if (raw == null || raw === '') return null;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    const ms = raw >= 1e11 ? raw : raw * 1000;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  const str = String(raw).trim();
+  if (!str) return null;
+  if (/^\d+(?:\.\d+)?$/.test(str)) {
+    const num = Number(str);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    const ms = num >= 1e11 ? num : num * 1000;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  const d = new Date(str);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+function parsePctValue(raw) {
+  if (raw == null || raw === '') return null;
+  const n = typeof raw === 'number' ? raw : parseFloat(String(raw).replace('%', ''));
+  if (!Number.isFinite(n)) return null;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+function normalizePlanTier(raw, fallback = null) {
+  if (raw == null) return fallback;
+  const s = String(raw).trim();
+  if (!s) return fallback;
+  if (/ultra/i.test(s)) return 'ULTRA';
+  if (/plus/i.test(s)) return 'PLUS';
+  if (/enterprise/i.test(s)) return 'ENTERPRISE';
+  if (/team/i.test(s)) return 'TEAM';
+  if (/pro|standard-tier/i.test(s)) return 'PRO';
+  if (/free/i.test(s)) return 'FREE';
+  if (/^api$/i.test(s)) return 'API';
+  return s.toUpperCase();
+}
+
+/**
+ * Read-only metadata reader for Electron `state.vscdb`.
+ * Extracts ONLY `email`, `name`, and subscription tier from `antigravityAuthStatus`.
+ * Strictly ignores `apiKey`, `oauthToken`, and all credential fields.
+ */
+function readVscdbAccountMeta(vscdbFile) {
+  if (!vscdbFile || typeof vscdbFile !== 'string') return null;
+  const target = fs.existsSync(vscdbFile) ? vscdbFile : vscdbPath(vscdbFile);
+  return withReadOnlySqlite(target, (db) => {
+    const row = db.prepare("SELECT value FROM ItemTable WHERE key = 'antigravityAuthStatus'").get();
+    if (!row || row.value == null) return null;
+    const rawText = Buffer.isBuffer(row.value) ? row.value.toString('utf8') : String(row.value);
+    const parsed = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const email = typeof parsed.email === 'string' && parsed.email.trim() ? parsed.email.trim() : null;
+    const name = typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.trim() : null;
+    const protoB64 = typeof parsed.userStatusProtoBinaryBase64 === 'string' ? parsed.userStatusProtoBinaryBase64 : '';
+    let planTier = null;
+    if (protoB64) {
+      const protoLatin1 = Buffer.from(protoB64, 'base64').toString('latin1');
+      if (/g1-ultra-tier|google ai ultra/i.test(protoLatin1)) planTier = 'ULTRA';
+      else if (/g1-pro-tier|google ai pro|standard-tier/i.test(protoLatin1)) planTier = 'PRO';
+      else if (/free-tier/i.test(protoLatin1)) planTier = 'FREE';
+    }
+    if (!email && !name && !planTier) return null;
+    return { email, name, planTier };
+  });
+}
+
+function canonicalizeCockpitModelMetric(metric) {
+  const raw = String(metric || '').trim().toLowerCase();
+  if (!raw || COCKPIT_BUCKET_METRICS.has(raw)) return '';
+  if (/-tiered\b/.test(raw)) return '';
+  return raw
+    .replace(/\((low|medium|high|xhigh)\)/g, '$1')
+    .replace(/^claude-(opus|sonnet)-(\d+)\.(\d+)/, 'claude-$1-$2-$3');
+}
+
+function buildAgQuotaGridCells({ g5Pct, g5Iso, gwPct, gwIso, c5Pct, c5Iso, cwPct, cwIso }) {
+  const claudeBlocked = Boolean(cwPct !== null && cwPct <= 0 && !c5Iso);
+  return [
+    { key: 'gemini-5h', label: 'Gemini · 5h', pct: g5Pct, resetAt: g5Iso, blockedByWeekly: false, note: null },
+    { key: 'gemini-weekly', label: 'Gemini · Weekly', pct: gwPct, resetAt: gwIso, blockedByWeekly: false, note: null },
+    {
+      key: 'claude-5h',
+      label: 'Claude · 5h',
+      pct: claudeBlocked ? null : c5Pct,
+      resetAt: c5Iso,
+      blockedByWeekly: claudeBlocked,
+      note: claudeBlocked ? 'Đã đạt giới hạn tuần' : null,
+    },
+    { key: 'claude-weekly', label: 'Claude · Weekly', pct: cwPct, resetAt: cwIso, blockedByWeekly: false, note: null },
+  ];
+}
+
+function buildAgQuotaGridFromModels(nativeAgModels) {
+  if (!Array.isArray(nativeAgModels) || !nativeAgModels.length) return null;
+  const gemModel =
+    nativeAgModels.find((m) => /gemini/i.test(m.id) && (m.quotaPercent !== null || m.weeklyPercent !== null)) ||
+    nativeAgModels.find((m) => /gemini/i.test(m.id)) ||
+    null;
+  const claudeModel =
+    nativeAgModels.find((m) => /claude|opus|sonnet/i.test(m.id) && (m.quotaPercent !== null || m.weeklyPercent !== null)) ||
+    nativeAgModels.find((m) => /claude|opus|sonnet/i.test(m.id)) ||
+    null;
+  const hasAnyQuota =
+    Boolean(gemModel && (gemModel.quotaPercent !== null || gemModel.weeklyPercent !== null)) ||
+    Boolean(claudeModel && (claudeModel.quotaPercent !== null || claudeModel.weeklyPercent !== null));
+  if (!hasAnyQuota) return null;
+
+  return buildAgQuotaGridCells({
+    g5Pct: gemModel && gemModel.quotaPercent !== null ? Math.round(gemModel.quotaPercent) : null,
+    g5Iso: (gemModel && gemModel.quotaResets) || null,
+    gwPct: gemModel && gemModel.weeklyPercent != null ? Math.round(gemModel.weeklyPercent) : null,
+    gwIso: (gemModel && gemModel.weeklyResets) || null,
+    c5Pct: claudeModel && claudeModel.quotaPercent !== null ? Math.round(claudeModel.quotaPercent) : null,
+    c5Iso: (claudeModel && claudeModel.quotaResets) || null,
+    cwPct: claudeModel && claudeModel.weeklyPercent != null ? Math.round(claudeModel.weeklyPercent) : null,
+    cwIso: (claudeModel && claudeModel.weeklyResets) || null,
+  });
+}
+
+function buildDemoCockpitOverview() {
+  const now = Date.now();
+  const isoInHours = (h) => new Date(now + Math.round(h * 3600 * 1000)).toISOString();
+  const isoAgoMin = (m) => new Date(now - Math.round(m * 60 * 1000)).toISOString();
+
+  const alphaG5Iso = isoInHours(3.5);
+  const alphaGwIso = isoInHours(24 * 5 + 6);
+  const alphaCwIso = isoInHours(24 * 4 + 12);
+
+  const betaG5Iso = isoInHours(4.2);
+  const betaGwIso = isoInHours(24 * 5 + 14);
+  const betaC5Iso = isoInHours(4.8);
+  const betaCwIso = isoInHours(24 * 3 + 8);
+
+  const cxShortIso = isoInHours(2.5);
+  const cxWeeklyIso = isoInHours(24 * 4 + 18);
+
+  return {
+    installed: true,
+    demo: true,
+    cockpitDir: null,
+    antigravity: {
+      currentId: 'demo-ag-alpha',
+      accounts: [
+        {
+          accountId: 'demo-ag-alpha',
+          email: 'team.alpha@example.com',
+          name: 'Team Alpha',
+          planTier: 'ULTRA',
+          isCurrent: true,
+          readyState: 'ready',
+          lastSwitchedAt: isoAgoMin(25),
+          lastRefreshedAt: isoAgoMin(2),
+          buckets: {
+            g5Pct: 82,
+            g5Iso: alphaG5Iso,
+            gwPct: 89,
+            gwIso: alphaGwIso,
+            c5Pct: null,
+            c5Iso: null,
+            cwPct: 0,
+            cwIso: alphaCwIso,
+            claudeBlocked: true,
+          },
+          quotaGrid: buildAgQuotaGridCells({
+            g5Pct: 82,
+            g5Iso: alphaG5Iso,
+            gwPct: 89,
+            gwIso: alphaGwIso,
+            c5Pct: 100,
+            c5Iso: null,
+            cwPct: 0,
+            cwIso: alphaCwIso,
+          }),
+          modelQuotas: new Map([
+            ['gemini-4-hydrogen-high', { id: 'gemini-4-hydrogen-high', displayName: 'Gemini 4 Hydrogen (High)', pct: 82, resetAt: alphaG5Iso }],
+            ['gemini-4-neon-high', { id: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)', pct: 82, resetAt: alphaG5Iso }],
+            ['gemini-4-carbon-high', { id: 'gemini-4-carbon-high', displayName: 'Gemini 4 Carbon (High)', pct: 82, resetAt: alphaG5Iso }],
+            ['gemini-3-flash', { id: 'gemini-3-flash', displayName: 'Gemini 3 Flash', pct: 82, resetAt: alphaG5Iso }],
+            ['claude-opus-5-5-high', { id: 'claude-opus-5-5-high', displayName: 'Claude Opus 5.5 (High)', pct: 0, resetAt: null }],
+            ['claude-sonnet-5-5-high', { id: 'claude-sonnet-5-5-high', displayName: 'Claude Sonnet 5.5 (High)', pct: 0, resetAt: null }],
+          ]),
+        },
+        {
+          accountId: 'demo-ag-beta',
+          email: 'team.beta@example.com',
+          name: 'Team Beta',
+          planTier: 'ULTRA',
+          isCurrent: false,
+          readyState: 'ready',
+          lastSwitchedAt: isoAgoMin(180),
+          lastRefreshedAt: isoAgoMin(2),
+          buckets: {
+            g5Pct: 76,
+            g5Iso: betaG5Iso,
+            gwPct: 88,
+            gwIso: betaGwIso,
+            c5Pct: 100,
+            c5Iso: betaC5Iso,
+            cwPct: 4,
+            cwIso: betaCwIso,
+            claudeBlocked: false,
+          },
+          quotaGrid: buildAgQuotaGridCells({
+            g5Pct: 76,
+            g5Iso: betaG5Iso,
+            gwPct: 88,
+            gwIso: betaGwIso,
+            c5Pct: 100,
+            c5Iso: betaC5Iso,
+            cwPct: 4,
+            cwIso: betaCwIso,
+          }),
+          modelQuotas: new Map([
+            ['gemini-4-hydrogen-high', { id: 'gemini-4-hydrogen-high', displayName: 'Gemini 4 Hydrogen (High)', pct: 76, resetAt: betaG5Iso }],
+            ['gemini-4-neon-high', { id: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)', pct: 76, resetAt: betaG5Iso }],
+            ['gemini-4-carbon-high', { id: 'gemini-4-carbon-high', displayName: 'Gemini 4 Carbon (High)', pct: 76, resetAt: betaG5Iso }],
+            ['gemini-3-flash', { id: 'gemini-3-flash', displayName: 'Gemini 3 Flash', pct: 76, resetAt: betaG5Iso }],
+            ['claude-opus-5-5-high', { id: 'claude-opus-5-5-high', displayName: 'Claude Opus 5.5 (High)', pct: 100, resetAt: betaC5Iso }],
+            ['claude-sonnet-5-5-high', { id: 'claude-sonnet-5-5-high', displayName: 'Claude Sonnet 5.5 (High)', pct: 100, resetAt: betaC5Iso }],
+          ]),
+        },
+        {
+          accountId: 'demo-ag-free',
+          email: 'verify.free@example.com',
+          name: 'Verify Free',
+          planTier: 'FREE',
+          isCurrent: false,
+          readyState: 'needs_verification',
+          lastSwitchedAt: isoAgoMin(1440),
+          lastRefreshedAt: null,
+          buckets: null,
+          quotaGrid: null,
+          modelQuotas: new Map(),
+        },
+      ],
+    },
+    codex: {
+      currentId: 'demo-cx-plus',
+      accounts: [
+        {
+          accountId: 'demo-cx-plus',
+          email: 'codex.plus@example.com',
+          name: 'Codex Plus',
+          planTier: 'PLUS',
+          isCurrent: true,
+          readyState: 'ready',
+          lastSwitchedAt: isoAgoMin(45),
+          lastRefreshedAt: isoAgoMin(3),
+          shortPct: 64,
+          shortResetAt: cxShortIso,
+          weeklyPct: 72,
+          weeklyResetAt: cxWeeklyIso,
+          quotaGrid: [
+            { key: 'codex-5h', label: 'Codex · 5h', pct: 64, resetAt: cxShortIso, blockedByWeekly: false, note: null },
+            { key: 'codex-weekly', label: 'Codex · Weekly', pct: 72, resetAt: cxWeeklyIso, blockedByWeekly: false, note: null },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+function readIndexCurrentId(db) {
+  try {
+    const idxRow = db.prepare('SELECT state FROM account_index_state LIMIT 1').get();
+    if (!idxRow || !idxRow.state) return null;
+    const obj = JSON.parse(String(idxRow.state));
+    return obj && typeof obj.current_id === 'string' && obj.current_id.trim() ? obj.current_id.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function readAccountSummaries(db) {
+  try {
+    const rows = db
+      .prepare(
+        'SELECT position, account_id, email, name, created_at, last_used, plan_type, subscription_active_until FROM summaries ORDER BY position ASC'
+      )
+      .all();
+    const seen = new Set();
+    const out = [];
+    for (const r of rows) {
+      if (!r || !r.account_id) continue;
+      const aid = String(r.account_id).trim();
+      if (!aid || seen.has(aid)) continue;
+      seen.add(aid);
+      out.push({
+        position: typeof r.position === 'number' ? r.position : out.length,
+        accountId: aid,
+        email: r.email != null && String(r.email).trim() ? String(r.email).trim() : null,
+        name: r.name != null && String(r.name).trim() ? String(r.name).trim() : null,
+        createdAt: r.created_at,
+        lastUsed: r.last_used,
+        planType: r.plan_type != null && String(r.plan_type).trim() ? String(r.plan_type).trim() : null,
+        subscriptionActiveUntil: r.subscription_active_until || null,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Read-only Cockpit Tools SQLite reader (`~/.cockpit_tools` or `options.cockpitDir` / `AGY_COCKPIT_DIR`).
+ * Never touches `secure-account-storage.key` or `accounts/*.json`.
+ */
+function readCockpitOverview(options = {}) {
+  const hasExplicitDir = Boolean(options && Object.prototype.hasOwnProperty.call(options, 'cockpitDir') && options.cockpitDir !== undefined);
+  if (!hasExplicitDir && process.env.AGY_SELFTEST_DEMO_ACCOUNTS === '1') {
+    return buildDemoCockpitOverview();
+  }
+  const cockpitDir = hasExplicitDir
+    ? options.cockpitDir
+    : process.env.AGY_COCKPIT_DIR !== undefined
+    ? process.env.AGY_COCKPIT_DIR
+    : path.join(os.homedir(), '.cockpit_tools');
+
+  if (!cockpitDir || typeof cockpitDir !== 'string' || !fs.existsSync(cockpitDir)) {
+    return {
+      installed: false,
+      demo: false,
+      cockpitDir: cockpitDir || null,
+      antigravity: { currentId: null, accounts: [] },
+      codex: { currentId: null, accounts: [] },
+    };
+  }
+
+  const agDbPath = path.join(cockpitDir, 'antigravity_accounts.sqlite');
+  const agQuotaDbPath = path.join(cockpitDir, 'platform-quota-history-v1.sqlite');
+  const cxDbPath = path.join(cockpitDir, 'codex_accounts.sqlite');
+  const cxQuotaDbPath = path.join(cockpitDir, 'codex-quota-history-v1.sqlite');
+
+  const agBase = withReadOnlySqlite(agDbPath, (db) => ({
+    currentId: readIndexCurrentId(db),
+    summaries: readAccountSummaries(db),
+  }));
+
+  const agObsByAccount = new Map();
+  if (agBase && agBase.summaries.length > 0) {
+    withReadOnlySqlite(agQuotaDbPath, (db) => {
+      const cols = new Set(
+        db
+          .prepare('PRAGMA table_info(quota_observations)')
+          .all()
+          .map((c) => c && c.name)
+      );
+      if (!cols.has('account_id') || !cols.has('metric')) return;
+      const selectLabel = cols.has('label') ? 'label' : "'' AS label";
+      const selectReset = cols.has('reset_at') ? 'reset_at' : 'NULL AS reset_at';
+      const stmt = db.prepare(
+        `SELECT metric, ${selectLabel}, observed_at, remaining, ${selectReset}
+         FROM (
+           SELECT metric, ${selectLabel}, observed_at, remaining, ${selectReset},
+                  ROW_NUMBER() OVER (PARTITION BY metric ORDER BY observed_at DESC) AS rn
+           FROM quota_observations
+           WHERE account_id = ?
+         )
+         WHERE rn = 1`
+      );
+      for (const s of agBase.summaries) {
+        const rows = stmt.all(s.accountId);
+        agObsByAccount.set(s.accountId, Array.isArray(rows) ? rows : []);
+      }
+    });
+  }
+
+  const agAccounts = [];
+  if (agBase && agBase.summaries.length > 0) {
+    for (const row of agBase.summaries) {
+      const obsRows = agObsByAccount.get(row.accountId) || [];
+      const latestByMetric = new Map();
+      const modelQuotas = new Map();
+      let maxObservedAt = null;
+
+      for (const obs of obsRows) {
+        if (!obs || !obs.metric) continue;
+        const rawMetric = String(obs.metric).trim();
+        const metricKey = rawMetric.toLowerCase();
+        latestByMetric.set(metricKey, obs);
+        if (obs.observed_at != null) {
+          const tsNum = typeof obs.observed_at === 'number' ? obs.observed_at : Date.parse(String(obs.observed_at));
+          if (Number.isFinite(tsNum) && (maxObservedAt === null || tsNum > maxObservedAt)) {
+            maxObservedAt = tsNum;
+          }
+        }
+        const canonicalModelId = canonicalizeCockpitModelMetric(metricKey);
+        if (canonicalModelId) {
+          const isExactCanonical = canonicalModelId === metricKey;
+          const existing = modelQuotas.get(canonicalModelId);
+          if (!existing || isExactCanonical) {
+            modelQuotas.set(canonicalModelId, {
+              id: canonicalModelId,
+              displayName: obs.label && String(obs.label).trim() ? String(obs.label).trim() : canonicalModelId,
+              pct: parsePctValue(obs.remaining),
+              resetAt: toIsoTimestamp(obs.reset_at),
+            });
+          }
+        }
+      }
+
+      const g5 = latestByMetric.get('gemini-5h') || null;
+      const gw = latestByMetric.get('gemini-weekly') || null;
+      const c5 = latestByMetric.get('3p-5h') || latestByMetric.get('claude-5h') || null;
+      const cw = latestByMetric.get('3p-weekly') || latestByMetric.get('claude-weekly') || null;
+
+      const lastSwitchedAt = toIsoTimestamp(row.lastUsed || row.createdAt);
+      const lastRefreshedAt = maxObservedAt !== null ? toIsoTimestamp(maxObservedAt) : null;
+      const isCurrent = Boolean(agBase.currentId && row.accountId === agBase.currentId);
+
+      if (!g5 && !gw) {
+        agAccounts.push({
+          accountId: row.accountId,
+          email: row.email,
+          name: row.name,
+          planTier: normalizePlanTier(row.planType, 'FREE'),
+          isCurrent,
+          readyState: 'needs_verification',
+          lastSwitchedAt,
+          lastRefreshedAt,
+          buckets: null,
+          quotaGrid: null,
+          modelQuotas: new Map(),
+        });
+      } else {
+        const g5Pct = g5 ? parsePctValue(g5.remaining) : null;
+        const g5Iso = g5 ? toIsoTimestamp(g5.reset_at) : null;
+        const gwPct = gw ? parsePctValue(gw.remaining) : null;
+        const gwIso = gw ? toIsoTimestamp(gw.reset_at) : null;
+        const c5Pct = c5 ? parsePctValue(c5.remaining) : null;
+        const c5Iso = c5 ? toIsoTimestamp(c5.reset_at) : null;
+        const cwPct = cw ? parsePctValue(cw.remaining) : null;
+        const cwIso = cw ? toIsoTimestamp(cw.reset_at) : null;
+
+        const has3pWeeklyOrWeekly = Boolean(cw || gw);
+        const planTier = row.planType ? normalizePlanTier(row.planType) : has3pWeeklyOrWeekly ? 'ULTRA' : 'PRO';
+        const claudeBlocked = Boolean(cwPct !== null && cwPct <= 0 && !c5Iso);
+        const quotaGrid = buildAgQuotaGridCells({ g5Pct, g5Iso, gwPct, gwIso, c5Pct, c5Iso, cwPct, cwIso });
+
+        const geminiHasQuota = Boolean((g5 || gw) && (g5Pct === null || g5Pct > 0) && (gwPct === null || gwPct > 0));
+        const claudeHasQuota = Boolean(!claudeBlocked && (c5 || cw) && (c5Pct === null || c5Pct > 0) && (cwPct === null || cwPct > 0));
+        const readyState = geminiHasQuota || claudeHasQuota ? 'ready' : 'exhausted';
+
+        agAccounts.push({
+          accountId: row.accountId,
+          email: row.email,
+          name: row.name,
+          planTier,
+          isCurrent,
+          readyState,
+          lastSwitchedAt,
+          lastRefreshedAt,
+          buckets: {
+            g5Pct,
+            g5Iso,
+            gwPct,
+            gwIso,
+            c5Pct: claudeBlocked ? null : c5Pct,
+            c5Iso,
+            cwPct,
+            cwIso,
+            claudeBlocked,
+          },
+          quotaGrid,
+          modelQuotas,
+        });
+      }
+    }
+  }
+
+  const cxBase = withReadOnlySqlite(cxDbPath, (db) => ({
+    currentId: readIndexCurrentId(db),
+    summaries: readAccountSummaries(db),
+  }));
+
+  const cxSampleByAccount = new Map();
+  if (cxBase && cxBase.summaries.length > 0) {
+    withReadOnlySqlite(cxQuotaDbPath, (db) => {
+      const stmt = db.prepare(
+        'SELECT short_remaining, weekly_remaining, observed_at FROM quota_samples WHERE account_id = ? ORDER BY observed_at DESC LIMIT 1'
+      );
+      for (const s of cxBase.summaries) {
+        const sample = stmt.get(s.accountId);
+        if (sample) cxSampleByAccount.set(s.accountId, sample);
+      }
+    });
+  }
+
+  const cxAccounts = [];
+  if (cxBase && cxBase.summaries.length > 0) {
+    for (const row of cxBase.summaries) {
+      const sample = cxSampleByAccount.get(row.accountId) || null;
+      const shortPct = sample ? parsePctValue(sample.short_remaining) : null;
+      const weeklyPct = sample ? parsePctValue(sample.weekly_remaining) : null;
+      const lastSwitchedAt = toIsoTimestamp(row.lastUsed || row.createdAt);
+      const lastRefreshedAt = sample ? toIsoTimestamp(sample.observed_at) : null;
+      const isCurrent = cxBase.currentId ? row.accountId === cxBase.currentId : row.position === 0;
+      const planTier = normalizePlanTier(row.planType, 'PLUS');
+      const hasGrid = shortPct !== null || weeklyPct !== null;
+      const quotaGrid = hasGrid
+        ? [
+            { key: 'codex-5h', label: 'Codex · 5h', pct: shortPct, resetAt: null, blockedByWeekly: false, note: null },
+            { key: 'codex-weekly', label: 'Codex · Weekly', pct: weeklyPct, resetAt: null, blockedByWeekly: false, note: null },
+          ]
+        : null;
+      const readyState =
+        hasGrid && (shortPct !== null && shortPct <= 0 || weeklyPct !== null && weeklyPct <= 0) ? 'exhausted' : 'ready';
+
+      cxAccounts.push({
+        accountId: row.accountId,
+        email: row.email,
+        name: row.name,
+        planTier,
+        isCurrent,
+        readyState,
+        lastSwitchedAt,
+        lastRefreshedAt,
+        shortPct,
+        shortResetAt: null,
+        weeklyPct,
+        weeklyResetAt: null,
+        quotaGrid,
+      });
+    }
+  }
+
+  const installed = Boolean((agBase && agBase.summaries.length > 0) || (cxBase && cxBase.summaries.length > 0) || fs.existsSync(agDbPath) || fs.existsSync(cxDbPath));
+  return {
+    installed,
+    demo: false,
+    cockpitDir,
+    antigravity: {
+      currentId: (agBase && agBase.currentId) || null,
+      accounts: agAccounts,
+    },
+    codex: {
+      currentId: (cxBase && cxBase.currentId) || null,
+      accounts: cxAccounts,
+    },
+  };
+}
+
+function buildCockpitAccountModels(cockpitAcc, baseNativeModels = []) {
+  if (!cockpitAcc || cockpitAcc.readyState === 'needs_verification') return [];
+  const buckets = cockpitAcc.buckets || {};
+  const modelQuotas = cockpitAcc.modelQuotas instanceof Map ? cockpitAcc.modelQuotas : new Map();
+
+  const mergedSeeds = [];
+  const seenIds = new Set();
+  for (const m of Array.isArray(baseNativeModels) ? baseNativeModels : []) {
+    if (!m || !m.id) continue;
+    const key = String(m.id).toLowerCase();
+    if (seenIds.has(key)) continue;
+    seenIds.add(key);
+    mergedSeeds.push({ id: m.id, displayName: m.displayName || m.id, provider: m.provider || store.providerOf(m.id) });
+  }
+  for (const [id, obs] of modelQuotas.entries()) {
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+    mergedSeeds.push({ id: obs.id || id, displayName: obs.displayName || id, provider: store.providerOf(id) });
+  }
+  if (!mergedSeeds.length) {
+    for (const def of DEFAULT_AG_COCKPIT_MODELS) {
+      const key = def.id.toLowerCase();
+      if (seenIds.has(key)) continue;
+      seenIds.add(key);
+      mergedSeeds.push({ id: def.id, displayName: def.displayName, provider: def.provider });
+    }
+  }
+
+  return mergedSeeds.map((seed) => {
+    const key = String(seed.id).toLowerCase();
+    const obs = modelQuotas.get(key) || null;
+    const isClaude = /claude|opus|sonnet/i.test(seed.id);
+    const isGemini = /gemini/i.test(seed.id);
+
+    let fiveHrPct = obs && obs.pct !== null ? obs.pct : null;
+    let fiveHrReset = (obs && obs.resetAt) || null;
+    let weeklyPct = null;
+    let weeklyReset = null;
+
+    if (isClaude) {
+      if (buckets.claudeBlocked) {
+        fiveHrPct = 0;
+        fiveHrReset = null;
+      } else {
+        if (fiveHrPct === null && buckets.c5Pct != null) fiveHrPct = buckets.c5Pct;
+        if (!fiveHrReset && buckets.c5Iso) fiveHrReset = buckets.c5Iso;
+      }
+      if (buckets.cwPct != null) weeklyPct = buckets.cwPct;
+      if (buckets.cwIso) weeklyReset = buckets.cwIso;
+    } else if (isGemini) {
+      if (fiveHrPct === null && buckets.g5Pct != null) fiveHrPct = buckets.g5Pct;
+      if (!fiveHrReset && buckets.g5Iso) fiveHrReset = buckets.g5Iso;
+      if (buckets.gwPct != null) weeklyPct = buckets.gwPct;
+      if (buckets.gwIso) weeklyReset = buckets.gwIso;
+    }
+
+    return normalizeCatalogModel({
+      id: seed.id,
+      displayName: seed.displayName,
+      provider: seed.provider,
+      quotaRemaining: fiveHrPct !== null ? `${fiveHrPct}%` : null,
+      quotaResets: fiveHrReset,
+      weeklyRemaining: weeklyPct !== null ? `${weeklyPct}%` : null,
+      weeklyResets: weeklyReset,
+    });
+  });
+}
+
+function finalizeCatalogNick(rawNick) {
+  const models = Array.isArray(rawNick.models) ? rawNick.models : [];
+  const availableModels = Array.isArray(rawNick.availableModels) ? rawNick.availableModels : [];
+  const canPin = Boolean(rawNick.canPin);
+  const loggedIn = Boolean(rawNick.loggedIn);
+
+  let readyState = rawNick.readyState || null;
+  if (!readyState) {
+    if (!loggedIn) {
+      readyState = 'offline';
+    } else if (models.length > 0 && availableModels.length === 0 && canPin) {
+      readyState = 'exhausted';
+    } else if (canPin) {
+      readyState = 'ready';
+    } else {
+      readyState = 'offline';
+    }
+  }
+
+  const isReady = Boolean(readyState === 'ready' && canPin && loggedIn);
+  const verifyUrl = readyState === 'needs_verification' ? VERIFY_GOOGLE_URL : null;
+  const quotaGrid = Array.isArray(rawNick.quotaGrid) ? rawNick.quotaGrid : null;
+
+  let totalQuotaScore = -1;
+  if (isReady) {
+    if (quotaGrid && quotaGrid.some((c) => c && typeof c.pct === 'number' && Number.isFinite(c.pct))) {
+      totalQuotaScore = quotaGrid.reduce((sum, c) => sum + (c && typeof c.pct === 'number' && Number.isFinite(c.pct) ? c.pct : 0), 0);
+    } else {
+      totalQuotaScore = availableModels.length * 25;
+    }
+  }
+
+  const source =
+    rawNick.source ||
+    (rawNick.cockpitAccountId
+      ? 'cockpit'
+      : rawNick.authMode === 'byom-chatgpt' || (rawNick.authMode === 'byom-api' && rawNick.builtIn)
+      ? 'byom'
+      : rawNick.builtIn
+      ? 'local'
+      : 'saved');
+
+  return {
+    ...rawNick,
+    email: rawNick.email || null,
+    accountName: rawNick.accountName || null,
+    source,
+    cockpitAccountId: rawNick.cockpitAccountId || null,
+    planTier: rawNick.planTier ? normalizePlanTier(rawNick.planTier) : null,
+    isCurrent: Boolean(rawNick.isCurrent),
+    readyState,
+    isReady,
+    verifyUrl,
+    quotaGrid,
+    totalQuotaScore,
+    lastSwitchedAt: rawNick.lastSwitchedAt || null,
+    lastRefreshedAt: rawNick.lastRefreshedAt || rawNick.capturedAt || null,
+    loggedIn,
+    canPin,
+    models,
+    availableModels,
+  };
+}
+
 const EFFORT_SUFFIXES = ['low', 'medium', 'high', 'xhigh'];
 
 function normalizeCatalogModel(m) {
@@ -781,7 +1512,15 @@ function inferNickProviderFromModels(models) {
 }
 
 async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options = {}) {
-  const savedList = savedNicks === null ? store.loadNicks() : Array.isArray(savedNicks) ? savedNicks : [];
+  const hasExplicitCockpitDir = Object.prototype.hasOwnProperty.call(options, 'cockpitDir') && options.cockpitDir !== undefined;
+  const isSelftestDemo = !hasExplicitCockpitDir && process.env.AGY_SELFTEST_DEMO_ACCOUNTS === '1';
+  const shouldReadCockpit = isSelftestDemo || hasExplicitCockpitDir || modelsPayload === null || modelsPayload === undefined;
+  const cockpit = shouldReadCockpit ? readCockpitOverview(options) : null;
+
+  const rawSavedList = savedNicks === null ? store.loadNicks() : Array.isArray(savedNicks) ? savedNicks : [];
+  const savedList = isSelftestDemo
+    ? rawSavedList.filter((n) => !n || !n.email || /@example\.(?:com|org)$/i.test(String(n.email)))
+    : rawSavedList;
   const savedById = new Map(savedList.filter((n) => n && n.id).map((n) => [n.id, n]));
 
   let capturedAt = null;
@@ -840,15 +1579,45 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
 
   const gptPoolRouteIds = new Set(gptByomModels.map((m) => String(m.id || '').trim().toLowerCase()));
 
+  const agCockpitAccounts = cockpit && cockpit.antigravity && Array.isArray(cockpit.antigravity.accounts) ? cockpit.antigravity.accounts : [];
+  const agCockpitCurrentId = cockpit && cockpit.antigravity ? cockpit.antigravity.currentId : null;
+  const agCurrentCockpit = agCockpitAccounts.length
+    ? agCockpitAccounts.find((a) => a.accountId === agCockpitCurrentId) || (agCockpitCurrentId == null ? agCockpitAccounts[0] : null)
+    : null;
+  const otherAgCockpit = agCockpitAccounts.filter((a) => a !== agCurrentCockpit);
+  const matchedCockpitAgIds = new Set(agCurrentCockpit ? [agCurrentCockpit.accountId] : []);
+
+  const cxCockpitAccounts = cockpit && cockpit.codex && Array.isArray(cockpit.codex.accounts) ? cockpit.codex.accounts : [];
+  const cxCockpitCurrentId = cockpit && cockpit.codex ? cockpit.codex.currentId : null;
+  const cxCurrentCockpit = cxCockpitAccounts.length
+    ? cxCockpitAccounts.find((a) => a.accountId === cxCockpitCurrentId) || cxCockpitAccounts[0]
+    : null;
+  const otherCxCockpit = cxCockpitAccounts.filter((a) => a !== cxCurrentCockpit);
+  const matchedCockpitCxIds = new Set(cxCurrentCockpit ? [cxCurrentCockpit.accountId] : []);
+
   const [ideSigned, agentSigned, byom] = await Promise.all([
-    typeof options.agDefaultLoggedIn === 'boolean' ? Promise.resolve(options.agDefaultLoggedIn) : appSignedIn('Antigravity IDE'),
-    typeof options.agDefaultLoggedIn === 'boolean' ? Promise.resolve(options.agDefaultLoggedIn) : appSignedIn('Antigravity'),
-    options.byomAccounts ? Promise.resolve(options.byomAccounts) : getByomAccounts(),
+    typeof options.agDefaultLoggedIn === 'boolean'
+      ? Promise.resolve(options.agDefaultLoggedIn)
+      : agCurrentCockpit
+      ? Promise.resolve(agCurrentCockpit.readyState !== 'needs_verification')
+      : appSignedIn('Antigravity IDE'),
+    typeof options.agDefaultLoggedIn === 'boolean'
+      ? Promise.resolve(options.agDefaultLoggedIn)
+      : agCurrentCockpit
+      ? Promise.resolve(agCurrentCockpit.readyState !== 'needs_verification')
+      : appSignedIn('Antigravity'),
+    options.byomAccounts
+      ? Promise.resolve(options.byomAccounts)
+      : isSelftestDemo
+      ? Promise.resolve({ ok: true, accounts: [] })
+      : getByomAccounts(),
   ]);
 
-  const agLoggedIn =
+  const agLoggedInBase =
     typeof options.agDefaultLoggedIn === 'boolean'
       ? options.agDefaultLoggedIn
+      : agCurrentCockpit
+      ? agCurrentCockpit.readyState !== 'needs_verification'
       : Boolean(fs.existsSync(PATHS.agyOauthToken) || ideSigned || agentSigned);
 
   const catalog = [];
@@ -859,27 +1628,95 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
   if (legacyAgDefault) seenIds.add(legacyAgDefault.id);
   const savedAgDefault = savedById.get('ag-default') || legacyAgDefault;
   seenIds.add('ag-default');
-  catalog.push({
-    id: 'ag-default',
-    label: (savedAgDefault && savedAgDefault.label) || 'Antigravity #1 (Chính)',
-    provider: 'antigravity',
-    authMode: 'ag-default',
-    builtIn: true,
-    profileDir: null,
-    byomAccountId: null,
-    byomProviderId: null,
-    gcpProject: null,
-    email: (savedAgDefault && savedAgDefault.email) || null,
-    loggedIn: agLoggedIn,
-    canPin: agLoggedIn,
-    pinReason: 'Phiên Antigravity mặc định (Acc #1)',
-    capturedAt,
-    models: nativeAgModels,
-    availableModels: agLoggedIn ? filterNickAvailableModels(nativeAgModels) : [],
-  });
+
+  if (agCurrentCockpit) {
+    const isNeedsVerify = agCurrentCockpit.readyState === 'needs_verification';
+    const agDefaultModels = isNeedsVerify ? [] : buildCockpitAccountModels(agCurrentCockpit, nativeAgModels);
+    const agLoggedIn = isNeedsVerify ? false : agLoggedInBase;
+    const avail = agLoggedIn ? filterNickAvailableModels(agDefaultModels) : [];
+    const readyState = isNeedsVerify
+      ? 'needs_verification'
+      : !agLoggedIn
+      ? 'offline'
+      : agCurrentCockpit.readyState === 'exhausted' || (agDefaultModels.length > 0 && avail.length === 0)
+      ? 'exhausted'
+      : 'ready';
+    const canPin = agLoggedIn && readyState === 'ready';
+
+    catalog.push({
+      id: 'ag-default',
+      label: (savedAgDefault && savedAgDefault.label) || 'Antigravity #1 (Chính)',
+      provider: 'antigravity',
+      authMode: 'ag-default',
+      builtIn: true,
+      profileDir: null,
+      byomAccountId: null,
+      byomProviderId: null,
+      gcpProject: null,
+      email: agCurrentCockpit.email || (savedAgDefault && savedAgDefault.email) || null,
+      accountName: agCurrentCockpit.name || null,
+      source: 'cockpit',
+      cockpitAccountId: agCurrentCockpit.accountId,
+      planTier: agCurrentCockpit.planTier,
+      isCurrent: true,
+      readyState,
+      quotaGrid: agCurrentCockpit.quotaGrid,
+      lastSwitchedAt: agCurrentCockpit.lastSwitchedAt,
+      lastRefreshedAt: agCurrentCockpit.lastRefreshedAt || capturedAt,
+      loggedIn: agLoggedIn,
+      canPin,
+      pinReason: isNeedsVerify ? 'Cần xác minh web trước khi dùng' : 'Phiên Antigravity mặc định (Acc #1)',
+      capturedAt,
+      models: agDefaultModels,
+      availableModels: canPin ? avail : [],
+    });
+  } else {
+    let vscdbMeta = null;
+    if (options.agDefaultVscdb) {
+      vscdbMeta = readVscdbAccountMeta(options.agDefaultVscdb);
+    } else if (shouldReadCockpit && !isSelftestDemo && !hasExplicitCockpitDir) {
+      vscdbMeta = readVscdbAccountMeta('Antigravity') || readVscdbAccountMeta('Antigravity IDE');
+    }
+    const fallbackAgGrid = buildAgQuotaGridFromModels(nativeAgModels);
+    const inferredPlan =
+      (vscdbMeta && vscdbMeta.planTier) ||
+      (fallbackAgGrid && fallbackAgGrid.some((c) => c.key === 'claude-weekly' && c.pct !== null)
+        ? 'ULTRA'
+        : fallbackAgGrid
+        ? 'PRO'
+        : null);
+    const avail = agLoggedInBase ? filterNickAvailableModels(nativeAgModels) : [];
+
+    catalog.push({
+      id: 'ag-default',
+      label: (savedAgDefault && savedAgDefault.label) || 'Antigravity #1 (Chính)',
+      provider: 'antigravity',
+      authMode: 'ag-default',
+      builtIn: true,
+      profileDir: null,
+      byomAccountId: null,
+      byomProviderId: null,
+      gcpProject: null,
+      email: (savedAgDefault && savedAgDefault.email) || (vscdbMeta && vscdbMeta.email) || null,
+      accountName: (vscdbMeta && vscdbMeta.name) || null,
+      source: 'local',
+      cockpitAccountId: null,
+      planTier: inferredPlan,
+      isCurrent: Boolean(agLoggedInBase),
+      quotaGrid: fallbackAgGrid,
+      lastSwitchedAt: null,
+      lastRefreshedAt: capturedAt,
+      loggedIn: agLoggedInBase,
+      canPin: agLoggedInBase,
+      pinReason: 'Phiên Antigravity mặc định (Acc #1)',
+      capturedAt,
+      models: nativeAgModels,
+      availableModels: avail,
+    });
+  }
 
   // 1b. Default Codex CLI profile (Slot #1: ~/.codex)
-  const codexExe = options.codexExe !== undefined ? options.codexExe : resolveCodexBin();
+  const codexExe = options.codexExe !== undefined ? options.codexExe : isSelftestDemo ? null : resolveCodexBin();
   const legacyCodexDefault = savedList.find((n) => n && n.id !== 'codex-default' && n.authMode === 'codex-default');
   if (legacyCodexDefault) seenIds.add(legacyCodexDefault.id);
   const shouldIncludeCodexDefault =
@@ -888,7 +1725,8 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
     options.includeCodexDefault === true ||
     typeof options.codexDefaultLoggedIn === 'boolean' ||
     savedById.has('codex-default') ||
-    Boolean(legacyCodexDefault);
+    Boolean(legacyCodexDefault) ||
+    Boolean(cxCurrentCockpit);
 
   if (shouldIncludeCodexDefault) {
     seenIds.add('codex-default');
@@ -897,6 +1735,8 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
     let cxDefaultModels = null;
     if (typeof options.codexDefaultLoggedIn === 'boolean') {
       cxDefaultLogged = options.codexDefaultLoggedIn;
+    } else if (cxCurrentCockpit) {
+      cxDefaultLogged = cxCurrentCockpit.readyState !== 'needs_verification';
     } else if (codexExe) {
       const lr = await run(codexExe, ['login', 'status'], 10000);
       cxDefaultLogged = lr.ok && isCodexLoginText(`${lr.stdout}\n${lr.stderr}`);
@@ -911,13 +1751,37 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
           typeof m === 'string' ? makeNullQuotaModel(m, m, 'gpt') : makeNullQuotaModel(m.id, m.displayName || m.id, 'gpt')
         );
       }
-    } else if (cxDefaultLogged && codexExe && (modelsPayload === null || modelsPayload === undefined)) {
+    } else if (!isSelftestDemo && !hasExplicitCockpitDir && cxDefaultLogged && codexExe && (modelsPayload === null || modelsPayload === undefined)) {
       const mr = await run(codexExe, ['debug', 'models'], 8000);
       if (mr.ok) cxDefaultModels = parseCodexDebugModels(mr.stdout);
     }
     if (!cxDefaultModels || !cxDefaultModels.length) {
       cxDefaultModels = DEFAULT_CODEX_MODELS.map((m) => makeNullQuotaModel(m.id, m.displayName, 'gpt'));
     }
+
+    if (cxCurrentCockpit && (cxCurrentCockpit.shortPct !== null || cxCurrentCockpit.weeklyPct !== null)) {
+      cxDefaultModels = cxDefaultModels.map((m) =>
+        normalizeCatalogModel({
+          id: m.id,
+          displayName: m.displayName,
+          provider: m.provider || 'gpt',
+          quotaRemaining: cxCurrentCockpit.shortPct !== null ? `${cxCurrentCockpit.shortPct}%` : null,
+          quotaResets: cxCurrentCockpit.shortResetAt || null,
+          weeklyRemaining: cxCurrentCockpit.weeklyPct !== null ? `${cxCurrentCockpit.weeklyPct}%` : null,
+          weeklyResets: cxCurrentCockpit.weeklyResetAt || null,
+        })
+      );
+    }
+
+    const cxAvail = cxDefaultLogged ? filterNickAvailableModels(cxDefaultModels) : [];
+    const cxReadyState = !cxDefaultLogged
+      ? 'offline'
+      : cxCurrentCockpit && cxCurrentCockpit.readyState === 'exhausted'
+      ? 'exhausted'
+      : cxDefaultModels.length > 0 && cxAvail.length === 0
+      ? 'exhausted'
+      : 'ready';
+    const cxCanPin = cxDefaultLogged && cxReadyState === 'ready';
 
     catalog.push({
       id: 'codex-default',
@@ -929,13 +1793,22 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
       byomAccountId: null,
       byomProviderId: null,
       gcpProject: null,
-      email: (savedCxDefault && savedCxDefault.email) || null,
+      email: (cxCurrentCockpit && cxCurrentCockpit.email) || (savedCxDefault && savedCxDefault.email) || null,
+      accountName: (cxCurrentCockpit && cxCurrentCockpit.name) || null,
+      source: cxCurrentCockpit ? 'cockpit' : 'local',
+      cockpitAccountId: (cxCurrentCockpit && cxCurrentCockpit.accountId) || null,
+      planTier: (cxCurrentCockpit && cxCurrentCockpit.planTier) || (cxDefaultLogged ? 'PLUS' : null),
+      isCurrent: cxCurrentCockpit ? Boolean(cxCurrentCockpit.isCurrent) : Boolean(cxDefaultLogged),
+      readyState: cxReadyState,
+      quotaGrid: (cxCurrentCockpit && cxCurrentCockpit.quotaGrid) || null,
+      lastSwitchedAt: (cxCurrentCockpit && cxCurrentCockpit.lastSwitchedAt) || null,
+      lastRefreshedAt: (cxCurrentCockpit && cxCurrentCockpit.lastRefreshedAt) || capturedAt,
       loggedIn: cxDefaultLogged,
-      canPin: cxDefaultLogged,
+      canPin: cxCanPin,
       pinReason: cxDefaultLogged ? 'Phiên Codex CLI mặc định (~/.codex · Acc #1)' : 'Chưa đăng nhập Codex #1',
       capturedAt,
       models: cxDefaultModels,
-      availableModels: cxDefaultLogged ? filterNickAvailableModels(cxDefaultModels) : [],
+      availableModels: cxCanPin ? cxAvail : [],
     });
   }
 
@@ -960,6 +1833,12 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
       byomProviderId: null,
       gcpProject: null,
       email: acc.email || null,
+      accountName: acc.name || null,
+      source: 'byom',
+      planTier: normalizePlanTier(acc.planType, 'PLUS'),
+      isCurrent: Boolean(loggedIn && acc.active),
+      lastSwitchedAt: acc.updatedAt || null,
+      lastRefreshedAt: acc.updatedAt || capturedAt,
       loggedIn,
       canPin,
       pinReason: acc.active ? 'Đang active trong pool agy-byom' : 'Tự chuyển active qua agy-byom chatgpt use khi giao việc',
@@ -1051,7 +1930,37 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
           codexModels = DEFAULT_CODEX_MODELS.map((m) => makeNullQuotaModel(m.id, m.displayName, 'gpt'));
         }
 
-        const canPin = Boolean(pCheck.ok && !dupProfile && loggedIn);
+        const candidateEmail = (nick.email || '').trim().toLowerCase();
+        const ckCxMatch = candidateEmail
+          ? otherCxCockpit.find((a) => !matchedCockpitCxIds.has(a.accountId) && String(a.email || '').trim().toLowerCase() === candidateEmail)
+          : null;
+        if (ckCxMatch) {
+          matchedCockpitCxIds.add(ckCxMatch.accountId);
+          if (ckCxMatch.shortPct !== null || ckCxMatch.weeklyPct !== null) {
+            codexModels = codexModels.map((m) =>
+              normalizeCatalogModel({
+                id: m.id,
+                displayName: m.displayName,
+                provider: m.provider || 'gpt',
+                quotaRemaining: ckCxMatch.shortPct !== null ? `${ckCxMatch.shortPct}%` : null,
+                quotaResets: ckCxMatch.shortResetAt || null,
+                weeklyRemaining: ckCxMatch.weeklyPct !== null ? `${ckCxMatch.weeklyPct}%` : null,
+                weeklyResets: ckCxMatch.weeklyResetAt || null,
+              })
+            );
+          }
+          if (typeof options.checkCodexLogin !== 'function') {
+            loggedIn = ckCxMatch.readyState !== 'needs_verification';
+          }
+        }
+
+        const avail = filterNickAvailableModels(codexModels);
+        const readyState = !pCheck.ok || dupProfile || !loggedIn
+          ? 'offline'
+          : (ckCxMatch && ckCxMatch.readyState === 'exhausted') || (codexModels.length > 0 && avail.length === 0)
+          ? 'exhausted'
+          : 'ready';
+        const canPin = Boolean(pCheck.ok && !dupProfile && loggedIn && readyState === 'ready');
         const pinReason = !pCheck.ok
           ? pCheck.reason
           : dupProfile
@@ -1070,13 +1979,22 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
           byomAccountId: null,
           byomProviderId: null,
           gcpProject: null,
-          email: nick.email || null,
+          email: (ckCxMatch && ckCxMatch.email) || nick.email || null,
+          accountName: (ckCxMatch && ckCxMatch.name) || null,
+          source: ckCxMatch ? 'cockpit' : 'saved',
+          cockpitAccountId: (ckCxMatch && ckCxMatch.accountId) || null,
+          planTier: (ckCxMatch && ckCxMatch.planTier) || (loggedIn ? 'PLUS' : null),
+          isCurrent: false,
+          readyState,
+          quotaGrid: (ckCxMatch && ckCxMatch.quotaGrid) || null,
+          lastSwitchedAt: (ckCxMatch && ckCxMatch.lastSwitchedAt) || null,
+          lastRefreshedAt: (ckCxMatch && ckCxMatch.lastRefreshedAt) || capturedAt,
           loggedIn,
           canPin,
           pinReason,
           capturedAt,
           models: codexModels,
-          availableModels: canPin ? filterNickAvailableModels(codexModels) : [],
+          availableModels: canPin ? avail : [],
         };
       }
 
@@ -1176,15 +2094,80 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
       if (authMode === 'ag-profile') {
         const pCheck = profileCheckById.get(nick.id) || inspectNickProfileDir(nick);
         const dupProfile = Boolean(pCheck.ok && pCheck.realKey && (realProfileOwners.get(pCheck.realKey) || new Set()).size > 1);
+        const vscdb = pCheck.ok ? path.join(pCheck.profileDir, 'User', 'globalStorage', 'state.vscdb') : null;
+        const vscdbMeta = vscdb ? readVscdbAccountMeta(vscdb) : null;
+
         let loggedIn = false;
         if (pCheck.ok) {
           if (typeof options.checkAgProfileLogin === 'function') {
             loggedIn = Boolean(await options.checkAgProfileLogin(pCheck.profileDir, nick));
-          } else {
-            const vscdb = path.join(pCheck.profileDir, 'User', 'globalStorage', 'state.vscdb');
+          } else if (vscdb) {
             loggedIn = await appSignedIn(vscdb);
           }
         }
+
+        const candidateEmail = String(nick.email || (vscdbMeta && vscdbMeta.email) || '').trim().toLowerCase();
+        const ckMatch = candidateEmail
+          ? otherAgCockpit.find((a) => !matchedCockpitAgIds.has(a.accountId) && String(a.email || '').trim().toLowerCase() === candidateEmail)
+          : null;
+
+        if (ckMatch) {
+          matchedCockpitAgIds.add(ckMatch.accountId);
+          const isNeedsVerify = ckMatch.readyState === 'needs_verification';
+          const ckModels = isNeedsVerify ? [] : buildCockpitAccountModels(ckMatch, nativeAgModels);
+          const ckAvail = isNeedsVerify ? [] : filterNickAvailableModels(ckModels);
+          const ckLoggedIn = isNeedsVerify
+            ? false
+            : typeof options.checkAgProfileLogin === 'function'
+            ? loggedIn
+            : ckMatch.readyState !== 'needs_verification';
+          const readyState = isNeedsVerify
+            ? 'needs_verification'
+            : !pCheck.ok || dupProfile || !ckLoggedIn
+            ? 'offline'
+            : ckMatch.readyState === 'exhausted' || (ckModels.length > 0 && ckAvail.length === 0)
+            ? 'exhausted'
+            : 'ready';
+          const canPin = Boolean(pCheck.ok && !dupProfile && ckLoggedIn && readyState === 'ready');
+          const pinReason = !pCheck.ok
+            ? pCheck.reason
+            : dupProfile
+            ? 'Trùng thư mục profileDir thực tế với một nick khác'
+            : isNeedsVerify
+            ? 'Cần xác minh web trước khi dùng'
+            : canPin
+            ? 'Cửa sổ Antigravity độc lập (--user-data-dir riêng · gộp hạn mức từ Cockpit Tools)'
+            : 'Chưa login hoặc đã hết hạn mức khả dụng';
+
+          return {
+            id: nick.id,
+            label: nick.label || ckMatch.email || nick.id,
+            provider: 'antigravity',
+            authMode: 'ag-profile',
+            builtIn: false,
+            profileDir: pCheck.profileDir,
+            byomAccountId: null,
+            byomProviderId: null,
+            gcpProject: null,
+            email: ckMatch.email || nick.email || (vscdbMeta && vscdbMeta.email) || null,
+            accountName: ckMatch.name || (vscdbMeta && vscdbMeta.name) || null,
+            source: 'cockpit',
+            cockpitAccountId: ckMatch.accountId,
+            planTier: ckMatch.planTier || (vscdbMeta && vscdbMeta.planTier) || null,
+            isCurrent: false,
+            readyState,
+            quotaGrid: ckMatch.quotaGrid,
+            lastSwitchedAt: ckMatch.lastSwitchedAt,
+            lastRefreshedAt: ckMatch.lastRefreshedAt || capturedAt,
+            loggedIn: ckLoggedIn,
+            canPin,
+            pinReason,
+            capturedAt,
+            models: ckModels,
+            availableModels: canPin ? ckAvail : [],
+          };
+        }
+
         const canPin = Boolean(pCheck.ok && !dupProfile && loggedIn);
         const basePool = nativeAgModels.length ? nativeAgModels : DEFAULT_AG_MODELS;
         const profileModels = basePool.map((m) => makeNullQuotaModel(m.id, m.displayName, m.provider));
@@ -1206,7 +2189,9 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
           byomAccountId: null,
           byomProviderId: null,
           gcpProject: null,
-          email: nick.email || null,
+          email: nick.email || (vscdbMeta && vscdbMeta.email) || null,
+          accountName: (vscdbMeta && vscdbMeta.name) || null,
+          planTier: (vscdbMeta && vscdbMeta.planTier) || null,
           loggedIn,
           canPin,
           pinReason,
@@ -1268,6 +2253,143 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
     })
   );
 
+  // 3b. Auto-discover remaining Cockpit Antigravity accounts as isolated `ag-ck-*` nicks (placed right after ag-default)
+  const autoCkAgNicks = [];
+  for (const acc of otherAgCockpit) {
+    if (!acc || matchedCockpitAgIds.has(acc.accountId)) continue;
+    const cleanSuffix =
+      String(acc.accountId || acc.email || 'acct')
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '')
+        .slice(0, 12) || 'acct';
+    let ckId = `ag-ck-${cleanSuffix}`;
+    let seq = 2;
+    while (seenIds.has(ckId)) {
+      ckId = `ag-ck-${cleanSuffix.slice(0, 9)}-${seq++}`;
+    }
+    seenIds.add(ckId);
+
+    let ckProfileDir = null;
+    try {
+      ckProfileDir = store.nickProfileDir(ckId);
+    } catch {
+      ckProfileDir = path.join(store.DATA_DIR, 'nicks', ckId);
+    }
+
+    const isNeedsVerify = acc.readyState === 'needs_verification';
+    const accModels = isNeedsVerify ? [] : buildCockpitAccountModels(acc, nativeAgModels);
+    const avail = isNeedsVerify ? [] : filterNickAvailableModels(accModels);
+    const readyState = isNeedsVerify
+      ? 'needs_verification'
+      : acc.readyState === 'exhausted' || (accModels.length > 0 && avail.length === 0)
+      ? 'exhausted'
+      : 'ready';
+    const loggedIn = readyState !== 'needs_verification';
+    const canPin = readyState === 'ready';
+    const pinReason = isNeedsVerify
+      ? 'Cần xác minh web trước khi dùng'
+      : readyState === 'exhausted'
+      ? 'Tài khoản đã hết hạn mức khả dụng'
+      : 'Tự động phát hiện từ Cockpit Tools (chạy song song qua cửa sổ Antigravity độc lập)';
+
+    autoCkAgNicks.push({
+      id: ckId,
+      label: acc.email || ckId,
+      provider: 'antigravity',
+      authMode: 'ag-profile',
+      builtIn: true,
+      profileDir: ckProfileDir,
+      byomAccountId: null,
+      byomProviderId: null,
+      gcpProject: null,
+      email: acc.email || null,
+      accountName: acc.name || null,
+      source: 'cockpit',
+      cockpitAccountId: acc.accountId,
+      planTier: acc.planTier,
+      isCurrent: false,
+      readyState,
+      quotaGrid: acc.quotaGrid,
+      lastSwitchedAt: acc.lastSwitchedAt,
+      lastRefreshedAt: acc.lastRefreshedAt || capturedAt,
+      loggedIn,
+      canPin,
+      pinReason,
+      capturedAt,
+      models: accModels,
+      availableModels: canPin ? avail : [],
+    });
+  }
+  if (autoCkAgNicks.length > 0) {
+    catalog.splice(1, 0, ...autoCkAgNicks);
+  }
+
+  // 3c. Auto-discover remaining Cockpit Codex accounts as isolated `cx-ck-*` nicks
+  for (const acc of otherCxCockpit) {
+    if (!acc || matchedCockpitCxIds.has(acc.accountId)) continue;
+    const cleanSuffix =
+      String(acc.accountId || acc.email || 'codex')
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '')
+        .slice(0, 12) || 'codex';
+    let cxId = `cx-ck-${cleanSuffix}`;
+    let seq = 2;
+    while (seenIds.has(cxId)) {
+      cxId = `cx-ck-${cleanSuffix.slice(0, 9)}-${seq++}`;
+    }
+    seenIds.add(cxId);
+
+    let cxProfileDir = null;
+    try {
+      cxProfileDir = store.nickProfileDir(cxId);
+    } catch {
+      cxProfileDir = path.join(store.DATA_DIR, 'nicks', cxId);
+    }
+
+    const cxModels = DEFAULT_CODEX_MODELS.map((m) =>
+      normalizeCatalogModel({
+        id: m.id,
+        displayName: m.displayName,
+        provider: 'gpt',
+        quotaRemaining: acc.shortPct !== null ? `${acc.shortPct}%` : null,
+        quotaResets: acc.shortResetAt || null,
+        weeklyRemaining: acc.weeklyPct !== null ? `${acc.weeklyPct}%` : null,
+        weeklyResets: acc.weeklyResetAt || null,
+      })
+    );
+    const avail = filterNickAvailableModels(cxModels);
+    const readyState = acc.readyState === 'exhausted' || (cxModels.length > 0 && avail.length === 0) ? 'exhausted' : 'ready';
+    const canPin = readyState === 'ready';
+
+    catalog.push({
+      id: cxId,
+      label: acc.email || cxId,
+      provider: 'codex',
+      authMode: 'codex-home',
+      builtIn: true,
+      profileDir: cxProfileDir,
+      byomAccountId: null,
+      byomProviderId: null,
+      gcpProject: null,
+      email: acc.email || null,
+      accountName: acc.name || null,
+      source: 'cockpit',
+      cockpitAccountId: acc.accountId,
+      planTier: acc.planTier,
+      isCurrent: false,
+      readyState,
+      quotaGrid: acc.quotaGrid,
+      lastSwitchedAt: acc.lastSwitchedAt,
+      lastRefreshedAt: acc.lastRefreshedAt || capturedAt,
+      loggedIn: true,
+      canPin,
+      pinReason: canPin ? 'Tự động phát hiện từ Cockpit Tools (CODEX_HOME riêng)' : 'Tài khoản Codex đã hết hạn mức khả dụng',
+      capturedAt,
+      models: cxModels,
+      availableModels: canPin ? avail : [],
+    });
+  }
+
   catalog.push(...resolvedCustom);
 
   // 4. Auto-discover unclaimed non-`chatgpt-sub` BYOM routes so pre-existing BYOM API providers remain selectable
@@ -1303,6 +2425,7 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
       byomProviderId: (meta && meta.providerId) || null,
       gcpProject: null,
       email: null,
+      planTier: 'API',
       loggedIn: true,
       canPin: true,
       pinReason: 'Ghim qua route model riêng sẵn có trên agy-byom',
@@ -1312,7 +2435,13 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
     });
   }
 
-  return catalog;
+  return catalog.map((n) => {
+    if (!n.planTier) {
+      if (n.authMode === 'byom-api' || n.authMode === 'ag-adc') n.planTier = 'API';
+      else if (n.authMode === 'byom-chatgpt' && n.loggedIn) n.planTier = 'PLUS';
+    }
+    return finalizeCatalogNick(n);
+  });
 }
 
 async function getAllStatus() {
@@ -1346,6 +2475,9 @@ module.exports = {
   getCodexStatus,
   getCodexMcpStatus,
   appSignedIn,
+  readVscdbAccountMeta,
+  readCockpitOverview,
+  buildAgQuotaGridFromModels,
   resolveNickCatalog,
   getAllStatus,
   buildSurfaces,
