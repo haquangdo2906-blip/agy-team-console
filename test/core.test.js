@@ -19,25 +19,30 @@ function writeModels(models) {
   store.writeJson(store.FILES.models, { capturedAt: '2026-12-04T16:36:28Z', models });
 }
 
-test('providerOf + parsePercent', () => {
-  assert.strictEqual(store.providerOf('byom/gpt-6.2-sol-medium'), 'gpt');
+test('providerOf + parsePercent + sanitizeModelsList strips legacy byom/bddevlab', () => {
+  assert.strictEqual(store.providerOf('gpt-5.3-codex'), 'gpt');
+  assert.strictEqual(store.providerOf('codex-mini-latest'), 'gpt');
+  assert.strictEqual(store.providerOf('o3-pro'), 'gpt');
+  assert.strictEqual(store.providerOf('o1-mini'), 'gpt');
+  assert.strictEqual(store.providerOf('o4-mini'), 'gpt');
   assert.strictEqual(store.providerOf('gemini-4-neon-low'), 'gemini');
   assert.strictEqual(store.providerOf('claude-opus-5-5-high'), 'claude');
   assert.strictEqual(store.parsePercent('87%'), 87);
   assert.strictEqual(store.parsePercent(null), null);
 });
 
-test('availableModels hides zero-quota models and GPT when no account connected', () => {
+test('availableModels hides zero-quota models, strips legacy byom/*, and hides GPT when no account connected', () => {
   writeModels([
     { id: 'gemini-a', displayName: 'Gemini A', quotaRemaining: '87%', quotaResets: '2026-12-04T19:45:09Z' },
     { id: 'gemini-empty', displayName: 'Gemini Empty', quotaRemaining: '0%', quotaResets: '2026-12-04T19:45:09Z' },
-    { id: 'byom/gpt-x', displayName: 'GPT X', quotaRemaining: '100%' },
+    { id: 'gpt-5.3-codex', displayName: 'GPT-5.3 Codex', quotaRemaining: '100%' },
+    { id: 'byom/legacy-dropped', displayName: 'Legacy BYOM', quotaRemaining: '100%' },
     { id: 'claude-opus-5-5-low', displayName: 'Claude', quotaRemaining: null },
   ]);
   const m = store.loadModels();
   assert.strictEqual(m.models.length, 4);
   const withGpt = store.availableModels(m.models, { gptConnected: true }).map((x) => x.id);
-  assert.deepStrictEqual(withGpt, ['gemini-a', 'byom/gpt-x', 'claude-opus-5-5-low']);
+  assert.deepStrictEqual(withGpt, ['gemini-a', 'gpt-5.3-codex', 'claude-opus-5-5-low']);
   const noGpt = store.availableModels(m.models, { gptConnected: false }).map((x) => x.id);
   assert.deepStrictEqual(noGpt, ['gemini-a', 'claude-opus-5-5-low']);
   assert.strictEqual(m.models[0].quotaResets, '2026-12-04T19:45:09Z');
@@ -93,10 +98,10 @@ test('task CRUD roundtrip', () => {
 });
 
 test('task prompt lists agents with pinned models and codex step', () => {
-  const t = store.normalizeTask({ title: 'Fix', project: PROJECT, goal: 'g', agents: [{ model: 'byom/gpt-x', mission: 'do a' }, { model: 'gemini-a', mission: 'do b' }] });
+  const t = store.normalizeTask({ title: 'Fix', project: PROJECT, goal: 'g', agents: [{ model: 'gpt-5.3-codex', mission: 'do a' }, { model: 'gemini-a', mission: 'do b' }] });
   const text = prompt.buildTaskPrompt(t, 'C:\\m.json');
   assert.match(text, /\/swarm/);
-  assert.match(text, /@gpt-1 · `byom\/gpt-x` — do a/);
+  assert.match(text, /@gpt-1 · `gpt-5\.3-codex` — do a/);
   assert.match(text, /@gemini-2 · `gemini-a` — do b/);
   assert.match(text, /codex\.codex_review_diff/);
   const noCodex = prompt.buildTaskPrompt({ ...t, codexReview: false }, 'm');

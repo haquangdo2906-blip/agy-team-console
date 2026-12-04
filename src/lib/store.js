@@ -13,11 +13,15 @@ const FILES = {
 const STATUSES = ['todo', 'running', 'done'];
 const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 
-const NICK_PROVIDERS = ['antigravity', 'chatgpt', 'claude', 'codex'];
-const NICK_AUTH_MODES = ['ag-default', 'ag-profile', 'ag-adc', 'byom-chatgpt', 'byom-api', 'codex-default', 'codex-home', 'ag-windows-user'];
+const NICK_PROVIDERS = ['antigravity', 'gpt', 'claude'];
+const NICK_AUTH_MODES = ['ag-default', 'ag-profile', 'ag-adc', 'codex-default', 'codex-home', 'ag-windows-user'];
 const NICK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 
 const MAX_RENAME_ATTEMPTS = 6;
+
+const BLOCKED_BRAND_RE = /bdv?devlab/i;
+const BLOCKED_NICK_IDS = new Set(['bddevlab', 'bdvdevlab', 'chatgpt1', 'gpt-5812f5', '5812f5']);
+const BLOCKED_NICK_LABELS_RE = /\bbddevlab\b|\bbdvdevlab\b|\bchatgpt\s*1\b|^nick\s+chatgpt\s*1$|^nick\s+api\s*\(byom\)$/i;
 
 function normalizeDriveLetter(p) {
   return process.platform === 'win32' ? String(p).replace(/^[a-z]:/, (m) => m.toUpperCase()) : String(p);
@@ -213,10 +217,24 @@ function writeJsonAsync(file, data) {
   return next;
 }
 
+function normalizeProvider(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'gpt' || s === 'codex' || s === 'chatgpt' || s === 'openai') return 'gpt';
+  if (s === 'claude' || s === 'anthropic') return 'claude';
+  if (s === 'antigravity' || s === 'gemini' || s === 'google') return 'antigravity';
+  return '';
+}
+
 function providerOf(id) {
-  const s = String(id || '').toLowerCase();
-  if (s.includes('gpt')) return 'gpt';
-  if (s.includes('gemini')) return 'gemini';
+  const s = String(id || '').trim().toLowerCase();
+  if (
+    s.includes('gpt') ||
+    s.includes('codex') ||
+    /(?:^|\/)(?:o1|o3|o4)(?:$|[-._]|pro|mini|preview)/.test(s)
+  ) {
+    return 'gpt';
+  }
+  if (s.includes('gemini') || s.includes('orchestrator')) return 'gemini';
   if (s.includes('claude') || s.includes('opus') || s.includes('sonnet')) return 'claude';
   return 'other';
 }
@@ -227,15 +245,76 @@ function parsePercent(v) {
   return Number.isFinite(n) ? n : null;
 }
 
+function isBlockedModelEntry(m) {
+  if (!m) return true;
+  const id = typeof m === 'string' ? m.trim() : String(m.id || '').trim();
+  if (!id) return true;
+  if (/^byom\//i.test(id)) return true;
+  const display = typeof m === 'object' ? String(m.displayName || m.name || m.label || '') : '';
+  if (BLOCKED_BRAND_RE.test(id) || BLOCKED_BRAND_RE.test(display)) return true;
+  return false;
+}
+
+function sanitizeModelsList(list) {
+  if (!Array.isArray(list)) return [];
+  return list.filter((m) => !isBlockedModelEntry(m));
+}
+
+function isBlockedNickEntry(item) {
+  if (!item || typeof item !== 'object') return true;
+  const authMode = String(item.authMode || '').trim().toLowerCase();
+  if (authMode === 'byom-api' || authMode === 'byom-chatgpt') return true;
+
+  const id = String(item.id || '').trim().toLowerCase();
+  const label = String(item.label || item.accountName || '').trim();
+  const byomAcc = String(item.byomAccountId || '').trim().toLowerCase();
+  const byomProv = String(item.byomProviderId || '').trim().toLowerCase();
+
+  if (id && (BLOCKED_NICK_IDS.has(id) || /^byom-/i.test(id) || BLOCKED_BRAND_RE.test(id) || /\bchatgpt1\b/i.test(id))) {
+    return true;
+  }
+  if (byomAcc && (BLOCKED_NICK_IDS.has(byomAcc) || BLOCKED_BRAND_RE.test(byomAcc) || byomAcc === '5812f5')) {
+    return true;
+  }
+  if (byomProv && BLOCKED_BRAND_RE.test(byomProv)) {
+    return true;
+  }
+  if (label && BLOCKED_NICK_LABELS_RE.test(label)) {
+    return true;
+  }
+  return false;
+}
+
+function sanitizeNicksList(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const item of list) {
+    if (isBlockedNickEntry(item)) continue;
+    const next = { ...item };
+    const normProv = normalizeProvider(next.provider);
+    if (normProv) {
+      next.provider = normProv;
+    } else if (next.authMode === 'codex-default' || next.authMode === 'codex-home') {
+      next.provider = 'gpt';
+    }
+    if (Array.isArray(next.modelIds)) {
+      next.modelIds = next.modelIds.filter((mid) => !isBlockedModelEntry(mid));
+    }
+    out.push(next);
+  }
+  return out;
+}
+
 /* ---------- models ---------- */
 
 function loadModels() {
   const json = readJson(FILES.models, null);
   if (!json) return { path: FILES.models, capturedAt: null, models: [] };
+  const cleanRaw = sanitizeModelsList(json.models || []);
   return {
     path: FILES.models,
     capturedAt: json.capturedAt || null,
-    models: (json.models || []).map((m) => ({
+    models: cleanRaw.map((m) => ({
       id: m.id,
       displayName: m.displayName || m.id,
       provider: providerOf(m.id),
@@ -250,14 +329,15 @@ function loadModels() {
 }
 
 /**
- * Only models that can take work right now: quota > 0 (or unknown) and, for GPT,
- * at least one connected ChatGPT account in the agy-byom pool.
+ * Only models that can take work right now: quota > 0 (or unknown) and, for GPT · Codex,
+ * at least one connected GPT · Codex session when `gptConnected` is checked.
  */
 function availableModels(models, { gptConnected = true } = {}) {
-  return models.filter((m) => {
-    if (m.quotaPercent !== null && m.quotaPercent <= 0) return false;
+  return sanitizeModelsList(models).filter((m) => {
+    if (m.quotaPercent !== null && m.quotaPercent !== undefined && m.quotaPercent <= 0) return false;
     if (m.weeklyPercent != null && m.weeklyPercent <= 0) return false;
-    if (m.provider === 'gpt' && !gptConnected) return false;
+    const prov = m.provider || providerOf(m.id);
+    if (prov === 'gpt' && !gptConnected) return false;
     return true;
   });
 }
@@ -298,16 +378,13 @@ function generateNickId(prefix = 'nick') {
 }
 
 function inferNickProvider(nick, authMode) {
-  if (nick && NICK_PROVIDERS.includes(nick.provider)) return nick.provider;
-  const hint = `${(nick && nick.preset) || ''} ${(nick && nick.defaultModel) || ''} ${((nick && nick.modelIds) || []).join(' ')}`.toLowerCase();
-  if (authMode === 'codex-home' || authMode === 'codex-default') return 'codex';
-  if (authMode === 'byom-chatgpt') return 'chatgpt';
+  if (authMode === 'codex-home' || authMode === 'codex-default') return 'gpt';
   if (authMode === 'ag-profile' || authMode === 'ag-default' || authMode === 'ag-adc') return 'antigravity';
-  if (authMode === 'byom-api') {
-    if (hint.includes('claude') || hint.includes('anthropic') || hint.includes('opus') || hint.includes('sonnet')) return 'claude';
-    if (hint.includes('openai') || hint.includes('gpt')) return 'chatgpt';
-    return 'antigravity';
-  }
+  const explicit = nick ? normalizeProvider(nick.provider) : '';
+  if (explicit && NICK_PROVIDERS.includes(explicit)) return explicit;
+  const hint = `${(nick && nick.defaultModel) || ''} ${((nick && nick.modelIds) || []).join(' ')}`.toLowerCase();
+  if (hint.includes('gpt') || hint.includes('codex') || hint.includes('openai')) return 'gpt';
+  if (hint.includes('claude') || hint.includes('anthropic') || hint.includes('opus') || hint.includes('sonnet')) return 'claude';
   return 'antigravity';
 }
 
@@ -335,6 +412,9 @@ function normalizeNick(nick, { allowAutoId = true } = {}) {
   if (!NICK_AUTH_MODES.includes(authMode)) {
     throw new Error(`Chế độ xác thực nick không hợp lệ: ${authMode}`);
   }
+  if (isBlockedNickEntry({ ...src, id, authMode })) {
+    throw new Error(`Hồ sơ nick đã ngừng hỗ trợ hoặc bị chặn: ${src.label || id}`);
+  }
 
   const provider = inferNickProvider(src, authMode);
   const label = String(src.label || id).trim() || id;
@@ -352,18 +432,15 @@ function normalizeNick(nick, { allowAutoId = true } = {}) {
 
   let modelIds = [];
   if (Array.isArray(src.modelIds)) {
-    modelIds = src.modelIds.map((m) => String(m || '').trim()).filter(Boolean);
+    modelIds = src.modelIds
+      .map((m) => String(m || '').trim())
+      .filter((m) => Boolean(m) && !isBlockedModelEntry(m));
   } else if (src.defaultModel != null && String(src.defaultModel).trim() !== '') {
     const dm = String(src.defaultModel).trim();
-    modelIds = [dm.startsWith('byom/') ? dm : `byom/${dm}`];
+    if (!isBlockedModelEntry(dm)) {
+      modelIds = [dm];
+    }
   }
-
-  const byomProviderId =
-    src.byomProviderId != null && String(src.byomProviderId).trim() !== ''
-      ? String(src.byomProviderId).trim()
-      : authMode === 'byom-api' && src.preset
-      ? String(src.preset).trim()
-      : null;
 
   const now = new Date().toISOString();
   // Whitelist-only object: never persist apiKey, token, password, secret, or credentials.
@@ -373,8 +450,6 @@ function normalizeNick(nick, { allowAutoId = true } = {}) {
     provider,
     authMode,
     profileDir,
-    byomAccountId: src.byomAccountId != null && String(src.byomAccountId).trim() !== '' ? String(src.byomAccountId).trim() : null,
-    byomProviderId,
     gcpProject: src.gcpProject != null && String(src.gcpProject).trim() !== '' ? String(src.gcpProject).trim() : null,
     modelIds,
     email: sanitizeEmail(src.email),
@@ -386,26 +461,28 @@ function normalizeNick(nick, { allowAutoId = true } = {}) {
 function loadNicks() {
   const json = readJson(FILES.nicks, { nicks: [] });
   const rawList = Array.isArray(json) ? json : Array.isArray(json && json.nicks) ? json.nicks : [];
+  const preCleaned = sanitizeNicksList(rawList);
   const out = [];
-  for (const item of rawList) {
+  for (const item of preCleaned) {
     try {
       const normalized = normalizeNick(item, { allowAutoId: false });
       normalized.updatedAt = (item && item.updatedAt) || normalized.createdAt;
       out.push(normalized);
     } catch {
-      // skip malformed persisted entries
+      // skip malformed or legacy unsupported entries
     }
   }
-  return out;
+  return sanitizeNicksList(out);
 }
 
 function saveNicks(nicks) {
-  const clean = (Array.isArray(nicks) ? nicks : []).map((n) => {
+  const preCleaned = sanitizeNicksList(Array.isArray(nicks) ? nicks : []);
+  const clean = preCleaned.map((n) => {
     const normalized = normalizeNick(n, { allowAutoId: true });
     if (n && n.updatedAt) normalized.updatedAt = n.updatedAt;
     return normalized;
   });
-  writeJson(FILES.nicks, { version: 1, nicks: clean });
+  writeJson(FILES.nicks, { version: 2, nicks: clean });
   return clean;
 }
 
@@ -438,7 +515,7 @@ function deleteNick(id) {
 }
 
 function filterQuotaAvailableModels(models) {
-  return (Array.isArray(models) ? models : [])
+  return sanitizeModelsList(models)
     .map((m) => ({
       ...m,
       provider: m.provider || providerOf(m.id),
@@ -459,20 +536,33 @@ function availableNickModels(catalogNicks) {
       : Array.isArray(catalogNicks)
       ? catalogNicks
       : [];
-  return list
-    .filter((n) => Boolean(n && n.loggedIn && n.canPin && n.readyState !== 'needs_verification' && n.readyState !== 'exhausted'))
+  return sanitizeNicksList(list)
+    .filter((n) => {
+      const canDispatch = Boolean((n.loggedIn && n.canPin) || n.canSwitchAndPin);
+      return Boolean(
+        canDispatch &&
+          n.readyState !== 'needs_verification' &&
+          n.readyState !== 'exhausted' &&
+          n.readyState !== 'offline'
+      );
+    })
     .map((n) => {
       const baseModels = Array.isArray(n.models) ? n.models : Array.isArray(n.availableModels) ? n.availableModels : [];
       const filtered = filterQuotaAvailableModels(baseModels);
       const readyState = n.readyState || (filtered.length > 0 || baseModels.length === 0 ? 'ready' : 'exhausted');
-      const isReady = n.isReady !== undefined ? Boolean(n.isReady) : Boolean(readyState === 'ready' && n.loggedIn && n.canPin);
+      const canDispatch = Boolean((n.loggedIn && n.canPin) || n.canSwitchAndPin);
+      const isReady = n.isReady !== undefined ? Boolean(n.isReady) : Boolean(readyState === 'ready' && canDispatch);
       return {
         ...n,
+        provider: normalizeProvider(n.provider) || n.provider || 'antigravity',
         email: sanitizeEmail(n.email),
         planTier: n.planTier || null,
         readyState,
         isReady,
         isCurrent: Boolean(n.isCurrent),
+        canActivate: Boolean(n.canActivate),
+        canSwitchAndPin: Boolean(n.canSwitchAndPin),
+        readyQuotaPct: typeof n.readyQuotaPct === 'number' ? n.readyQuotaPct : 0,
         quotaGrid: Array.isArray(n.quotaGrid) ? n.quotaGrid : null,
         models: filtered,
         availableModels: filtered,
@@ -581,7 +671,6 @@ function validateTask(t, availableIds = null, nickCatalog = null) {
   const nickMap = toNickMap(nickCatalog);
   const hasAnyNickId = agents.some((a) => Boolean(a && a.nickId));
   const useNickValidation = nickMap !== null || hasAnyNickId;
-  const byomPoolAccounts = new Set();
 
   agents.forEach((a, i) => {
     if (!useNickValidation) {
@@ -607,16 +696,17 @@ function validateTask(t, availableIds = null, nickCatalog = null) {
       errors.push(`Agent ${i + 1}: nick "${a.nickId}" không tồn tại.`);
       if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
     } else {
-      if (nick.authMode === 'byom-chatgpt') {
-        byomPoolAccounts.add(nick.byomAccountId || nick.id);
-      }
+      const canDispatchNick = Boolean((nick.loggedIn && nick.canPin) || nick.canSwitchAndPin);
       if (nick.readyState === 'needs_verification') {
         errors.push(`Agent ${i + 1}: nick "${nick.email || nick.label}" cần xác minh web trước khi dùng.`);
         if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
-      } else if (!nick.loggedIn) {
+      } else if (nick.readyState === 'exhausted') {
+        errors.push(`Agent ${i + 1}: nick "${nick.email || nick.label}" đã hết lượt khả dụng.`);
+        if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
+      } else if (!nick.loggedIn && !nick.canSwitchAndPin) {
         errors.push(`Agent ${i + 1}: nick "${nick.label}" chưa đăng nhập.`);
         if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
-      } else if (!nick.canPin) {
+      } else if (!canDispatchNick) {
         errors.push(`Agent ${i + 1}: không thể ghim nick "${nick.label}" (${nick.pinReason || 'backend không xác nhận cô lập được'}).`);
         if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
       } else if (!a.model) {
@@ -634,12 +724,6 @@ function validateTask(t, availableIds = null, nickCatalog = null) {
 
     if (!a.mission) errors.push(`Agent ${i + 1}: chưa ghi nhiệm vụ.`);
   });
-
-  if (byomPoolAccounts.size >= 2) {
-    errors.push(
-      'Không thể giao việc cùng lượt cho 2 nick ChatGPT khác nhau trong pool agy-byom (pool chỉ active cố định 1 nick mỗi lượt). Hãy dùng nick codex-home độc lập cho nick GPT thứ 2 trở đi.'
-    );
-  }
 
   return { ok: errors.length === 0, errors };
 }
@@ -677,8 +761,11 @@ module.exports = {
   NICK_PROVIDERS,
   NICK_AUTH_MODES,
   NICK_ID_RE,
+  normalizeProvider,
   providerOf,
   parsePercent,
+  sanitizeModelsList,
+  sanitizeNicksList,
   loadModels,
   availableModels,
   verifySafeNickPath,

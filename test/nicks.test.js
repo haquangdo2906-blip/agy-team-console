@@ -1,0 +1,170 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+if (!process.env.AGY_TEAM_DATA) {
+  process.env.AGY_TEAM_DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-team-nicks-test-'));
+}
+
+const store = require('../src/lib/store');
+const status = require('../src/lib/status');
+const prompt = require('../src/lib/prompt');
+
+test('sanitizeNicksList & sanitizeModelsList purge BDDevLab, BYOM, chatgpt1, gpt-5812f5 and unify provider=gpt', () => {
+  // 1. Write dirty legacy models.json directly to disk and verify loadModels() cleans it automatically
+  store.writeJson(store.FILES.models, {
+    capturedAt: '2026-12-05T00:00:00Z',
+    models: [
+      { id: 'byom/gpt-6.2-sol-high', displayName: 'GPT-6.2-Sol (High)', quotaRemaining: null },
+      { id: 'bddevlab-model-1', displayName: 'BDDevLab Special', quotaRemaining: '100%' },
+      { id: 'custom-1', displayName: 'BDVDevLab Gateway Route', quotaRemaining: '100%' },
+      { id: 'gemini-4-carbon-high', displayName: 'Gemini 4 Carbon (High)', quotaRemaining: '88%' },
+      { id: 'gpt-5.3-codex', displayName: 'GPT-5.3 Codex', quotaRemaining: '65%' },
+      { id: 'o3-pro', displayName: 'o3-pro', quotaRemaining: '65%' },
+    ],
+  });
+
+  const loadedModels = store.loadModels();
+  assert.deepStrictEqual(
+    loadedModels.models.map((m) => m.id),
+    ['gemini-4-carbon-high', 'gpt-5.3-codex', 'o3-pro']
+  );
+  assert.strictEqual(loadedModels.models[1].provider, 'gpt');
+  assert.strictEqual(loadedModels.models[2].provider, 'gpt');
+
+  // 2. Write dirty legacy nicks.json directly to disk and verify loadNicks() purges all forbidden entries & normalizes codex/chatgpt/openai -> gpt
+  const validCodexDir = store.nickProfileDir('clean-codex-2');
+  const validAgDir = store.nickProfileDir('clean-ag-2');
+  store.writeJson(store.FILES.nicks, {
+    version: 1,
+    nicks: [
+      { id: 'bddevlab', label: 'BDDevLab', provider: 'chatgpt', authMode: 'byom-api', modelIds: ['byom/x'] },
+      { id: 'custom-bdv', label: 'BDVDevLab API', provider: 'antigravity', authMode: 'ag-profile', profileDir: validAgDir },
+      { id: 'chatgpt1', label: 'ChatGPT 1', provider: 'chatgpt', authMode: 'codex-home', profileDir: validCodexDir },
+      { id: 'gpt-5812f5', label: 'Nick ChatGPT 1', provider: 'chatgpt', authMode: 'byom-chatgpt', byomAccountId: '5812f5' },
+      { id: 'api-legacy', label: 'Nick API (BYOM)', provider: 'claude', authMode: 'byom-api' },
+      { id: 'clean-codex-2', label: 'GPT · Codex #2', provider: 'openai', authMode: 'codex-home', profileDir: validCodexDir, email: 'cx2@example.com' },
+      { id: 'clean-ag-2', label: 'Antigravity #2', provider: 'antigravity', authMode: 'ag-profile', profileDir: validAgDir, email: 'ag2@example.com' },
+    ],
+  });
+
+  const loadedNicks = store.loadNicks();
+  assert.deepStrictEqual(
+    loadedNicks.map((n) => n.id),
+    ['clean-codex-2', 'clean-ag-2']
+  );
+  assert.strictEqual(loadedNicks[0].provider, 'gpt');
+  assert.strictEqual(loadedNicks[1].provider, 'antigravity');
+});
+
+test('normalizePlanTier & canonicalizeCockpitModelMetric map real Cockpit tiers and parenthesized metrics accurately', () => {
+  assert.strictEqual(status.normalizePlanTier('g1-ultra-tier'), 'ULTRA');
+  assert.strictEqual(status.normalizePlanTier('g1-pro-tier'), 'PRO');
+  assert.strictEqual(status.normalizePlanTier('free-tier'), 'FREE');
+  assert.strictEqual(status.normalizePlanTier('plus'), 'PLUS');
+  assert.strictEqual(status.normalizePlanTier('team'), 'PRO');
+  assert.strictEqual(status.normalizePlanTier('business'), 'PRO');
+  assert.strictEqual(status.normalizePlanTier('enterprise'), 'PRO');
+
+  assert.strictEqual(status.canonicalizeCockpitModelMetric('claude-opus-5.5-(high)'), 'claude-opus-5-5-high');
+  assert.strictEqual(status.canonicalizeCockpitModelMetric('claude-sonnet-5.5-(medium)'), 'claude-sonnet-5-5-medium');
+  assert.strictEqual(status.canonicalizeCockpitModelMetric('gemini-4-carbon-(high)'), 'gemini-4-carbon-high');
+  assert.strictEqual(status.canonicalizeCockpitModelMetric('gemini-4-hydrogen-(xhigh)'), 'gemini-4-hydrogen-xhigh');
+  assert.strictEqual(status.canonicalizeCockpitModelMetric('gemini-4-neon-(low)'), 'gemini-4-neon-low');
+  assert.strictEqual(status.canonicalizeCockpitModelMetric('gemini-5h'), '');
+  assert.strictEqual(status.canonicalizeCockpitModelMetric('gemini-3.8-flash-tiered'), '');
+
+  // GPT · Codex FREE plan gets only codex-mini-latest
+  const freeGpt = status.buildGptCodexModelsForPlan({ planTier: 'FREE', shortPct: 50, weeklyPct: 80 });
+  assert.deepStrictEqual(freeGpt.map((m) => m.id), ['codex-mini-latest']);
+  assert.strictEqual(freeGpt[0].quotaPercent, 50);
+  assert.strictEqual(freeGpt[0].weeklyPercent, 80);
+});
+
+test('availableNickModels & readyQuotaPct support UI ready-threshold range slider and clean prompt generation', async () => {
+  const projDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-nicks-proj-'));
+  const syntheticCatalog = [
+    {
+      id: 'ag-default',
+      label: 'AG Ultra 60%',
+      email: 'u60@example.com',
+      provider: 'antigravity',
+      authMode: 'ag-default',
+      cockpitAccountId: 'ck-1',
+      planTier: 'ULTRA',
+      isCurrent: true,
+      readyState: 'ready',
+      isReady: true,
+      cockpitReady: true,
+      canActivate: true,
+      canSwitchAndPin: true,
+      readyQuotaPct: 60,
+      loggedIn: true,
+      canPin: true,
+      models: [{ id: 'gemini-4-carbon-high', quotaRemaining: '60%', weeklyRemaining: '70%' }],
+      availableModels: [{ id: 'gemini-4-carbon-high', quotaRemaining: '60%', quotaPercent: 60, weeklyRemaining: '70%', weeklyPercent: 70 }],
+    },
+    {
+      id: 'ag-ck-high',
+      label: 'AG Ultra 93%',
+      email: 'u93@example.com',
+      provider: 'antigravity',
+      authMode: 'ag-profile',
+      cockpitAccountId: 'ck-2',
+      planTier: 'ULTRA',
+      isCurrent: false,
+      readyState: 'ready',
+      isReady: true,
+      cockpitReady: true,
+      canActivate: true,
+      canSwitchAndPin: true,
+      readyQuotaPct: 93,
+      loggedIn: false,
+      canPin: false,
+      models: [{ id: 'gemini-4-neon-high', quotaRemaining: '93%', weeklyRemaining: '86%' }],
+      availableModels: [{ id: 'gemini-4-neon-high', quotaRemaining: '93%', quotaPercent: 93, weeklyRemaining: '86%', weeklyPercent: 86 }],
+    },
+    {
+      id: 'codex-default',
+      label: 'GPT · Codex Exhausted',
+      email: 'cx0@example.com',
+      provider: 'gpt',
+      authMode: 'codex-default',
+      planTier: 'PLUS',
+      isCurrent: true,
+      readyState: 'exhausted',
+      isReady: false,
+      canActivate: true,
+      canSwitchAndPin: false,
+      readyQuotaPct: 0,
+      loggedIn: true,
+      canPin: false,
+      models: [{ id: 'gpt-5.3-codex', quotaRemaining: '0%', weeklyRemaining: '20%' }],
+      availableModels: [],
+    },
+  ];
+
+  const readyList = store.availableNickModels(syntheticCatalog);
+  assert.strictEqual(readyList.length, 2);
+  assert.strictEqual(readyList.filter((n) => n.readyQuotaPct >= 75).length, 1);
+  assert.strictEqual(readyList.filter((n) => n.readyQuotaPct >= 75)[0].email, 'u93@example.com');
+
+  const task = store.normalizeTask({
+    title: 'Clean v0.7 Prompt',
+    project: projDir,
+    agents: [
+      { name: 'backend', nickId: 'ag-default', model: 'gemini-4-carbon-high', mission: 'Build API' },
+      { name: 'worker2', nickId: 'ag-ck-high', model: 'gemini-4-neon-high', mission: 'Verify UI' },
+    ],
+  });
+  const v = store.validateTask(task, null, syntheticCatalog);
+  assert.strictEqual(v.ok, true, v.errors.join('; '));
+
+  const outPrompt = prompt.buildTaskPrompt(task, 'models.json', syntheticCatalog);
+  assert.doesNotMatch(outPrompt, /agy-byom|byom-chatgpt|byom-api|byomAccountId|byomProviderId/i);
+  assert.match(outPrompt, /"launchMechanism":\s*"swarm_worker"/);
+});
