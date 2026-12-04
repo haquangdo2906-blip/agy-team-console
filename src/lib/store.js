@@ -17,6 +17,8 @@ const NICK_PROVIDERS = ['antigravity', 'chatgpt', 'claude', 'codex'];
 const NICK_AUTH_MODES = ['ag-default', 'ag-adc', 'byom-chatgpt', 'byom-api', 'codex-home', 'ag-windows-user'];
 const NICK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 
+const MAX_RENAME_ATTEMPTS = 6;
+
 function ensureDir(dir = DATA_DIR) {
   fs.mkdirSync(dir, { recursive: true });
 }
@@ -49,44 +51,32 @@ function sleepSync(ms) {
   }
 }
 
+function isSubPath(parentPath, childPath) {
+  const rel = path.relative(parentPath, childPath);
+  return Boolean(rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !rel.startsWith('../') && !path.isAbsolute(rel));
+}
+
 function writeJson(file, data) {
   ensureDir();
   ensureDir(path.dirname(file));
   const tmp = makeTmpPath(file);
   const payload = JSON.stringify(data, null, 2) + '\n';
   fs.writeFileSync(tmp, payload, 'utf8');
-  let lastErr = null;
-  for (let attempt = 0; attempt <= 4; attempt++) {
+  for (let attempt = 1; attempt <= MAX_RENAME_ATTEMPTS; attempt++) {
     try {
       fs.renameSync(tmp, file);
-      lastErr = null;
-      break;
+      return;
     } catch (err) {
-      lastErr = err;
-      if (isRetryableRenameError(err)) {
-        if (attempt < 4) {
-          sleepSync(12 * (attempt + 1));
-          continue;
-        }
-      } else {
-        try {
-          fs.unlinkSync(tmp);
-        } catch {
-          // ignore cleanup failure
-        }
-        throw err;
+      if (isRetryableRenameError(err) && attempt < MAX_RENAME_ATTEMPTS) {
+        sleepSync(15 * attempt);
+        continue;
       }
-    }
-  }
-  if (lastErr) {
-    try {
-      fs.copyFileSync(tmp, file);
-    } finally {
       try {
         fs.unlinkSync(tmp);
       } catch {
         // ignore cleanup failure
       }
+      throw err;
     }
   }
 }
@@ -102,38 +92,21 @@ function writeJsonAsync(file, data) {
     const tmp = makeTmpPath(key);
     const payload = JSON.stringify(data, null, 2) + '\n';
     await fs.promises.writeFile(tmp, payload, 'utf8');
-    let lastErr = null;
-    for (let attempt = 0; attempt <= 4; attempt++) {
+    for (let attempt = 1; attempt <= MAX_RENAME_ATTEMPTS; attempt++) {
       try {
         await fs.promises.rename(tmp, key);
-        lastErr = null;
-        break;
+        return;
       } catch (err) {
-        lastErr = err;
-        if (isRetryableRenameError(err)) {
-          if (attempt < 4) {
-            await new Promise((r) => setTimeout(r, 15 * (attempt + 1)));
-            continue;
-          }
-        } else {
-          try {
-            await fs.promises.unlink(tmp);
-          } catch {
-            // ignore cleanup failure
-          }
-          throw err;
+        if (isRetryableRenameError(err) && attempt < MAX_RENAME_ATTEMPTS) {
+          await new Promise((r) => setTimeout(r, 15 * attempt));
+          continue;
         }
-      }
-    }
-    if (lastErr) {
-      try {
-        await fs.promises.copyFile(tmp, key);
-      } finally {
         try {
           await fs.promises.unlink(tmp);
         } catch {
           // ignore cleanup failure
         }
+        throw err;
       }
     }
   };
@@ -205,10 +178,30 @@ function nickProfileDir(nickId) {
   const resolvedData = path.resolve(DATA_DIR);
   const resolvedNicksRoot = path.resolve(DATA_DIR, 'nicks');
   const resolvedDir = path.resolve(dir);
-  if (!resolvedDir.startsWith(resolvedData + path.sep) || !resolvedDir.startsWith(resolvedNicksRoot + path.sep)) {
+  if (!isSubPath(resolvedData, resolvedDir) || !isSubPath(resolvedNicksRoot, resolvedDir)) {
     throw new Error('Đường dẫn profile nick nằm ngoài DATA_DIR');
   }
   return dir;
+}
+
+function validateProfileDirInsideNicks(dirPath) {
+  const resolvedNicksRoot = path.resolve(DATA_DIR, 'nicks');
+  const resolvedDir = path.resolve(String(dirPath));
+  if (!isSubPath(resolvedNicksRoot, resolvedDir)) {
+    throw new Error('Đường dẫn profile nick nằm ngoài thư mục nicks cho phép');
+  }
+  if (fs.existsSync(resolvedDir)) {
+    const realRoot = fs.existsSync(resolvedNicksRoot)
+      ? fs.realpathSync(resolvedNicksRoot)
+      : fs.existsSync(DATA_DIR)
+      ? path.join(fs.realpathSync(DATA_DIR), 'nicks')
+      : resolvedNicksRoot;
+    const realDir = fs.realpathSync(resolvedDir);
+    if (!isSubPath(realRoot, realDir)) {
+      throw new Error('Đường dẫn thực của profile nick trỏ ra ngoài thư mục nicks cho phép');
+    }
+  }
+  return String(dirPath).trim();
 }
 
 function generateNickId(prefix = 'nick') {
@@ -257,17 +250,22 @@ function normalizeNick(nick, { allowAutoId = true } = {}) {
   const label = String(src.label || id).trim() || id;
 
   let profileDir = null;
-  if (src.profileDir != null && String(src.profileDir).trim() !== '') {
+  if (authMode === 'codex-home' || authMode === 'ag-adc') {
+    if (src.profileDir != null && String(src.profileDir).trim() !== '') {
+      profileDir = validateProfileDirInsideNicks(src.profileDir);
+    } else {
+      profileDir = nickProfileDir(id);
+    }
+  } else if (src.profileDir != null && String(src.profileDir).trim() !== '') {
     profileDir = String(src.profileDir).trim();
-  } else if (authMode === 'codex-home' || authMode === 'ag-adc') {
-    profileDir = nickProfileDir(id);
   }
 
   let modelIds = [];
   if (Array.isArray(src.modelIds)) {
     modelIds = src.modelIds.map((m) => String(m || '').trim()).filter(Boolean);
   } else if (src.defaultModel != null && String(src.defaultModel).trim() !== '') {
-    modelIds = [String(src.defaultModel).trim()];
+    const dm = String(src.defaultModel).trim();
+    modelIds = [dm.startsWith('byom/') ? dm : `byom/${dm}`];
   }
 
   const byomProviderId =

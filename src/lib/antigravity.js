@@ -58,6 +58,7 @@ async function callLs(method, body, env = process.env) {
   const targetUrl = new URL(`/product.v1.ConversationService/${method}`, `http://${addr}`).toString();
   const res = await fetch(targetUrl, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       'Content-Type': 'application/json',
       'Connect-Protocol-Version': '1',
