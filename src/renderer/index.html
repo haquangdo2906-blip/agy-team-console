@@ -8,8 +8,16 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand"><span class="mark">AG</span> <span id="brand-sub">Team Console</span></div>
-    <nav class="tabs">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">
+        <svg class="brand-svg" width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M10 2.2L17.2 6.3V13.7L10 17.8L2.8 13.7V6.3L10 2.2Z"/>
+          <path d="M10 7.2V12.8M7.2 10H12.8"/>
+        </svg>
+      </span>
+      <span class="brand-text"><strong class="brand-name">AGY</strong> <span id="brand-sub">Team Console</span></span>
+    </div>
+    <nav class="tabs" aria-label="Điều hướng chính">
       <button class="tab-btn" data-view="board" id="tab-board">Việc</button>
       <button class="tab-btn" data-view="office" id="tab-office">Văn phòng</button>
       <button class="tab-btn" data-view="accounts" id="tab-accounts">Tài khoản</button>
@@ -27,7 +35,7 @@
           <div id="theme-accents" class="swatches"></div>
         </div>
       </div>
-      <button id="btn-new" class="btn primary" type="button">+ Lên kèo mới</button>
+      <button id="btn-new" class="btn primary" type="button">Lên kèo mới</button>
     </div>
   </header>
 
@@ -91,7 +99,11 @@
 
             <div class="ck-toolbar">
               <div class="ck-search-wrap">
-                <input id="ck-search" type="search" placeholder="Tìm kiếm tài khoản (Gmail, tên nick, ULTRA/PRO/FREE)..." autocomplete="off" />
+                <svg class="svg-ic ck-search-ic" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="7.2" cy="7.2" r="4.2" />
+                  <path d="M10.3 10.3L13.2 13.2" />
+                </svg>
+                <input id="ck-search" type="search" aria-label="Tìm kiếm tài khoản" placeholder="Tìm kiếm tài khoản (Gmail, tên nick, ULTRA/PRO/FREE)..." autocomplete="off" />
               </div>
 
               <div id="ck-platform-pills" class="ck-filter-pills" role="group" aria-label="Lọc nền tảng">
@@ -110,13 +122,13 @@
               </div>
 
               <div class="ck-toolbar-right">
-                <select id="ck-sort" class="ck-sort-select" title="Sắp xếp tài khoản">
+                <select id="ck-sort" class="ck-sort-select" title="Sắp xếp tài khoản" aria-label="Sắp xếp tài khoản">
                   <option value="quota" id="opt-sort-quota">Theo tổng hạn mức</option>
                   <option value="ready" id="opt-sort-ready">Ưu tiên nick Sẵn sàng</option>
                   <option value="recent" id="opt-sort-recent">Mới chuyển gần đây</option>
                 </select>
-                <button id="ck-btn-add-nick" class="btn small" type="button">+ Thêm nick</button>
-                <button id="btn-refresh-models" class="btn small" type="button">↻ Làm mới</button>
+                <button id="ck-btn-add-nick" class="btn small" type="button">Thêm nick</button>
+                <button id="btn-refresh-models" class="btn small" type="button">Làm mới</button>
                 <button id="ck-btn-open-cockpit" class="btn ghost small" type="button" title="Mở ứng dụng Cockpit Tools">Cockpit Tools</button>
               </div>
             </div>
@@ -219,7 +231,7 @@
   </div>
 
   <div id="drawer-backdrop" class="drawer-backdrop" hidden>
-    <aside id="drawer" class="drawer" role="dialog" aria-modal="true" hidden>
+    <aside id="drawer" class="drawer" role="dialog" aria-modal="true" aria-label="Chi tiết công việc" hidden>
       <div class="drawer-resize drawer-resize-w" data-resize="w" title="Kéo cạnh trái để chỉnh độ rộng"></div>
       <div class="drawer-resize drawer-resize-e" data-resize="e" title="Kéo cạnh phải để chỉnh độ rộng"></div>
       <div class="drawer-resize drawer-resize-s" data-resize="s" title="Kéo cạnh dưới để chỉnh chiều cao"></div>
@@ -229,7 +241,7 @@
       <div class="drawer-head">
         <div class="drawer-head-main grow">
           <span id="d-status-pill" class="status-pill">Hàng đợi</span>
-          <input id="d-title" class="title-input grow" placeholder="Đặt tên việc (VD: Fix giao diện + chia 2 agent theo 2 nick)" />
+          <input id="d-title" class="title-input grow" aria-label="Tên công việc" placeholder="Đặt tên việc (VD: Fix giao diện + chia 2 agent theo 2 nick)" />
         </div>
         <span id="d-dirty" class="dirty-pill" hidden>Chưa lưu</span>
         <div class="drawer-size-presets" role="group" aria-label="Cỡ khung Việc mới">
@@ -243,16 +255,16 @@
       <div class="drawer-body">
         <div class="modal-section">
           <div class="section-head">
-            <span id="lbl-sec-goal">1. Mục tiêu cần chốt</span>
+            <span class="sec-title-wrap"><span class="step-badge" aria-hidden="true">1</span><span id="lbl-sec-goal">Mục tiêu cần chốt</span></span>
           </div>
           <label class="field">
-            <textarea id="d-goal" rows="2" placeholder="Viết gọn kết quả muốn thu về sau khi đội agent chạy xong"></textarea>
+            <textarea id="d-goal" rows="2" aria-labelledby="lbl-sec-goal" placeholder="Viết gọn kết quả muốn thu về sau khi đội agent chạy xong"></textarea>
           </label>
         </div>
 
         <div class="modal-section">
           <div class="section-head">
-            <span id="lbl-sec-conv">2. Folder Conversations của Antigravity &amp; Chọn Phiên Chat</span>
+            <span class="sec-title-wrap"><span class="step-badge" aria-hidden="true">2</span><span id="lbl-sec-conv">Folder Conversations của Antigravity &amp; Chọn Phiên Chat</span></span>
             <button id="d-open-ag" class="btn ghost small" type="button">Mở Antigravity</button>
           </div>
 
@@ -272,7 +284,7 @@
               <button id="d-refresh-convs" class="btn ghost small push-right" type="button">Làm mới list chat</button>
             </div>
             <div id="d-conv-existing-wrap" class="conv-existing-wrap" hidden>
-              <select id="d-link" class="grow"></select>
+              <select id="d-link" class="grow" aria-label="Chọn phiên chat hiện có"></select>
             </div>
             <div id="d-conv-hint" class="muted small">Khi bấm Giao việc hoặc Copy prompt, bạn dán vào chat mới trong Antigravity (hoặc app tự mở chat mới nếu đã nối dây LS).</div>
           </div>
@@ -281,7 +293,7 @@
         <div class="modal-section">
           <div class="section-head wrap-row">
             <div class="row wrap-row">
-              <span id="lbl-sec-agents">3. Chia đội Agent theo Nick (Ô vuông tự giãn nở)</span>
+              <span class="sec-title-wrap"><span class="step-badge" aria-hidden="true">3</span><span id="lbl-sec-agents">Chia đội Agent theo Nick (Ô vuông tự giãn nở)</span></span>
               <span id="d-avail" class="muted small"></span>
             </div>
             <div class="tile-scale-wrap">
@@ -296,7 +308,7 @@
           <div id="d-agents" class="agents-grid"></div>
 
           <div class="row between-row">
-            <button id="d-add-agent" class="btn ghost small" type="button">+ Thêm Agent</button>
+            <button id="d-add-agent" class="btn ghost small" type="button">Thêm Agent</button>
             <label class="check"><input type="checkbox" id="d-codex" /> <span id="lbl-codex-check">Ghép nhánh xong nhờ Codex soi lại code</span></label>
           </div>
         </div>
@@ -305,7 +317,7 @@
 
         <div id="d-chat-wrap" class="modal-section" hidden>
           <div class="section-head">
-            <span id="lbl-sec-chat">4. Diễn biến trong phiên Chat / Swarm đã gắn</span>
+            <span class="sec-title-wrap"><span class="step-badge" aria-hidden="true">4</span><span id="lbl-sec-chat">Diễn biến trong phiên Chat / Swarm đã gắn</span></span>
             <span id="d-run" class="muted small"></span>
           </div>
           <div id="d-chat" class="chat"></div>
