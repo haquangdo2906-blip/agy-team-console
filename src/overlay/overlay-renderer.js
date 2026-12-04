@@ -10,6 +10,31 @@
   let visible = true;
   let flashTimer = null;
 
+  const motionQuery =
+    typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+  let reduceMotion = Boolean(motionQuery && motionQuery.matches);
+  if (motionQuery && typeof motionQuery.addEventListener === 'function') {
+    motionQuery.addEventListener('change', (ev) => {
+      reduceMotion = Boolean(ev.matches);
+    });
+  }
+
+  // High-contrast (>= 9.5:1 WCAG AAA) Studio Precision surface pairs keyed by agent-feed palette hex
+  const HIGH_CONTRAST_TONES = {
+    '#10b981': { tagBg: '#34d399', tagFg: '#04120c', border: '#34d399', pointer: '#34d399' },
+    '#06b6d4': { tagBg: '#22d3ee', tagFg: '#041318', border: '#22d3ee', pointer: '#22d3ee' },
+    '#8b5cf6': { tagBg: '#c4b5fd', tagFg: '#140b2e', border: '#a78bfa', pointer: '#a78bfa' },
+    '#f59e0b': { tagBg: '#fbbf24', tagFg: '#170e02', border: '#fbbf24', pointer: '#fbbf24' },
+    '#f43f5e': { tagBg: '#fda4af', tagFg: '#1f060b', border: '#fb7185', pointer: '#fb7185' },
+    '#3b82f6': { tagBg: '#93c5fd', tagFg: '#061226', border: '#60a5fa', pointer: '#60a5fa' },
+  };
+
+  function resolveAccessibleTone(rawHex) {
+    const key = String(rawHex || '').trim().toLowerCase();
+    if (HIGH_CONTRAST_TONES[key]) return HIGH_CONTRAST_TONES[key];
+    return HIGH_CONTRAST_TONES['#10b981'];
+  }
+
   function makeCursorNode() {
     const root = document.createElement('div');
     root.className = 'agent-cursor';
@@ -26,7 +51,7 @@
     svg.setAttribute('class', 'cursor-svg');
     const pathEl = document.createElementNS(svgNS, 'path');
     pathEl.setAttribute('d', 'M4 2.5L20.2 10.6L12.6 13.1L9.6 20.6L4 2.5Z');
-    pathEl.setAttribute('stroke', '#ffffff');
+    pathEl.setAttribute('stroke', '#f8fafc');
     pathEl.setAttribute('stroke-width', '1.6');
     pathEl.setAttribute('stroke-linejoin', 'round');
     svg.appendChild(pathEl);
@@ -64,17 +89,20 @@
 
   function updateCursorDom(state, agent) {
     const { dom } = state;
+    const tone = resolveAccessibleTone(agent.color);
     dom.root.className = `agent-cursor ${agent.working ? 'is-working' : 'is-idle'}`;
-    dom.pathEl.setAttribute('fill', agent.color);
-    dom.pulse.style.background = agent.color;
-    dom.card.style.borderColor = agent.working ? agent.color : 'rgba(255,255,255,0.14)';
+    dom.pathEl.setAttribute('fill', tone.pointer);
+    dom.pulse.style.backgroundColor = tone.pointer;
+    dom.card.style.borderColor = agent.working ? tone.border : 'rgba(255, 255, 255, 0.15)';
     dom.card.style.boxShadow = agent.working
-      ? `0 10px 28px rgba(0, 0, 0, 0.48), 0 0 18px ${agent.glow}`
-      : '0 8px 22px rgba(0, 0, 0, 0.38)';
-    dom.tag.style.background = agent.color;
+      ? '0 6px 14px rgba(0, 0, 0, 0.44)'
+      : '0 4px 10px rgba(0, 0, 0, 0.34)';
+    dom.tag.style.backgroundColor = tone.tagBg;
+    dom.tag.style.color = tone.tagFg;
     dom.tag.textContent = agent.handle;
     dom.model.textContent = agent.model;
-    dom.badge.textContent = agent.badge;
+    dom.badge.textContent =
+      agent.stepIndex && Number(agent.stepIndex) > 0 ? `${agent.badge} · #${agent.stepIndex}` : agent.badge;
     dom.headline.textContent = agent.headline;
     dom.detail.textContent = agent.detail || '';
     dom.detail.hidden = !agent.detail;
@@ -82,14 +110,15 @@
 
   function applySnapshot(payload) {
     const list = payload && Array.isArray(payload.agents) ? payload.agents : [];
+    const swarmTitle = payload && typeof payload.swarmTitle === 'string' ? payload.swarmTitle.trim() : '';
     const seen = new Set();
     const vw = window.innerWidth || 1440;
     const vh = window.innerHeight || 900;
 
     list.forEach((agent, idx) => {
       seen.add(agent.id);
-      const tx = Math.min(vw - 340, Math.max(28, agent.nx * vw));
-      const ty = Math.min(vh - 150, Math.max(32, agent.ny * vh));
+      const tx = Math.min(vw - 348, Math.max(28, agent.nx * vw));
+      const ty = Math.min(vh - 154, Math.max(32, agent.ny * vh));
 
       let st = actors.get(agent.id);
       if (!st) {
@@ -122,14 +151,15 @@
     }
 
     const workingCount = list.filter((a) => a.working).length;
+    const prefix = swarmTitle ? `AGY Live · ${swarmTitle}` : 'AGY Live';
     if (!visible) {
-      hudText.textContent = `AG Live Cursors · Tạm ẩn (${list.length} agent)`;
+      hudText.textContent = `${prefix} · Tạm ẩn (${list.length} agent)`;
       hudDot.className = 'hud-dot paused';
     } else if (list.length === 0) {
-      hudText.textContent = 'AG Live Cursors · Đang trực chờ agent chạy';
+      hudText.textContent = 'AGY Live · Đang trực chờ agent chạy';
       hudDot.className = 'hud-dot paused';
     } else {
-      hudText.textContent = `AG Live · ${workingCount}/${list.length} agent đang thao tác`;
+      hudText.textContent = `${prefix} · ${workingCount}/${list.length} agent đang thao tác`;
       hudDot.className = workingCount > 0 ? 'hud-dot' : 'hud-dot paused';
     }
   }
@@ -137,34 +167,45 @@
   function tick(nowMs) {
     const t = nowMs * 0.001;
     for (const st of actors.values()) {
-      const wobbleX = st.working ? Math.sin(t * 1.9 + st.phaseSeed) * 18 + Math.cos(t * 3.1 + st.phaseSeed) * 6 : Math.sin(t * 0.6 + st.phaseSeed) * 3;
-      const wobbleY = st.working ? Math.cos(t * 1.5 + st.phaseSeed) * 12 + Math.sin(t * 2.7 + st.phaseSeed) * 5 : Math.cos(t * 0.5 + st.phaseSeed) * 2;
-      const goalX = st.tx + wobbleX;
-      const goalY = st.ty + wobbleY;
-      st.x += (goalX - st.x) * 0.085;
-      st.y += (goalY - st.y) * 0.085;
+      let goalX = st.tx;
+      let goalY = st.ty;
+      if (!reduceMotion) {
+        const wobbleX = st.working
+          ? Math.sin(t * 1.9 + st.phaseSeed) * 16 + Math.cos(t * 3.1 + st.phaseSeed) * 5
+          : Math.sin(t * 0.6 + st.phaseSeed) * 2.5;
+        const wobbleY = st.working
+          ? Math.cos(t * 1.5 + st.phaseSeed) * 11 + Math.sin(t * 2.7 + st.phaseSeed) * 4
+          : Math.cos(t * 0.5 + st.phaseSeed) * 1.8;
+        goalX += wobbleX;
+        goalY += wobbleY;
+      }
+      const ease = reduceMotion ? 0.35 : 0.085;
+      st.x += (goalX - st.x) * ease;
+      st.y += (goalY - st.y) * ease;
       st.dom.root.style.transform = `translate3d(${st.x.toFixed(1)}px, ${st.y.toFixed(1)}px, 0)`;
     }
     requestAnimationFrame(tick);
   }
 
-  window.overlayApi.onSnapshot(applySnapshot);
+  if (window.overlayApi) {
+    window.overlayApi.onSnapshot(applySnapshot);
 
-  window.overlayApi.onVisibility((isVis) => {
-    visible = isVis;
-    stage.classList.toggle('is-hidden', !visible);
-    hudDot.className = visible ? 'hud-dot' : 'hud-dot paused';
-  });
+    window.overlayApi.onVisibility((isVis) => {
+      visible = isVis;
+      stage.classList.toggle('is-hidden', !visible);
+      hudDot.className = visible ? 'hud-dot' : 'hud-dot paused';
+    });
 
-  window.overlayApi.onRepoChange((info) => {
-    if (!info || !info.file) return;
-    flashEl.textContent = `Live cập nhật: ${info.file}`;
-    flashEl.hidden = false;
-    clearTimeout(flashTimer);
-    flashTimer = setTimeout(() => {
-      flashEl.hidden = true;
-    }, 2400);
-  });
+    window.overlayApi.onRepoChange((info) => {
+      if (!info || !info.file) return;
+      flashEl.textContent = `Live cập nhật: ${info.file}`;
+      flashEl.hidden = false;
+      clearTimeout(flashTimer);
+      flashTimer = setTimeout(() => {
+        flashEl.hidden = true;
+      }, 2400);
+    });
+  }
 
   requestAnimationFrame(tick);
 })();
