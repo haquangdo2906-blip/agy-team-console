@@ -120,14 +120,12 @@ function pinnableNicks() {
 }
 
 function unambiguousNickForModel(modelId) {
-  if (!modelId) return null;
-  const pinnable = pinnableNicks();
-  const byAvail = pinnable.filter((n) => nickAvailableModels(n).some((m) => m.id === modelId));
-  if (byAvail.length === 1) return byAvail[0];
-  if (byAvail.length > 1) return null;
-  const byKnown = pinnable.filter((n) => (n.models || []).some((m) => m.id === modelId));
-  if (byKnown.length === 1) return byKnown[0];
-  return null;
+  if (!modelId) return '';
+  const owners = S.nicks.filter(
+    (n) => n && ((n.models || []).some((m) => m.id === modelId) || (n.availableModels || []).some((m) => m.id === modelId))
+  );
+  if (owners.length !== 1) return '';
+  return owners[0].loggedIn && owners[0].canPin ? owners[0].id : '';
 }
 
 function defaultFirstNickId() {
@@ -211,9 +209,14 @@ function toast(t) {
 }
 
 function quotaBar(pct) {
-  const n = pct != null && Number.isFinite(Number(pct)) ? Number(pct) : null;
-  const bar = h('span', { class: `bar ${n !== null && n < 25 ? 'low' : ''}` }, h('i'));
-  bar.firstChild.style.width = `${n === null ? 100 : Math.min(100, Math.max(2, n))}%`;
+  if (pct === null || pct === undefined || !Number.isFinite(Number(pct))) {
+    const bar = h('span', { class: 'bar unknown', title: 'Lượt theo gói / chưa rõ %' }, h('i'));
+    bar.firstChild.style.width = '100%';
+    return bar;
+  }
+  const n = Number(pct);
+  const bar = h('span', { class: `bar ${n < 25 ? 'low' : ''}` }, h('i'));
+  bar.firstChild.style.width = `${Math.min(100, Math.max(2, n))}%`;
   return bar;
 }
 
@@ -410,7 +413,8 @@ function renderBoard() {
 
 function agentChipInfo(a) {
   const explicitNick = findNick(a.nickId);
-  const nick = explicitNick || (!a.nickId ? unambiguousNickForModel(a.model) : null);
+  const soleId = !a.nickId ? unambiguousNickForModel(a.model) : '';
+  const nick = explicitNick || (soleId ? findNick(soleId) : null);
   let nickPart = '';
   if (a.nickId) {
     const validPin = Boolean(explicitNick && explicitNick.loggedIn && explicitNick.canPin);
@@ -495,13 +499,11 @@ function ensureAgentNickDefaults(task) {
   task.agents.forEach((a) => {
     if (a.nickId) return;
     if (isSavedTask) {
-      const sole = unambiguousNickForModel(a.model);
-      a.nickId = sole ? sole.id : '';
+      a.nickId = unambiguousNickForModel(a.model) || '';
     } else if (!a.model) {
       a.nickId = defaultFirstNickId();
     } else {
-      const sole = unambiguousNickForModel(a.model);
-      a.nickId = sole ? sole.id : '';
+      a.nickId = unambiguousNickForModel(a.model) || '';
     }
   });
 }
@@ -587,6 +589,7 @@ function fillDrawer() {
   $('#d-status').textContent = t.status === 'done' ? 'Mở lại' : 'Đánh dấu xong';
   $('#d-status').hidden = !t.id || t.status === 'todo';
   $('#d-delete').hidden = !t.id;
+  $('#d-delete').disabled = Boolean(S.dispatching);
   resetDeleteConfirm();
   $('#d-dispatch').textContent = S.ag.connected ? 'Giao việc' : 'Giao việc (copy)';
   $('#d-dispatch').title = S.ag.connected ? 'Mở chat Antigravity mới với prompt này' : 'Copy prompt và chuyển sang Đang chạy; dán vào chat Antigravity';
@@ -900,14 +903,18 @@ async function dispatch() {
   if (S.dispatching || S.saving || !S.current) return;
   const reqToken = S.drawerToken;
   const origIdRef = { id: S.current.id };
+  const wasNewTask = !S.current.id;
   const snapRev = S.editRev;
   const snap = snapshotTaskFromDrawer();
   if (!snap) return;
   const isStillCurrent = () => Boolean(S.current) && S.drawerToken === reqToken && S.current.id === origIdRef.id;
 
   S.dispatching = true;
+  resetDeleteConfirm();
   const btn = $('#d-dispatch');
+  const delBtn = $('#d-delete');
   btn.disabled = true;
+  delBtn.disabled = true;
   try {
     if (!(await validateSnapshot(snap, reqToken, origIdRef))) return;
     const saved = await saveSnapshot(snap, reqToken, origIdRef, snapRev);
@@ -931,6 +938,7 @@ async function dispatch() {
       await api.copy(text);
       toast('Đã copy prompt. Dán vào chat Antigravity; gắn phiên swarm ở dưới khi nó chạy.');
     }
+    if (!wasNewTask && !S.tasks.some((x) => x.id === runningTask.id)) return;
     runningTask.status = 'running';
     const updated = await api.saveTask(runningTask);
     await loadTasks();
@@ -954,6 +962,7 @@ async function dispatch() {
   } finally {
     S.dispatching = false;
     btn.disabled = false;
+    delBtn.disabled = false;
   }
 }
 
@@ -984,7 +993,7 @@ async function toggleDone() {
 }
 
 async function deleteCurrent() {
-  if (!S.current || !S.current.id) return;
+  if (S.dispatching || !S.current || !S.current.id) return;
   const targetId = S.current.id;
   if (S.confirmDeleteId !== targetId) {
     S.confirmDeleteId = targetId;
@@ -1633,14 +1642,47 @@ function providerForm(fixedPreset, defaultModel, presets = []) {
   const presetSel = fixedPreset ? null : h('select', {}, presets.filter((p) => p !== 'anthropic').map((p) => h('option', { value: p }, p)));
   const model = h('input', { placeholder: 'Model ID', value: defaultModel, class: 'mono' });
   const key = h('input', { type: 'password', placeholder: 'API key', autocomplete: 'off' });
-  const btn = h('button', { class: 'btn small' }, fixedPreset ? 'Thêm API key Anthropic' : 'Thêm');
+  const btn = h('button', { type: 'button', class: 'btn small' }, fixedPreset ? 'Thêm API key Anthropic' : 'Thêm');
   btn.addEventListener('click', async () => {
-    const rawKey = key.value;
+    const preset = fixedPreset || (presetSel ? presetSel.value : 'gemini');
+    const modelVal = model.value.trim();
+    const rawKey = key.value.trim();
+    if (!modelVal) {
+      toast('Nhập Model ID.');
+      model.focus();
+      return;
+    }
+    if (!rawKey || rawKey.length < 8) {
+      toast('Nhập API key hợp lệ (ít nhất 8 ký tự).');
+      key.focus();
+      return;
+    }
     key.value = '';
     btn.disabled = true;
     try {
-      const r = await api.addProvider({ preset: fixedPreset || presetSel.value, model: model.value.trim(), apiKey: rawKey });
-      toast(r.ok ? 'Đã thêm. Bấm "Cập nhật lượt dùng" để thấy model mới.' : `Lỗi: ${r.output}`);
+      if (typeof api.saveNick === 'function') {
+        const label = `${preset} · ${modelVal}`;
+        const id = makeNickId('api', label);
+        const provider = preset === 'anthropic' ? 'claude' : preset === 'openai' ? 'chatgpt' : 'antigravity';
+        const cat = await api.saveNick({
+          id,
+          label,
+          provider,
+          authMode: 'byom-api',
+          preset,
+          defaultModel: modelVal,
+          byomProviderId: id,
+          apiKey: rawKey,
+        });
+        applyNickCatalog(cat);
+        toast(`Đã thêm hồ sơ nick API "${label}".`);
+        await refreshStatus();
+      } else {
+        const r = await api.addProvider({ preset, model: modelVal, apiKey: rawKey });
+        if (!r.ok) throw new Error(r.output || 'Không thêm được API key');
+        toast('Đã thêm. Bấm "Cập nhật lượt dùng" để thấy model mới.');
+        await refreshStatus();
+      }
     } catch (e) {
       toast(e.message);
     } finally {
