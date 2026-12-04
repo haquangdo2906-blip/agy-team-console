@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('api', {
   deleteTask: invoke('tasks:delete'),
   validateTask: invoke('tasks:validate'),
   taskPrompt: invoke('tasks:prompt'),
+  prepareDispatch: invoke('tasks:prepareDispatch'),
   chooseProject: invoke('project:choose'),
   copy: invoke('clipboard:write'),
   agInfo: invoke('ag:info'),

@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn, execFile } = require('node:child_process');
 const status = require('./status');
+const office = require('./office');
 
 const LOCALAPPDATA = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
 const ANTIGRAVITY_CMD = path.join(LOCALAPPDATA, 'Programs', 'Antigravity IDE', 'bin', 'antigravity.cmd');
@@ -16,6 +17,7 @@ const EXE_UNSAFE_RE = /["&|<>^%\r\n!\x00]/;
 const ARG_SAFE_RE = /^[A-Za-z0-9._:/\\=-]{1,260}$/;
 const ACCOUNT_ID_RE = /^[A-Za-z0-9._-]{1,80}$/;
 const PROVIDER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,40}$/;
+const ALIAS_RE = /^[a-z0-9][a-z0-9._-]{0,60}$/;
 const NICK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 
 /** Open a visible console window running an interactive login (browser OAuth). */
@@ -87,7 +89,8 @@ function syncAntigravity() {
   const exe = fs.existsSync(status.PATHS.agyByom) ? status.PATHS.agyByom : 'agy-byom';
   return new Promise((resolve) => {
     execFile(exe, ['sync-antigravity'], { timeout: 60000, windowsHide: true }, (err, stdout, stderr) => {
-      resolve({ ok: !err, output: String(stdout || stderr || (err && err.message) || '').slice(0, 600) });
+      const raw = String(stdout || stderr || (err && err.message) || '');
+      resolve({ ok: !err, output: office.redactSecrets(raw).slice(0, 600) });
     });
   });
 }
@@ -170,7 +173,8 @@ function chatgptAction(action, accountId) {
   const exe = fs.existsSync(status.PATHS.agyByom) ? status.PATHS.agyByom : 'agy-byom';
   return new Promise((resolve) => {
     execFile(exe, ['chatgpt', action, '--account', accountId, '--json'], { timeout: 20000, windowsHide: true }, (err, stdout, stderr) => {
-      resolve({ ok: !err, output: String(stdout || stderr || (err && err.message) || '').slice(0, 600) });
+      const raw = String(stdout || stderr || (err && err.message) || '');
+      resolve({ ok: !err, output: office.redactSecrets(raw).slice(0, 600) });
     });
   });
 }
@@ -180,10 +184,15 @@ function chatgptAction(action, accountId) {
  * environment variable (never as an argument, never logged or returned).
  */
 function addApiProvider(opts = {}) {
-  const { id, preset, model, apiKey } = opts || {};
+  const { id, alias, preset, model, apiKey } = opts || {};
   if (id !== undefined && id !== null && id !== '') {
     if (typeof id !== 'string' || !PROVIDER_ID_RE.test(id)) {
       return Promise.reject(new Error('Provider ID không hợp lệ'));
+    }
+  }
+  if (alias !== undefined && alias !== null && alias !== '') {
+    if (typeof alias !== 'string' || !ALIAS_RE.test(alias)) {
+      return Promise.reject(new Error('Model alias không hợp lệ'));
     }
   }
   if (!PRESETS.includes(preset)) return Promise.reject(new Error('Preset không hợp lệ'));
@@ -193,29 +202,45 @@ function addApiProvider(opts = {}) {
   const env = { ...process.env, AGY_TEAM_PROVIDER_KEY: apiKey };
   const cliArgs = ['add-provider'];
   if (id) cliArgs.push('--id', id);
-  cliArgs.push('--preset', preset, '--api-key-env', 'AGY_TEAM_PROVIDER_KEY', '--model', model, '--sync', '--json');
+  cliArgs.push('--preset', preset, '--api-key-env', 'AGY_TEAM_PROVIDER_KEY', '--model', model);
+  if (alias) cliArgs.push('--alias', alias);
+  cliArgs.push('--sync', '--json');
   return new Promise((resolve) => {
     execFile(
       exe,
       cliArgs,
       { timeout: 60000, windowsHide: true, env },
       (err, stdout, stderr) => {
-        const out = String(stdout || stderr || (err && err.message) || '').split(apiKey).join('***');
-        resolve({ ok: !err, output: out.slice(0, 800) });
+        const scrubbed = String(stdout || stderr || (err && err.message) || '').split(apiKey).join('••••');
+        resolve({ ok: !err, output: office.redactSecrets(scrubbed).slice(0, 800) });
       }
     );
   });
 }
 
 function resolveProfileDir(nick) {
+  const dataDir = process.env.AGY_TEAM_DATA || path.join(os.homedir(), '.agy-team');
+  const nicksRoot = path.join(dataDir, 'nicks');
+  fs.mkdirSync(nicksRoot, { recursive: true });
+  const realRoot = fs.realpathSync(nicksRoot);
+
+  let candidate = null;
   if (nick.profileDir && typeof nick.profileDir === 'string' && !/[\x00\r\n]/.test(nick.profileDir)) {
-    return nick.profileDir;
+    candidate = nick.profileDir;
+  } else if (nick.id && typeof nick.id === 'string' && NICK_ID_RE.test(nick.id)) {
+    candidate = path.join(nicksRoot, nick.id);
   }
-  if (nick.id && typeof nick.id === 'string' && NICK_ID_RE.test(nick.id)) {
-    const dataDir = process.env.AGY_TEAM_DATA || path.join(os.homedir(), '.agy-team');
-    return path.join(dataDir, 'nicks', nick.id);
+  if (!candidate) throw new Error('Thư mục profile của nick không hợp lệ');
+  if (fs.existsSync(candidate) && fs.lstatSync(candidate).isSymbolicLink()) {
+    throw new Error('Thư mục profile không được là symlink hoặc junction');
   }
-  throw new Error('Thư mục profile của nick không hợp lệ');
+  fs.mkdirSync(candidate, { recursive: true });
+  const realProfile = fs.realpathSync(candidate);
+  const rel = path.relative(realRoot, realProfile);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error('Thư mục profile thoát ra ngoài vùng dữ liệu an toàn');
+  }
+  return realProfile;
 }
 
 async function loginNick(nick) {
