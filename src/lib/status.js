@@ -527,6 +527,12 @@ const DEFAULT_CODEX_MODELS = [
   { id: 'gpt-6-sol', displayName: 'GPT-6-Sol' },
 ];
 
+const DEFAULT_AG_MODELS = [
+  { id: 'gemini-4-hydrogen-high', displayName: 'Gemini 4 Hydrogen (High)', provider: 'gemini' },
+  { id: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)', provider: 'gemini' },
+  { id: 'gemini-4-carbon-high', displayName: 'Gemini 4 Carbon (High)', provider: 'gemini' },
+];
+
 const EFFORT_SUFFIXES = ['low', 'medium', 'high', 'xhigh'];
 
 function normalizeCatalogModel(m) {
@@ -848,12 +854,14 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
   const catalog = [];
   const seenIds = new Set();
 
-  // 1. Default Antigravity profile
-  const savedAgDefault = savedById.get('ag-default');
+  // 1. Default Antigravity profile (Slot #1)
+  const legacyAgDefault = savedList.find((n) => n && n.id !== 'ag-default' && n.authMode === 'ag-default');
+  if (legacyAgDefault) seenIds.add(legacyAgDefault.id);
+  const savedAgDefault = savedById.get('ag-default') || legacyAgDefault;
   seenIds.add('ag-default');
   catalog.push({
     id: 'ag-default',
-    label: (savedAgDefault && savedAgDefault.label) || 'Antigravity Chính',
+    label: (savedAgDefault && savedAgDefault.label) || 'Antigravity #1 (Chính)',
     provider: 'antigravity',
     authMode: 'ag-default',
     builtIn: true,
@@ -864,11 +872,72 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
     email: (savedAgDefault && savedAgDefault.email) || null,
     loggedIn: agLoggedIn,
     canPin: agLoggedIn,
-    pinReason: 'Phiên Antigravity mặc định',
+    pinReason: 'Phiên Antigravity mặc định (Acc #1)',
     capturedAt,
     models: nativeAgModels,
     availableModels: agLoggedIn ? filterNickAvailableModels(nativeAgModels) : [],
   });
+
+  // 1b. Default Codex CLI profile (Slot #1: ~/.codex)
+  const codexExe = options.codexExe !== undefined ? options.codexExe : resolveCodexBin();
+  const legacyCodexDefault = savedList.find((n) => n && n.id !== 'codex-default' && n.authMode === 'codex-default');
+  if (legacyCodexDefault) seenIds.add(legacyCodexDefault.id);
+  const shouldIncludeCodexDefault =
+    modelsPayload === null ||
+    modelsPayload === undefined ||
+    options.includeCodexDefault === true ||
+    typeof options.codexDefaultLoggedIn === 'boolean' ||
+    savedById.has('codex-default') ||
+    Boolean(legacyCodexDefault);
+
+  if (shouldIncludeCodexDefault) {
+    seenIds.add('codex-default');
+    const savedCxDefault = savedById.get('codex-default') || legacyCodexDefault;
+    let cxDefaultLogged = false;
+    let cxDefaultModels = null;
+    if (typeof options.codexDefaultLoggedIn === 'boolean') {
+      cxDefaultLogged = options.codexDefaultLoggedIn;
+    } else if (codexExe) {
+      const lr = await run(codexExe, ['login', 'status'], 10000);
+      cxDefaultLogged = lr.ok && isCodexLoginText(`${lr.stdout}\n${lr.stderr}`);
+    } else {
+      cxDefaultLogged = fs.existsSync(path.join(HOME, '.codex', 'auth.json'));
+    }
+
+    if (typeof options.checkCodexModels === 'function') {
+      const customList = await options.checkCodexModels(null, { id: 'codex-default', authMode: 'codex-default' });
+      if (Array.isArray(customList) && customList.length) {
+        cxDefaultModels = customList.map((m) =>
+          typeof m === 'string' ? makeNullQuotaModel(m, m, 'gpt') : makeNullQuotaModel(m.id, m.displayName || m.id, 'gpt')
+        );
+      }
+    } else if (cxDefaultLogged && codexExe && (modelsPayload === null || modelsPayload === undefined)) {
+      const mr = await run(codexExe, ['debug', 'models'], 8000);
+      if (mr.ok) cxDefaultModels = parseCodexDebugModels(mr.stdout);
+    }
+    if (!cxDefaultModels || !cxDefaultModels.length) {
+      cxDefaultModels = DEFAULT_CODEX_MODELS.map((m) => makeNullQuotaModel(m.id, m.displayName, 'gpt'));
+    }
+
+    catalog.push({
+      id: 'codex-default',
+      label: (savedCxDefault && savedCxDefault.label) || 'Codex #1 (Chính)',
+      provider: 'codex',
+      authMode: 'codex-default',
+      builtIn: true,
+      profileDir: null,
+      byomAccountId: null,
+      byomProviderId: null,
+      gcpProject: null,
+      email: (savedCxDefault && savedCxDefault.email) || null,
+      loggedIn: cxDefaultLogged,
+      canPin: cxDefaultLogged,
+      pinReason: cxDefaultLogged ? 'Phiên Codex CLI mặc định (~/.codex · Acc #1)' : 'Chưa đăng nhập Codex #1',
+      capturedAt,
+      models: cxDefaultModels,
+      availableModels: cxDefaultLogged ? filterNickAvailableModels(cxDefaultModels) : [],
+    });
+  }
 
   // 2. Auto-discovered ChatGPT pool accounts from agy-byom
   const byomAccounts = byom && byom.ok && Array.isArray(byom.accounts) ? byom.accounts : [];
@@ -901,7 +970,6 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
   }
 
   // 3. Saved custom multi-nick profiles
-  const codexExe = options.codexExe !== undefined ? options.codexExe : resolveCodexBin();
   const agyExe = options.agyExe !== undefined ? options.agyExe : resolveExe(PATHS.agy, 'agy');
   const remainingSaved = savedList.filter((n) => n && n.id && !seenIds.has(n.id));
 
@@ -914,7 +982,7 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
 
   for (const nick of remainingSaved) {
     const mode = nick.authMode || 'codex-home';
-    if (mode === 'codex-home' || mode === 'ag-adc') {
+    if (mode === 'codex-home' || mode === 'ag-adc' || mode === 'ag-profile') {
       const check = inspectNickProfileDir(nick);
       profileCheckById.set(nick.id, check);
       if (check.ok && check.realKey) {
@@ -1102,6 +1170,49 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
           capturedAt,
           models: adcModels,
           availableModels: canPin ? filterNickAvailableModels(adcModels) : [],
+        };
+      }
+
+      if (authMode === 'ag-profile') {
+        const pCheck = profileCheckById.get(nick.id) || inspectNickProfileDir(nick);
+        const dupProfile = Boolean(pCheck.ok && pCheck.realKey && (realProfileOwners.get(pCheck.realKey) || new Set()).size > 1);
+        let loggedIn = false;
+        if (pCheck.ok) {
+          if (typeof options.checkAgProfileLogin === 'function') {
+            loggedIn = Boolean(await options.checkAgProfileLogin(pCheck.profileDir, nick));
+          } else {
+            const vscdb = path.join(pCheck.profileDir, 'User', 'globalStorage', 'state.vscdb');
+            loggedIn = await appSignedIn(vscdb);
+          }
+        }
+        const canPin = Boolean(pCheck.ok && !dupProfile && loggedIn);
+        const basePool = nativeAgModels.length ? nativeAgModels : DEFAULT_AG_MODELS;
+        const profileModels = basePool.map((m) => makeNullQuotaModel(m.id, m.displayName, m.provider));
+        const pinReason = !pCheck.ok
+          ? pCheck.reason
+          : dupProfile
+          ? 'Trùng thư mục profileDir thực tế với một nick khác'
+          : loggedIn
+          ? 'Cửa sổ Antigravity độc lập (--user-data-dir riêng · chạy song song Acc #2)'
+          : 'Chưa login Google trong cửa sổ Antigravity #2 (bấm Mở & Login)';
+
+        return {
+          id: nick.id,
+          label: nick.label || nick.id,
+          provider: 'antigravity',
+          authMode: 'ag-profile',
+          builtIn: false,
+          profileDir: pCheck.profileDir,
+          byomAccountId: null,
+          byomProviderId: null,
+          gcpProject: null,
+          email: nick.email || null,
+          loggedIn,
+          canPin,
+          pinReason,
+          capturedAt,
+          models: profileModels,
+          availableModels: canPin ? filterNickAvailableModels(profileModels) : [],
         };
       }
 

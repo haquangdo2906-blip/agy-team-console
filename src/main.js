@@ -13,6 +13,7 @@ const swarm = require('./lib/swarm');
 const ag = require('./lib/antigravity');
 const accounts = require('./lib/accounts');
 const office = require('./lib/office');
+const officePreload = require('./office-preload');
 
 let mainWin = null;
 let officeView = null;
@@ -67,12 +68,55 @@ function officeFloor() {
   const f = loadSettings().officeFloor;
   return f && fs.existsSync(f) ? f : office.DEFAULT_FLOOR;
 }
+function officeMouseMode() {
+  return loadSettings().officeMouseMode === 'fps' ? 'fps' : 'drag';
+}
+function defaultAgConversationsDir() {
+  if (fs.existsSync(swarm.DEFAULT_CONVERSATIONS_ROOT)) return swarm.DEFAULT_CONVERSATIONS_ROOT;
+  const parent = path.dirname(swarm.DEFAULT_CONVERSATIONS_ROOT);
+  if (fs.existsSync(parent)) {
+    try {
+      fs.mkdirSync(swarm.DEFAULT_CONVERSATIONS_ROOT, { recursive: true });
+      return swarm.DEFAULT_CONVERSATIONS_ROOT;
+    } catch {
+      // fall through
+    }
+  }
+  return os.homedir();
+}
+function healTaskConversationPath(rawTask) {
+  if (!rawTask || typeof rawTask !== 'object') return rawTask;
+  const parsed = typeof swarm.extractConvIdFromPath === 'function' ? swarm.extractConvIdFromPath(rawTask.project) : null;
+  if (!parsed) return rawTask;
+  return {
+    ...rawTask,
+    project: parsed.dir,
+    conversationId: rawTask.conversationId || parsed.convId,
+    chatMode: 'existing',
+  };
+}
+function resetOfficeViewInput(exitLock = true) {
+  if (!officeView || !officeView.webContents) return;
+  if (typeof officeView.webContents.isDestroyed === 'function' && officeView.webContents.isDestroyed()) return;
+  if (!isOfficeOrigin(officeView.webContents.getURL())) return;
+  officeView.webContents
+    .executeJavaScript(`window.__agyResetOfficeInput && window.__agyResetOfficeInput({ exitLock: ${Boolean(exitLock)} });`)
+    .catch(() => {});
+}
 
 /** Embeds the office as a WebContentsView (the office sends X-Frame-Options: DENY, so no iframe). */
 function ensureOfficeView() {
   if (officeView) return officeView;
+  const mouseMode = officeMouseMode();
   officeView = new WebContentsView({
-    webPreferences: { partition: 'persist:agent-office', contextIsolation: true, nodeIntegration: false, sandbox: true },
+    webPreferences: {
+      partition: 'persist:agent-office',
+      preload: path.join(__dirname, 'office-preload.js'),
+      additionalArguments: [`--agy-office-mouse=${mouseMode}`],
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
   });
   officeView.setBackgroundColor('#0e0f12');
   officeView.webContents.setWindowOpenHandler(({ url }) => {
@@ -84,6 +128,11 @@ function ensureOfficeView() {
       e.preventDefault();
       if (/^https?:\/\//.test(navUrl)) shell.openExternal(navUrl);
     }
+  });
+  officeView.webContents.on('dom-ready', () => {
+    if (!officeView || !officeView.webContents || !isOfficeOrigin(officeView.webContents.getURL())) return;
+    const script = officePreload.buildOfficeInputBootstrapScript({ mouseMode: officeMouseMode() });
+    officeView.webContents.executeJavaScript(script).catch(() => {});
   });
   officeView.webContents.on('did-finish-load', () => autoLogin());
   return officeView;
@@ -198,6 +247,7 @@ function showOffice(bounds) {
 }
 
 function hideOffice() {
+  resetOfficeViewInput(true);
   if (officeView && mainWin && !mainWin.isDestroyed() && mainWin.contentView.children.includes(officeView)) {
     mainWin.contentView.removeChildView(officeView);
   }
@@ -368,7 +418,7 @@ function registerIpc() {
     const existing = saved.find((n) => n.id === id) || null;
     const payload = { ...nickInput, id };
     delete payload.profileDir;
-    if (payload.authMode === 'codex-home' || payload.authMode === 'ag-adc') {
+    if (payload.authMode === 'codex-home' || payload.authMode === 'ag-adc' || payload.authMode === 'ag-profile') {
       payload.profileDir = createIsolatedNickProfileDir(id);
     }
     if (payload.authMode === 'byom-api') {
@@ -429,6 +479,7 @@ function registerIpc() {
       const catalog = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : [];
       let nick = catalog.find((n) => n.id === nickId) || saved.find((n) => n.id === nickId) || null;
       if (!nick && nickId === 'ag-default') nick = { id: 'ag-default', authMode: 'ag-default' };
+      if (!nick && nickId === 'codex-default') nick = { id: 'codex-default', authMode: 'codex-default' };
       if (!nick) throw new Error('Không tìm thấy hồ sơ nick.');
       if (nick.authMode === 'byom-chatgpt' && nick.byomAccountId) {
         const conflict = findRunningByomPoolConflict(nick.byomAccountId, null, catalog);
@@ -439,9 +490,10 @@ function registerIpc() {
     })
   );
 
-  handleIpc('tasks:list', () => store.loadTasks());
-  handleIpc('tasks:save', (_e, t) =>
+  handleIpc('tasks:list', () => store.loadTasks().map((t) => healTaskConversationPath(t)));
+  handleIpc('tasks:save', (_e, rawT) =>
     withPoolLock(async () => {
+      const t = healTaskConversationPath(rawT);
       if (t && t.id && !activePoolLocks.has(t.id)) {
         const prev = store.loadTasks().find((x) => x && x.id === t.id);
         if (prev && prev.status === 'running' && (!t.status || t.status === 'running')) {
@@ -470,7 +522,8 @@ function registerIpc() {
       return store.deleteTask(id);
     })
   );
-  handleIpc('tasks:validate', async (_e, t) => {
+  handleIpc('tasks:validate', async (_e, rawT) => {
+    const t = healTaskConversationPath(rawT);
     const m = store.loadModels();
     const byom = await status.getByomAccounts();
     const ids = new Set(store.availableModels(m.models, { gptConnected: gptConnected(byom) }).map((x) => x.id));
@@ -478,15 +531,45 @@ function registerIpc() {
     const nicks = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : null;
     return store.validateTask(store.normalizeTask(t), ids, nicks);
   });
-  handleIpc('tasks:prompt', async (_e, t) => {
-    const norm = store.normalizeTask(t);
+  handleIpc('tasks:prompt', async (_e, rawT) => {
+    const healed = healTaskConversationPath(rawT || {});
+    const norm = store.normalizeTask(healed);
     const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
-    const nicks = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : null;
+    const nicks = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : [];
+    const nickMap = new Map((Array.isArray(nicks) ? nicks : []).map((n) => [n.id, n]));
+    if (!norm.title) norm.title = norm.goal ? norm.goal.slice(0, 48) : 'Việc mới';
+    if (!norm.project) norm.project = defaultAgConversationsDir();
+    const rawAgents = norm.agents.length
+      ? norm.agents
+      : [{ name: 'agent-1', nickId: 'ag-default', model: 'gemini-4-hydrogen-high', mission: norm.goal || 'Thực hiện yêu cầu' }];
+    norm.agents = rawAgents.map((a, idx) => {
+      const nick = a.nickId ? nickMap.get(a.nickId) : null;
+      const fallbackModel =
+        a.model ||
+        (nick && Array.isArray(nick.availableModels) && nick.availableModels[0] && nick.availableModels[0].id) ||
+        (nick && Array.isArray(nick.models) && nick.models[0] && nick.models[0].id) ||
+        'gemini-4-hydrogen-high';
+      return {
+        ...a,
+        name: a.name || `agent-${idx + 1}`,
+        model: fallbackModel,
+        mission: a.mission || norm.goal || 'Thực hiện phần việc được phân công',
+      };
+    });
     return prompt.buildTaskPrompt(norm, store.FILES.models, nicks);
   });
-  handleIpc('tasks:prepareDispatch', (_e, t) =>
+  handleIpc('tasks:secondaryAgPrompt', async (_e, rawT) => {
+    const healed = healTaskConversationPath(rawT || {});
+    const norm = store.normalizeTask(healed);
+    if (!norm.title) norm.title = norm.goal ? norm.goal.slice(0, 48) : 'Việc mới';
+    if (!norm.project) norm.project = defaultAgConversationsDir();
+    const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
+    const nicks = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : [];
+    return prompt.buildSecondaryAgPrompt(norm, store.FILES.models, nicks);
+  });
+  handleIpc('tasks:prepareDispatch', (_e, rawT) =>
     withPoolLock(async () => {
-      const normalized = store.normalizeTask(t || {});
+      const normalized = store.normalizeTask(healTaskConversationPath(rawT || {}));
       const savedNicksSync = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
       // Reserve/check existing lock synchronously BEFORE the first await inside withPoolLock
       pruneStalePoolLocks(store.loadTasks());
@@ -548,31 +631,93 @@ function registerIpc() {
     })
   );
   handleIpc('project:choose', async (_e, current) => {
-    const r = await dialog.showOpenDialog({ properties: ['openDirectory'], defaultPath: current || undefined });
+    const startDir = current && typeof current === 'string' && fs.existsSync(current) ? current : defaultAgConversationsDir();
+    const r = await dialog.showOpenDialog({ properties: ['openDirectory'], defaultPath: startDir });
     return r.canceled ? null : r.filePaths[0] || null;
+  });
+  handleIpc('ag:pickConversation', async (_e, currentDir) => {
+    const startDir =
+      currentDir && typeof currentDir === 'string' && fs.existsSync(currentDir) ? currentDir : defaultAgConversationsDir();
+    const r = await dialog.showOpenDialog({
+      title: 'Chọn file chat hiện có trong Antigravity conversations',
+      defaultPath: startDir,
+      properties: ['openFile'],
+      filters: [{ name: 'Antigravity Conversations', extensions: ['db', 'pb'] }],
+    });
+    if (r.canceled || !r.filePaths[0]) return null;
+    const parsed = swarm.extractConvIdFromPath(r.filePaths[0]);
+    if (!parsed) return null;
+    return { project: parsed.dir, conversationId: parsed.convId };
   });
 
   handleIpc('clipboard:write', (_e, text) => {
-    clipboard.writeText(String(text || ''));
-    return true;
+    const str = String(text ?? '');
+    if (str.length === 0) clipboard.clear();
+    else clipboard.writeText(str);
+    return { ok: true, length: str.length };
   });
 
   handleIpc('ag:info', async () => {
     const info = ag.getLsInfo();
-    if (!info.available) return { ...info, connected: false };
+    const conversationsDir = defaultAgConversationsDir();
+    if (!info.available) return { ...info, connected: false, conversationsDir };
     const p = await ag.ping();
-    return { ...info, connected: p.ok, error: p.error || null };
+    return { ...info, connected: p.ok, error: p.error || null, conversationsDir };
+  });
+  handleIpc('ag:conversations', async (_e, customDir) => {
+    const defaultDir = defaultAgConversationsDir();
+    const targetDir =
+      customDir && typeof customDir === 'string' && fs.existsSync(customDir) && fs.statSync(customDir).isDirectory()
+        ? customDir
+        : defaultDir;
+    const items = swarm.listAgConversations(targetDir, swarm.DEFAULT_BRAIN_ROOT, 60);
+    const info = ag.getLsInfo();
+    if (info.available) {
+      try {
+        const lsRes = await ag.callLs('ListConversations', { pageSize: 40 });
+        const lsList = Array.isArray(lsRes && lsRes.conversations) ? lsRes.conversations : [];
+        const byId = new Map(items.map((it) => [it.convId, it]));
+        for (const c of lsList) {
+          const cid = c && typeof c.id === 'string' ? c.id : '';
+          if (!swarm.isValidConvId(cid)) continue;
+          const lsTitle = (c.annotations && c.annotations.title) || c.title || '';
+          if (byId.has(cid)) {
+            if (lsTitle && /^Chat\s+/i.test(byId.get(cid).title)) {
+              byId.get(cid).title = String(lsTitle).slice(0, 68);
+            }
+          } else {
+            items.unshift({
+              convId: cid,
+              title: String(lsTitle || `Chat ${cid.slice(0, 8)}`).slice(0, 68),
+              updatedAt: c.updatedTime || c.createTime || null,
+              isSwarm: false,
+              isSubagent: false,
+              memberCount: 0,
+            });
+          }
+        }
+      } catch {
+        // ignore LS enrichment errors
+      }
+    }
+    return {
+      conversationsDir: targetDir,
+      defaultConversationsDir: defaultDir,
+      items,
+    };
   });
   handleIpc('ag:create', (_e, args) => ag.createConversation(args));
   handleIpc('ag:runState', (_e, id) => ag.getRunState(id));
 
   handleIpc('swarm:board', (_e, convId, since) => swarm.readBoard(swarm.DEFAULT_BRAIN_ROOT, convId, since || 0));
+  handleIpc('swarm:transcript', (_e, convId, limit) => swarm.readTranscriptTail(swarm.DEFAULT_BRAIN_ROOT, convId, limit || 28));
   handleIpc('swarm:members', (_e, convId) => swarm.readMembers(swarm.DEFAULT_BRAIN_ROOT, convId));
   handleIpc('swarm:sessions', () => swarm.listSwarmSessions());
 
   handleIpc('acct:loginChatGPT', () => accounts.loginChatGPT());
   handleIpc('acct:loginCodex', () => accounts.loginCodex());
-  handleIpc('acct:openAntigravity', () => accounts.openAntigravity());
+  handleIpc('acct:openAntigravity', () => (typeof accounts.openAgentApp === 'function' ? accounts.openAgentApp() : accounts.openAntigravity()));
+  handleIpc('acct:openAiStudioKeyPage', () => shell.openExternal('https://aistudio.google.com/apikey'));
   handleIpc('acct:chatgptAction', (_e, action, id) =>
     withPoolLock(async () => {
       if (action === 'use' || action === 'disable' || action === 'logout') {
@@ -608,7 +753,22 @@ function registerIpc() {
   handleIpc('acct:loginGitHub', () => accounts.loginGitHub());
   handleIpc('acct:surfaceLogin', (_e, provider, surface, info) => accounts.surfaceLogin(provider, surface, info));
 
-  handleIpc('office:status', () => office.status(officeFloor()));
+  handleIpc('office:status', async () => {
+    const st = await office.status(officeFloor());
+    return { ...st, mouseMode: officeMouseMode() };
+  });
+  handleIpc('office:setMouseMode', async (_e, mode) => {
+    const next = mode === 'fps' ? 'fps' : 'drag';
+    saveSettings({ officeMouseMode: next });
+    if (officeView && officeView.webContents && !(typeof officeView.webContents.isDestroyed === 'function' && officeView.webContents.isDestroyed())) {
+      if (isOfficeOrigin(officeView.webContents.getURL())) {
+        await officeView.webContents
+          .executeJavaScript(`window.__agySetOfficeMouseMode && window.__agySetOfficeMouseMode(${JSON.stringify(next)});`)
+          .catch(() => {});
+      }
+    }
+    return { ok: true, mouseMode: next };
+  });
   handleIpc('office:start', async () => {
     const r = await office.start(officeFloor(), loadSettings().officeAgent || 'codex');
     if (officeView) officeView.webContents.loadURL(office.URL);
@@ -656,6 +816,9 @@ function createWindow() {
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (e) => {
     e.preventDefault();
+  });
+  win.on('blur', () => {
+    resetOfficeViewInput(false);
   });
   win.on('closed', () => {
     if (mainWin === win) mainWin = null;
@@ -714,6 +877,9 @@ async function runSelftest(win) {
         result.officeBounds = officeView.getBounds();
         result.officeUrl = officeView.webContents.getURL();
         result.officeSignedIn = await officeView.webContents.executeJavaScript("fetch('/api/whoami').then(r => r.ok).catch(() => false)");
+        result.officeInputGuardInstalled = await officeView.webContents
+          .executeJavaScript('Boolean(window.__agyOfficeInputGuardInstalled)')
+          .catch(() => false);
         try {
           const inner = await officeView.webContents.capturePage();
           const innerFile = path.join(outDir, `${result.shots.length}-office-view.png`);
@@ -725,6 +891,37 @@ async function runSelftest(win) {
       }
     }
     result.tasks = store.loadTasks().length;
+    if (process.env.AGY_TEAM_E2E === '1') {
+      const prevClip = clipboard.readText();
+      try {
+        const e2eJson = await win.webContents.executeJavaScript(`(async () => {
+          window.__ui.view('board');
+          document.getElementById('btn-new').click();
+          const defaultProj = document.getElementById('d-project').value;
+          await window.__ui.copyCurrentPrompt();
+          const copyBtnText = document.getElementById('d-copy').textContent;
+          document.getElementById('btn-lang').click();
+          const langAfter = document.getElementById('btn-lang').textContent;
+          document.getElementById('btn-lang').click();
+          document.getElementById('office-mouse-btn').click();
+          await new Promise(r => setTimeout(r, 250));
+          const mouseLabelAfter = document.getElementById('office-mouse-btn').textContent;
+          document.getElementById('office-mouse-btn').click();
+          await new Promise(r => setTimeout(r, 150));
+          return { defaultProj, copyBtnText, langAfter, mouseLabelAfter };
+        })()`);
+        const copiedText = clipboard.readText();
+        result.e2e = {
+          ...e2eJson,
+          defaultProjIsAgConvs: Boolean(e2eJson.defaultProj && e2eJson.defaultProj.includes('conversations')),
+          clipboardHasSwarm: copiedText.includes('/swarm') && copiedText.includes('AGY_EXECUTION_MANIFEST'),
+          copiedLength: copiedText.length,
+        };
+      } finally {
+        if (prevClip && prevClip.length > 0) clipboard.writeText(prevClip);
+        else clipboard.clear();
+      }
+    }
     const m = store.loadModels();
     const byom = await status.getByomAccounts();
     result.models = m.models.length;

@@ -15,8 +15,10 @@ function findNick(nickCatalogOrMap, nickId) {
 }
 
 function launchMechanismForAuthMode(authMode) {
+  if (authMode === 'codex-default') return 'codex_cli_default';
   if (authMode === 'codex-home') return 'codex_cli_isolated';
   if (authMode === 'ag-adc') return 'agy_adc_isolated';
+  if (authMode === 'ag-profile') return 'ag_isolated_instance';
   return 'swarm_worker';
 }
 
@@ -26,11 +28,17 @@ function buildNickExecLine(agent, nick) {
   if (mode === 'byom-chatgpt') {
     return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`byom-chatgpt\`): sau khi Pre-flight xác nhận chỉ-đọc rằng \`byomAccountId: "${nick.byomAccountId || nick.id}"\` đang \`active: true\` trong \`agy-byom chatgpt status --json\` (KHÔNG tự chạy \`agy-byom chatgpt use\`), gọi \`swarm add\` worker \`@${agent.name}\` pin \`model: "${agent.model}"\`.`;
   }
+  if (mode === 'codex-default') {
+    return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`codex-default\`): KHÔNG gọi \`swarm add\` bằng model của phiên chính; chạy \`codex exec -m "${agent.model}"\` (dùng phiên Codex CLI #1 mặc định \`~/.codex\`) trên worktree/nhánh riêng \`feat/${agent.name}\`.`;
+  }
   if (mode === 'codex-home') {
     return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`codex-home\`): KHÔNG gọi \`swarm add\` bằng model của phiên chính; chạy \`codex exec -m "${agent.model}"\` với biến môi trường cô lập \`CODEX_HOME="${nick.profileDir || ''}"\` trên worktree/nhánh riêng \`feat/${agent.name}\`.`;
   }
   if (mode === 'ag-adc') {
     return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`ag-adc\`): KHÔNG gọi \`swarm add\` bằng phiên OAuth chính; chạy \`agy -p\` với biến môi trường cô lập \`CLOUDSDK_CONFIG="${nick.profileDir || ''}"\`, \`AGY_ADC_AUTH="true"\`, \`GOOGLE_CLOUD_QUOTA_PROJECT="${nick.gcpProject || ''}"\` và \`--model "${agent.model}"\` trên worktree/nhánh riêng \`feat/${agent.name}\`.`;
+  }
+  if (mode === 'ag-profile') {
+    return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`ag-profile\`): phần việc của cửa sổ Antigravity độc lập "${nick.label}" (\`--user-data-dir "${nick.profileDir || ''}"\`) pin \`model: "${agent.model}"\` trên nhánh \`feat/${agent.name}\` (chạy song song ở cửa sổ Antigravity #2 rồi ghép nhánh vào \`integration\`, KHÔNG tự ý chuyển sang phiên OAuth của Acc #1).`;
   }
   if (mode === 'byom-api') {
     return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`byom-api\`): gọi \`swarm add\` worker \`@${agent.name}\` pin \`model: "${agent.model}"\` (route model riêng trên \`agy-byom\`).`;
@@ -41,6 +49,8 @@ function buildNickExecLine(agent, nick) {
 function buildExecutionManifest(task, resolvedPairs) {
   return {
     project: task.project || '',
+    targetConversationId: task.conversationId || null,
+    chatMode: task.chatMode || (task.conversationId ? 'existing' : 'new'),
     agents: resolvedPairs.map(({ agent: a, nick }) => {
       const authMode = (nick && nick.authMode) || null;
       return {
@@ -60,7 +70,11 @@ function buildExecutionManifest(task, resolvedPairs) {
 }
 
 function buildTaskPrompt(task, modelsPath, nickCatalogOrMap = null) {
-  const lines = [`Dùng /swarm cho việc "${task.title}".`, `Project: \`${task.project}\``];
+  const safeTitle = (task && task.title) || 'Việc mới';
+  const lines = [`Dùng /swarm cho việc "${safeTitle}".`, `Project: \`${task.project || ''}\``];
+  if (task && task.conversationId) {
+    lines.push(`Phiên chat Antigravity: \`${task.conversationId}\` (tiếp tục hội thoại hiện có)`);
+  }
   if (task.goal) lines.push(`Mục tiêu: ${task.goal}`);
   lines.push('', 'Agent (chạy song song đúng cơ chế `launchMechanism` và đúng model của từng agent):');
 
@@ -70,11 +84,12 @@ function buildTaskPrompt(task, modelsPath, nickCatalogOrMap = null) {
   }));
 
   resolvedPairs.forEach(({ agent: a, nick }) => {
+    const missionText = a.mission || task.goal || 'Thực hiện phần việc được phân công';
     if (nick) {
       const mech = launchMechanismForAuthMode(nick.authMode);
-      lines.push(`- @${a.name} · [Nick: ${nick.label} (\`${nick.id}\`, ${nick.authMode}, ${mech})] · \`${a.model}\` — ${a.mission}`);
+      lines.push(`- @${a.name} · [Nick: ${nick.label} (\`${nick.id}\`, ${nick.authMode}, ${mech})] · \`${a.model}\` — ${missionText}`);
     } else {
-      lines.push(`- @${a.name} · \`${a.model}\` — ${a.mission}`);
+      lines.push(`- @${a.name} · \`${a.model}\` — ${missionText}`);
     }
   });
 
@@ -95,17 +110,19 @@ function buildTaskPrompt(task, modelsPath, nickCatalogOrMap = null) {
   lines.push(
     '',
     'Kiểm tra Pre-flight bắt buộc (chỉ đọc, thực hiện TRƯỚC khi tạo worktree hoặc khởi chạy worker):',
-    `- Xác minh thư mục project \`${task.project}\` tồn tại thực tế và là thư mục hợp lệ.`,
+    `- Xác minh thư mục project \`${task.project || ''}\` tồn tại thực tế và là thư mục hợp lệ.`,
     '- Đối chiếu từng agent trong `AGY_EXECUTION_MANIFEST`:',
     '  - `ag-default` / `byom-api` (`launchMechanism: "swarm_worker"`): kiểm tra model khả dụng trong `swarm models` và phiên đăng nhập hợp lệ.',
     '  - `byom-chatgpt` (`launchMechanism: "swarm_worker"`): kiểm tra chỉ-đọc `agy-byom chatgpt status --json` xác nhận đúng `byomAccountId` đang `status === "connected"` và `active === true`. Nếu chưa active, DỪNG NGAY LẬP TỨC (không tự đổi tài khoản pool) và báo người dùng bấm **Giao việc** hoặc **Kích hoạt** trong AGY Team Console.',
+    '  - `codex-default` (`launchMechanism: "codex_cli_default"`): kiểm tra chỉ-đọc `codex login status` trên phiên `~/.codex` mặc định xác nhận đã đăng nhập.',
     '  - `codex-home` (`launchMechanism: "codex_cli_isolated"`): kiểm tra chỉ-đọc `codex login status` với `CODEX_HOME="<profileDir>"` xác nhận đã đăng nhập.',
     '  - `ag-adc` (`launchMechanism: "agy_adc_isolated"`): xác nhận có `application_default_credentials.json` trong `profileDir` và đúng `gcpProject`.',
+    '  - `ag-profile` (`launchMechanism: "ag_isolated_instance"`): phần việc thuộc cửa sổ Antigravity #2 độc lập — giữ nguyên nhánh `feat/<tên agent>` cho cửa sổ Antigravity #2 thực thi song song.',
     '- Nếu thư mục project không hợp lệ, hoặc BẤT KỲ nick/model nào lệch trạng thái đăng nhập/active hay hết lượt: DỪNG NGAY LẬP TỨC, tuyệt đối không đổi sang nick/model khác và báo lỗi rõ ràng trong chat này.',
     '',
     'Cách làm:',
     `1. Kiểm tra \`swarm models\`; nếu model nào hết lượt thì báo tao trước. Ghi snapshot vào \`${modelsPath}\` dạng {"capturedAt","models":[{"id","displayName","quotaRemaining","quotaResets"}]}.`,
-    '2. Nếu project là repo git: mỗi agent sửa code làm trên worktree + nhánh riêng `feat/<tên agent>` theo đúng `launchMechanism` của mình (`swarm_worker`, `codex_cli_isolated`, hoặc `agy_adc_isolated`); agent chỉ review thì chỉ đọc. Brief ghi rõ file được sửa và lệnh test.',
+    '2. Nếu project là repo git: mỗi agent sửa code làm trên worktree + nhánh riêng `feat/<tên agent>` theo đúng `launchMechanism` của mình (`swarm_worker`, `codex_cli_default`, `codex_cli_isolated`, `agy_adc_isolated`, hoặc `ag_isolated_instance`); agent chỉ review thì chỉ đọc. Brief ghi rõ file được sửa và lệnh test.',
     '3. Mỗi agent xong thì báo kết quả (commit SHA và output test thật) về cho Coordinator.',
     '4. Ghép các nhánh vào `integration`, chạy test.'
   );
@@ -116,6 +133,21 @@ function buildTaskPrompt(task, modelsPath, nickCatalogOrMap = null) {
   return lines.join('\n');
 }
 
+function buildSecondaryAgPrompt(task, modelsPath, nickCatalogOrMap = null) {
+  const agents = Array.isArray(task && task.agents) ? task.agents : [];
+  const slot2Agents = agents.filter((a) => {
+    const n = a && a.nickId ? findNick(nickCatalogOrMap, a.nickId) : null;
+    return Boolean(n && n.authMode === 'ag-profile');
+  });
+  if (!slot2Agents.length) return null;
+  const remapped = {
+    ...task,
+    title: `${(task && task.title) || 'Việc mới'} (Nhánh Cửa sổ AG #2)`,
+    agents: slot2Agents.map((a) => ({ ...a, nickId: 'ag-default' })),
+  };
+  return buildTaskPrompt(remapped, modelsPath, null);
+}
+
 function buildRefreshModelsPrompt(modelsPath) {
   return [
     'Gọi tool `swarm` action `models` với all:true (không add worker nào).',
@@ -123,4 +155,4 @@ function buildRefreshModelsPrompt(modelsPath) {
   ].join('\n');
 }
 
-module.exports = { buildTaskPrompt, buildRefreshModelsPrompt };
+module.exports = { buildTaskPrompt, buildSecondaryAgPrompt, buildRefreshModelsPrompt };

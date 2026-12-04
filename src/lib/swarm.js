@@ -5,10 +5,165 @@ const os = require('node:os');
 const path = require('node:path');
 
 const DEFAULT_BRAIN_ROOT = path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+const DEFAULT_CONVERSATIONS_ROOT = path.join(os.homedir(), '.gemini', 'antigravity', 'conversations');
 const CONV_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/;
 
 function isValidConvId(convId) {
   return typeof convId === 'string' && CONV_ID_RE.test(convId);
+}
+
+function extractConvIdFromPath(inputPath) {
+  if (!inputPath || typeof inputPath !== 'string') return null;
+  const trimmed = inputPath.trim();
+  if (!trimmed) return null;
+  const base = path.basename(trimmed);
+  const m = base.match(/^([A-Za-z0-9][A-Za-z0-9_-]{0,80})\.(?:db(?:-wal|-shm)?|pb)$/i);
+  if (!m) return null;
+  const convId = m[1];
+  if (!isValidConvId(convId)) return null;
+  return {
+    convId,
+    dir: path.dirname(path.resolve(trimmed)),
+  };
+}
+
+function cleanPreviewSnippet(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  let text = raw
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/github_pat_[A-Za-z0-9_]{12,}/g, '••••')
+    .replace(/gh[pousr]_[A-Za-z0-9_]{12,}/g, '••••')
+    .replace(/sk-(?:proj-)?[A-Za-z0-9_-]{12,}/g, '••••')
+    .replace(/AIza[0-9A-Za-z_-]{16,}/g, '••••');
+  const firstMeaningful = text
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^[#>*\-\s]+/, '').trim())
+    .find((l) => l.length > 1 && !/^(Task|Additional Context):?$/i.test(l));
+  const picked = (firstMeaningful || text).replace(/\s+/g, ' ').trim();
+  if (!picked) return '';
+  return picked.length > 68 ? `${picked.slice(0, 67)}…` : picked;
+}
+
+function inspectBrainConversationMeta(brainRoot, convId) {
+  const out = { title: '', isSwarm: false, isSubagent: false, memberCount: 0 };
+  if (!brainRoot || !isValidConvId(convId)) return out;
+
+  const sDir = swarmDir(brainRoot, convId);
+  if (sDir) {
+    const meta = safeReadJson(path.join(sDir, 'swarm.json'));
+    const members = safeReadJson(path.join(sDir, 'members.json'));
+    if (meta || members) {
+      out.isSwarm = true;
+      out.memberCount = members && members.members ? Object.keys(members.members).length : 0;
+      if (members && typeof members.title === 'string' && members.title.trim()) {
+        out.title = cleanPreviewSnippet(members.title);
+      }
+    }
+  }
+
+  const trFile = resolveInsideBrain(brainRoot, convId, '.system_generated', 'logs', 'transcript.jsonl');
+  if (trFile && fs.existsSync(trFile)) {
+    let fd = null;
+    try {
+      fd = fs.openSync(trFile, 'r');
+      const buf = Buffer.allocUnsafe(262144);
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+      if (bytesRead > 0) {
+        const head = buf.subarray(0, bytesRead).toString('utf8');
+        const userReq = head.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
+        if (userReq && userReq[1]) {
+          if (!out.title) out.title = cleanPreviewSnippet(userReq[1]);
+        } else {
+          const subTask = head.match(/<original_task>([\s\S]*?)<\/original_task>/);
+          if (subTask && subTask[1]) {
+            out.isSubagent = true;
+            if (!out.title) out.title = cleanPreviewSnippet(subTask[1]);
+          }
+        }
+      }
+    } catch {
+      // ignore unreadable transcript header
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  if (!out.title) {
+    const taskMd = resolveInsideBrain(brainRoot, convId, 'task.md');
+    if (taskMd && fs.existsSync(taskMd)) {
+      try {
+        const rawTask = fs.readFileSync(taskMd, 'utf8').slice(0, 4096);
+        out.title = cleanPreviewSnippet(rawTask);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return out;
+}
+
+function listAgConversations(convRoot = DEFAULT_CONVERSATIONS_ROOT, brainRoot = DEFAULT_BRAIN_ROOT, limit = 50) {
+  const maxItems = Number.isFinite(limit) && limit > 0 ? Math.min(200, Math.floor(limit)) : 50;
+  const byId = new Map();
+
+  if (convRoot && typeof convRoot === 'string' && fs.existsSync(convRoot)) {
+    try {
+      for (const entry of fs.readdirSync(convRoot, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        const parsed = extractConvIdFromPath(entry.name);
+        if (!parsed) continue;
+        const full = path.join(convRoot, entry.name);
+        const mt = mtimeOf(full);
+        const prev = byId.get(parsed.convId);
+        if (!prev || mt > prev.mtimeMs) {
+          byId.set(parsed.convId, { convId: parsed.convId, mtimeMs: mt });
+        }
+      }
+    } catch {
+      // ignore unreadable dir
+    }
+  }
+
+  if (byId.size === 0 && brainRoot && typeof brainRoot === 'string' && fs.existsSync(brainRoot)) {
+    for (const s of listSwarmSessions(brainRoot)) {
+      const mt = s.updatedAt ? Date.parse(s.updatedAt) || 0 : 0;
+      byId.set(s.convId, { convId: s.convId, mtimeMs: mt });
+    }
+  }
+
+  const candidates = [...byId.values()]
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+    .slice(0, Math.max(maxItems * 2, 60));
+
+  const enriched = candidates.map((c) => {
+    const meta = inspectBrainConversationMeta(brainRoot, c.convId);
+    const shortId = c.convId.slice(0, 8);
+    return {
+      convId: c.convId,
+      title: meta.title || `Chat ${shortId}`,
+      updatedAt: c.mtimeMs ? new Date(c.mtimeMs).toISOString() : null,
+      mtimeMs: c.mtimeMs,
+      isSwarm: meta.isSwarm,
+      isSubagent: meta.isSubagent,
+      memberCount: meta.memberCount,
+    };
+  });
+
+  enriched.sort((a, b) => {
+    if (a.isSubagent !== b.isSubagent) return a.isSubagent ? 1 : -1;
+    return b.mtimeMs - a.mtimeMs;
+  });
+
+  return enriched.slice(0, maxItems).map(({ mtimeMs: _m, ...rest }) => rest);
 }
 
 function resolveInsideBrain(brainRoot, convId, ...subparts) {
@@ -183,9 +338,12 @@ function readTranscriptTail(brainRoot, convId, n = 40) {
 
 module.exports = {
   DEFAULT_BRAIN_ROOT,
+  DEFAULT_CONVERSATIONS_ROOT,
   isValidConvId,
+  extractConvIdFromPath,
   swarmDir,
   listSwarmSessions,
+  listAgConversations,
   readMembers,
   parseBoardText,
   formatTranscriptEntry,

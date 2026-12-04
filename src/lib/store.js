@@ -14,7 +14,7 @@ const STATUSES = ['todo', 'running', 'done'];
 const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 
 const NICK_PROVIDERS = ['antigravity', 'chatgpt', 'claude', 'codex'];
-const NICK_AUTH_MODES = ['ag-default', 'ag-adc', 'byom-chatgpt', 'byom-api', 'codex-home', 'ag-windows-user'];
+const NICK_AUTH_MODES = ['ag-default', 'ag-profile', 'ag-adc', 'byom-chatgpt', 'byom-api', 'codex-default', 'codex-home', 'ag-windows-user'];
 const NICK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 
 const MAX_RENAME_ATTEMPTS = 6;
@@ -300,8 +300,9 @@ function generateNickId(prefix = 'nick') {
 function inferNickProvider(nick, authMode) {
   if (nick && NICK_PROVIDERS.includes(nick.provider)) return nick.provider;
   const hint = `${(nick && nick.preset) || ''} ${(nick && nick.defaultModel) || ''} ${((nick && nick.modelIds) || []).join(' ')}`.toLowerCase();
-  if (authMode === 'codex-home') return 'codex';
+  if (authMode === 'codex-home' || authMode === 'codex-default') return 'codex';
   if (authMode === 'byom-chatgpt') return 'chatgpt';
+  if (authMode === 'ag-profile' || authMode === 'ag-default' || authMode === 'ag-adc') return 'antigravity';
   if (authMode === 'byom-api') {
     if (hint.includes('claude') || hint.includes('anthropic') || hint.includes('opus') || hint.includes('sonnet')) return 'claude';
     if (hint.includes('openai') || hint.includes('gpt')) return 'chatgpt';
@@ -324,6 +325,7 @@ function normalizeNick(nick, { allowAutoId = true } = {}) {
   }
 
   let authMode = src.authMode != null && String(src.authMode).trim() !== '' ? String(src.authMode).trim() : 'codex-home';
+  if (authMode === 'default') authMode = 'ag-default';
   if (!NICK_AUTH_MODES.includes(authMode)) {
     throw new Error(`Chế độ xác thực nick không hợp lệ: ${authMode}`);
   }
@@ -332,7 +334,7 @@ function normalizeNick(nick, { allowAutoId = true } = {}) {
   const label = String(src.label || id).trim() || id;
 
   let profileDir = null;
-  if (authMode === 'codex-home' || authMode === 'ag-adc') {
+  if (authMode === 'codex-home' || authMode === 'ag-adc' || authMode === 'ag-profile') {
     if (src.profileDir != null && String(src.profileDir).trim() !== '') {
       profileDir = validateProfileDirInsideNicks(src.profileDir);
     } else {
@@ -422,8 +424,8 @@ function upsertNick(nick) {
 
 function deleteNick(id) {
   const cleanId = String(id || '').trim();
-  if (cleanId === 'ag-default') {
-    throw new Error('Không thể xoá nick mặc định ag-default.');
+  if (cleanId === 'ag-default' || cleanId === 'codex-default') {
+    throw new Error(`Không thể xoá nick mặc định ${cleanId}.`);
   }
   saveNicks(loadNicks().filter((n) => n.id !== cleanId));
   return true;
@@ -513,6 +515,8 @@ function uniqueAgentNames(agents) {
 function normalizeTask(t) {
   const src = t && typeof t === 'object' ? t : {};
   const agents = uniqueAgentNames((Array.isArray(src.agents) ? src.agents : []).map(normalizeAgent));
+  const conversationId = src.conversationId ? String(src.conversationId).trim() || null : null;
+  const chatMode = src.chatMode === 'new' ? 'new' : src.chatMode === 'existing' || Boolean(conversationId) ? 'existing' : 'new';
   return {
     id: src.id || newId(),
     title: String(src.title || '').trim(),
@@ -521,7 +525,8 @@ function normalizeTask(t) {
     agents,
     codexReview: src.codexReview !== false,
     status: STATUSES.includes(src.status) ? src.status : 'todo',
-    conversationId: src.conversationId || null,
+    conversationId: chatMode === 'new' && src.chatMode === 'new' ? null : conversationId,
+    chatMode,
     createdAt: src.createdAt || new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };

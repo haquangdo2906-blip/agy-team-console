@@ -96,7 +96,36 @@ function syncAntigravity() {
 }
 
 const AG_APP = path.join(LOCALAPPDATA, 'Programs', 'antigravity', 'Antigravity.exe');
+const AG_IDE_EXE = path.join(LOCALAPPDATA, 'Programs', 'Antigravity IDE', 'Antigravity.exe');
+const AG_ALT_EXE = path.join(LOCALAPPDATA, 'Antigravity', 'Antigravity.exe');
+const AG_PF_EXE = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Antigravity', 'Antigravity.exe');
 const AG_BYOM_CMD = path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'agy-byom', 'launch-antigravity.cmd');
+
+function resolveAntigravityExe() {
+  for (const candidate of [AG_APP, AG_ALT_EXE, AG_IDE_EXE, AG_PF_EXE]) {
+    if (candidate && fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function resolveGcloudExe() {
+  const candidates = [
+    path.join(LOCALAPPDATA, 'Google', 'Cloud SDK', 'google-cloud-sdk', 'bin', 'gcloud.cmd'),
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Google', 'Cloud SDK', 'google-cloud-sdk', 'bin', 'gcloud.cmd'),
+    path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Google', 'Cloud SDK', 'google-cloud-sdk', 'bin', 'gcloud.cmd'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  const pathDirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const d of pathDirs) {
+    for (const name of ['gcloud.cmd', 'gcloud.exe', 'gcloud']) {
+      const full = path.join(d, name);
+      if (fs.existsSync(full)) return full;
+    }
+  }
+  return null;
+}
 
 function openAgentApp() {
   if (fs.existsSync(AG_BYOM_CMD)) {
@@ -105,7 +134,45 @@ function openAgentApp() {
     child.unref();
     return { ok: true };
   }
-  return openApp(AG_APP);
+  const exe = resolveAntigravityExe();
+  if (exe) return openApp(exe);
+  if (fs.existsSync(ANTIGRAVITY_CMD)) return openAntigravity();
+  throw new Error('Không tìm thấy Antigravity trên máy');
+}
+
+function openIsolatedAntigravity(nick) {
+  const profileDir = resolveProfileDir(nick);
+  fs.mkdirSync(path.join(profileDir, 'User'), { recursive: true });
+  const exe = resolveAntigravityExe();
+  const childEnv = { ...process.env };
+  if (fs.existsSync(AG_BYOM_CMD) || fs.existsSync(status.PATHS.agyByom)) {
+    if (!childEnv.CLOUD_CODE_URL) childEnv.CLOUD_CODE_URL = 'http://127.0.0.1:24180';
+    if (!childEnv.GOOGLE_GEMINI_BASE_URL) childEnv.GOOGLE_GEMINI_BASE_URL = 'http://127.0.0.1:24180';
+    if (!childEnv.AICODE_ENDPOINT_URL) childEnv.AICODE_ENDPOINT_URL = 'http://127.0.0.1:24180';
+    if (!childEnv.GEMINI_API_KEY) childEnv.GEMINI_API_KEY = 'agy-byom-local';
+  }
+  if (exe) {
+    const child = spawn(exe, ['--user-data-dir', profileDir, '--new-window'], {
+      detached: true,
+      stdio: 'ignore',
+      env: childEnv,
+    });
+    child.on('error', () => {});
+    child.unref();
+    return { ok: true, profileDir };
+  }
+  if (fs.existsSync(ANTIGRAVITY_CMD)) {
+    const child = spawn('cmd.exe', ['/c', ANTIGRAVITY_CMD, '--user-data-dir', profileDir, '--new-window'], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: childEnv,
+    });
+    child.on('error', () => {});
+    child.unref();
+    return { ok: true, profileDir };
+  }
+  throw new Error('Không tìm thấy Antigravity.exe để mở cửa sổ độc lập');
 }
 
 /**
@@ -278,19 +345,39 @@ function resolveProfileDir(nick) {
 async function loginNick(nick) {
   if (!nick || typeof nick !== 'object') throw new Error('Hồ sơ nick không hợp lệ');
   switch (nick.authMode) {
+    case 'codex-default': {
+      return {
+        ...loginCodex(),
+        hint: 'Đã mở cửa sổ login cho Codex #1 (phiên mặc định ~/.codex).',
+      };
+    }
     case 'codex-home': {
       const profileDir = resolveProfileDir(nick);
       const codexExe = status.resolveCodexBin();
       if (!codexExe) throw new Error('Không tìm thấy codex.exe');
       return {
         ...openConsole('Dang nhap Nick Codex', codexExe, ['login'], { CODEX_HOME: profileDir }),
-        hint: 'Đăng nhập Codex trong cửa sổ vừa mở (cô lập qua CODEX_HOME riêng).',
+        hint: 'Đã mở cửa sổ login cho Codex độc lập (cô lập qua CODEX_HOME riêng, chạy song song cùng Codex #1).',
+      };
+    }
+    case 'ag-profile': {
+      const r = openIsolatedAntigravity(nick);
+      return {
+        ...r,
+        hint: 'Đã mở cửa sổ Antigravity #2 độc lập. Đăng nhập Google acc thứ 2 trong cửa sổ đó để chạy song song cùng Acc #1.',
       };
     }
     case 'ag-adc': {
       const profileDir = resolveProfileDir(nick);
+      const gcloudExe = resolveGcloudExe();
+      if (!gcloudExe) {
+        return {
+          ok: false,
+          hint: 'Máy chưa cài Google Cloud SDK (gcloud). Chuyển sang tab "Cửa sổ AG #2" hoặc "API Key Gemini #2" ngay bên cạnh để login acc thứ 2 không cần gcloud.',
+        };
+      }
       return {
-        ...openConsole('Dang nhap Google Cloud ADC', 'gcloud', ['auth', 'application-default', 'login'], { CLOUDSDK_CONFIG: profileDir }),
+        ...openConsole('Dang nhap Google Cloud ADC', gcloudExe, ['auth', 'application-default', 'login'], { CLOUDSDK_CONFIG: profileDir }),
         hint: 'Đăng nhập Google Cloud ADC trong cửa sổ vừa mở.',
       };
     }
@@ -303,17 +390,24 @@ async function loginNick(nick) {
           hint: r.ok ? 'Đã chuyển sang nick ChatGPT này trong pool agy-byom.' : `Không chuyển được nick: ${r.output}`,
         };
       }
-      return { ...loginChatGPT(), hint: 'Đăng nhập ChatGPT trong trình duyệt; xong thì bấm Cập nhật.' };
+      return { ...loginChatGPT(), hint: 'Đăng nhập ChatGPT trong trình duyệt; xong thì bấm Check lại mana.' };
     }
     case 'ag-default': {
-      const agyExe = fs.existsSync(status.PATHS.agy) ? status.PATHS.agy : 'agy';
-      return {
-        ...openConsole('Dang nhap Antigravity CLI', agyExe, []),
-        hint: 'Làm theo hướng dẫn đăng nhập trong cửa sổ agy.',
-      };
+      try {
+        return {
+          ...openAgentApp(),
+          hint: 'Đã mở Antigravity #1 (Chính). Đăng nhập hoặc mở khung chat trực tiếp trong app.',
+        };
+      } catch {
+        const agyExe = fs.existsSync(status.PATHS.agy) ? status.PATHS.agy : 'agy';
+        return {
+          ...openConsole('Dang nhap Antigravity CLI', agyExe, []),
+          hint: 'Làm theo hướng dẫn đăng nhập trong cửa sổ agy.',
+        };
+      }
     }
     default:
-      return { ok: false, hint: 'Loại nick này đăng nhập bằng API key hoặc cấu hình riêng.' };
+      return { ok: false, hint: 'Nick này xác thực bằng API key (tạo hoặc dán lại key ở khung bên cạnh).' };
   }
 }
 
@@ -324,6 +418,9 @@ module.exports = {
   loginCodex,
   loginGitHub,
   openAntigravity,
+  openAgentApp,
+  openIsolatedAntigravity,
+  resolveAntigravityExe,
   chatgptAction,
   addApiProvider,
   surfaceLogin,

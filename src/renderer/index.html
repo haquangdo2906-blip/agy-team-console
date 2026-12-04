@@ -8,181 +8,259 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand"><span class="mark">AG</span> Team</div>
+    <div class="brand"><span class="mark">AG</span> <span id="brand-sub">Team Console</span></div>
     <nav class="tabs">
-      <button class="tab-btn" data-view="board">Việc</button>
-      <button class="tab-btn" data-view="office">Văn phòng</button>
-      <button class="tab-btn" data-view="accounts">Tài khoản</button>
+      <button class="tab-btn" data-view="board" id="tab-board">Việc</button>
+      <button class="tab-btn" data-view="office" id="tab-office">Văn phòng</button>
+      <button class="tab-btn" data-view="accounts" id="tab-accounts">Tài khoản</button>
     </nav>
     <div class="top-right">
-      <span id="conn" class="conn">…</span>
+      <span id="conn" class="conn">...</span>
+      <button id="btn-lang" class="btn ghost small" type="button" title="Đổi phong cách ngôn ngữ">Vibe: GenZ</button>
       <div class="theme-wrap">
-        <button id="btn-theme" class="btn ghost" title="Màu sắc">🎨 Màu</button>
+        <button id="btn-theme" class="btn ghost small" type="button" title="Đổi tông màu giao diện">Đổi màu</button>
         <div id="theme-pop" class="theme-pop" hidden>
-          <div class="label">Nền</div>
+          <div id="lbl-theme-bg" class="label">Tông nền</div>
           <div id="theme-modes" class="modes"></div>
-          <div class="label">Màu nhấn</div>
+          <div id="lbl-theme-accent" class="label">Màu nhấn</div>
           <div id="theme-accents" class="swatches"></div>
         </div>
       </div>
-      <button id="btn-new" class="btn primary">+ Việc mới</button>
+      <button id="btn-new" class="btn primary" type="button">+ Lên kèo mới</button>
     </div>
   </header>
 
   <div class="layout">
     <main>
       <section id="view-board" class="view">
+        <div class="board-subbar">
+          <span id="board-hint" class="muted small">Các ô được chia đều kích thước. Bấm vô từng ô để phóng to xem chi tiết, chọn chat Antigravity hoặc copy prompt.</span>
+          <span id="board-stats" class="mono small muted"></span>
+        </div>
         <div class="board">
-          <div class="col" data-status="todo"><div class="col-head">Chờ giao <span class="count"></span></div><div class="col-body"></div></div>
-          <div class="col" data-status="running"><div class="col-head">Đang chạy <span class="count"></span></div><div class="col-body"></div></div>
-          <div class="col" data-status="done"><div class="col-head">Xong <span class="count"></span></div><div class="col-body"></div></div>
+          <div class="col" data-status="todo">
+            <div class="col-head"><span class="col-dot"></span><span class="col-title" data-col-title="todo">Hàng đợi</span><span class="count">0</span></div>
+            <div class="col-body"></div>
+          </div>
+          <div class="col" data-status="running">
+            <div class="col-head"><span class="col-dot"></span><span class="col-title" data-col-title="running">Đang cày</span><span class="count">0</span></div>
+            <div class="col-body"></div>
+          </div>
+          <div class="col" data-status="done">
+            <div class="col-head"><span class="col-dot"></span><span class="col-title" data-col-title="done">Đã chốt</span><span class="count">0</span></div>
+            <div class="col-body"></div>
+          </div>
         </div>
       </section>
 
       <section id="view-office" class="view">
         <div class="office-bar">
-          <span id="office-state" class="conn">…</span>
+          <span id="office-state" class="conn">...</span>
           <span id="office-floor" class="mono small muted grow"></span>
-          <button id="office-floor-btn" class="btn small ghost">Đổi floor</button>
-          <button id="office-reload" class="btn small ghost">Tải lại</button>
-          <button id="office-pw" class="btn small ghost">Copy mật khẩu</button>
-          <button id="office-ext" class="btn small ghost">Mở trong trình duyệt</button>
-          <button id="office-toggle" class="btn small primary">Bật văn phòng</button>
+          <button id="office-mouse-btn" class="btn small ghost" type="button" title="Chuyển chế độ chuột 3D để chống quay/trượt">Chuột: Kéo xoay mượt</button>
+          <button id="office-floor-btn" class="btn small ghost" type="button">Đổi floor</button>
+          <button id="office-reload" class="btn small ghost" type="button">Tải lại</button>
+          <button id="office-pw" class="btn small ghost" type="button">Copy pass</button>
+          <button id="office-ext" class="btn small ghost" type="button">Mở trình duyệt</button>
+          <button id="office-toggle" class="btn small primary" type="button">Bật văn phòng</button>
         </div>
         <div id="office-host" class="office-host">
           <div id="office-empty" class="office-empty">
-            <h1>Agent Office đang tắt</h1>
-            <p class="muted">Bấm "Bật văn phòng". Agent ở đây là worker của Agent Office (Codex CLI…), chạy riêng, không phải agent swarm của Antigravity.</p>
+            <h1 id="office-empty-title">Văn phòng 3D đang nghỉ</h1>
+            <p id="office-empty-desc" class="muted">Bấm "Bật văn phòng" để lên đèn. Đã tích hợp bộ chống trượt và chống quay vòng chuột cho khung 3D.</p>
             <pre id="office-log" class="mono small office-log"></pre>
           </div>
         </div>
       </section>
 
       <section id="view-accounts" class="view">
-        <div class="acct-head">
-          <div>
-            <h1>Tài khoản &amp; Đa Nick</h1>
-            <p class="muted">Quản lý hồ sơ Đa Nick để gọi từng Agent bằng đúng Nick + Model riêng, và đăng nhập các bề mặt chung bên dưới.</p>
-          </div>
-          <div class="row">
-            <span id="models-time" class="muted small"></span>
-            <button id="btn-refresh-models" class="btn">Cập nhật lượt dùng</button>
-          </div>
-        </div>
-
-        <div id="nick-hub" class="nick-hub">
-          <div class="nick-hub-head">
+        <div class="acct-page">
+          <div class="acct-head acct-section-head">
             <div>
-              <h2>Hồ sơ Đa Nick (Gọi Agent theo từng Nick)</h2>
-              <p class="muted small">Mỗi dòng Agent trong ngăn giao việc chọn trực tiếp cặp (Nick + Model). Chỉ các nick đã đăng nhập và cô lập được mới cho phép ghim.</p>
+              <h1 id="acct-main-title">Tài khoản &amp; Chạy Song Song 2 Nick</h1>
+              <p id="acct-main-sub" class="muted">Đăng nhập cùng lúc 2 acc Antigravity (Gemini) hoặc 2 acc Codex để chia việc chạy song song, không đụng hàng quota. Kết quả cuối luôn trả về trong chat Antigravity.</p>
             </div>
-            <div id="nick-hub-summary" class="row"></div>
+            <div class="row">
+              <span id="models-time" class="muted small"></span>
+              <button id="btn-refresh-models" class="btn" type="button">Check lại mana</button>
+            </div>
           </div>
 
-          <div class="nick-hub-body">
-            <div id="nick-list" class="nick-list"></div>
-
-            <div id="nick-form" class="nick-create">
-              <div class="nick-create-title">+ Thêm Nick mới</div>
-              <div id="nf-modes" class="nick-mode-tabs">
-                <button type="button" class="nick-mode-btn active" data-nick-mode="codex-home">Codex độc lập</button>
-                <button type="button" class="nick-mode-btn" data-nick-mode="byom-api">API Key riêng</button>
-                <button type="button" class="nick-mode-btn" data-nick-mode="ag-adc">Google ADC</button>
-                <button type="button" class="nick-mode-btn" data-nick-mode="byom-chatgpt">Pool ChatGPT</button>
+          <div class="acct-block">
+            <div class="block-bar">
+              <div>
+                <h2 id="dual-title">Khu 1 · Cặp Đôi Song Song (2 Acc Antigravity Gemini / 2 Acc Codex)</h2>
+                <p id="dual-sub" class="muted small">Mỗi bên có sẵn 2 slot độc lập. Login đủ 2 slot là có thể giao 2 agent chạy song song cùng lúc trên 2 nick khác nhau.</p>
               </div>
-              <div id="nf-desc" class="muted small nick-mode-desc"></div>
+              <div id="nick-hub-summary" class="row"></div>
+            </div>
+            <div id="dual-grid" class="dual-grid"></div>
+          </div>
 
-              <div id="nf-fields-codex" class="nick-fields">
-                <label class="field">Tên hiển thị
-                  <input id="nf-codex-label" placeholder="VD: Nick GPT B" autocomplete="off" />
-                </label>
-                <button type="button" id="nf-codex-btn" class="btn primary small">Tạo &amp; Đăng nhập</button>
-              </div>
-
-              <div id="nf-fields-api" class="nick-fields" hidden>
-                <label class="field">Tên hiển thị
-                  <input id="nf-api-label" placeholder="VD: Nick B · Gemini" autocomplete="off" />
-                </label>
-                <div class="form">
-                  <label class="field">Nhà cung cấp (Preset)
-                    <select id="nf-api-preset"></select>
-                  </label>
-                  <label class="field">Model mặc định
-                    <input id="nf-api-model" class="mono" placeholder="gemini-2.5-pro / claude-opus-5.5" autocomplete="off" />
-                  </label>
-                </div>
-                <label class="field">API Key (xoá trắng ngay sau khi gửi)
-                  <input id="nf-api-key" type="password" placeholder="Nhập API key" autocomplete="off" />
-                </label>
-                <button type="button" id="nf-api-btn" class="btn primary small">Lưu Nick API Key</button>
-              </div>
-
-              <div id="nf-fields-adc" class="nick-fields" hidden>
-                <label class="field">Tên hiển thị
-                  <input id="nf-adc-label" placeholder="VD: Nick Gemini B (ADC)" autocomplete="off" />
-                </label>
-                <label class="field">GCP Project ID
-                  <input id="nf-adc-project" class="mono" placeholder="VD: my-gcp-project-01" autocomplete="off" />
-                </label>
-                <button type="button" id="nf-adc-btn" class="btn primary small">Tạo &amp; Đăng nhập ADC</button>
-              </div>
-
-              <div id="nf-fields-pool" class="nick-fields" hidden>
-                <button type="button" id="nf-pool-btn" class="btn primary small">+ Thêm nick GPT vào pool agy-byom</button>
+          <div class="acct-block">
+            <div class="block-bar">
+              <div>
+                <h2 id="hub-title">Khu 2 · Danh Sách Hồ Sơ Nick &amp; Mở Rộng Thêm</h2>
+                <p id="hub-sub" class="muted small">Tất cả nick đang có thể ghim cho từng Agent, kèm khung thêm nhanh API Key hoặc Pool ChatGPT khi cần trên 2 nick.</p>
               </div>
             </div>
+            <div class="nick-hub-body">
+              <div id="nick-list" class="nick-list"></div>
+
+              <div id="nick-form" class="nick-create">
+                <div id="nick-create-title" class="nick-create-title">Thêm nick phụ mở rộng</div>
+                <div id="nf-modes" class="nick-mode-tabs">
+                  <button type="button" class="nick-mode-btn active" data-nick-mode="codex-home">Codex phụ</button>
+                  <button type="button" class="nick-mode-btn" data-nick-mode="ag-profile">Cửa sổ AG phụ</button>
+                  <button type="button" class="nick-mode-btn" data-nick-mode="byom-api">API Key riêng</button>
+                  <button type="button" class="nick-mode-btn" data-nick-mode="ag-adc">Google ADC</button>
+                  <button type="button" class="nick-mode-btn" data-nick-mode="byom-chatgpt">Pool ChatGPT</button>
+                </div>
+                <div id="nf-desc" class="muted small nick-mode-desc"></div>
+
+                <div id="nf-fields-codex" class="nick-fields">
+                  <label class="field">Tên gọi dễ nhớ
+                    <input id="nf-codex-label" placeholder="VD: Codex Nick 3" autocomplete="off" />
+                  </label>
+                  <button type="button" id="nf-codex-btn" class="btn primary small">Tạo &amp; Mở login Codex</button>
+                </div>
+
+                <div id="nf-fields-agprofile" class="nick-fields" hidden>
+                  <label class="field">Tên gọi cửa sổ Antigravity riêng
+                    <input id="nf-agprofile-label" placeholder="VD: Antigravity Gemini #2" autocomplete="off" />
+                  </label>
+                  <button type="button" id="nf-agprofile-btn" class="btn primary small">Tạo &amp; Mở cửa sổ AG riêng</button>
+                </div>
+
+                <div id="nf-fields-api" class="nick-fields" hidden>
+                  <label class="field">Tên gọi nick API
+                    <input id="nf-api-label" placeholder="VD: Gemini #2 (AI Studio)" autocomplete="off" />
+                  </label>
+                  <div class="form">
+                    <label class="field">Nhà cung cấp
+                      <select id="nf-api-preset"></select>
+                    </label>
+                    <label class="field">Model mặc định
+                      <input id="nf-api-model" class="mono" placeholder="gemini-2.5-pro / claude-opus-5.5" autocomplete="off" />
+                    </label>
+                  </div>
+                  <label class="field">API Key (tự xoá khỏi ô ngay sau khi gửi)
+                    <input id="nf-api-key" type="password" placeholder="Dán API key vô đây" autocomplete="off" />
+                  </label>
+                  <button type="button" id="nf-api-btn" class="btn primary small">Lưu Nick API Key</button>
+                </div>
+
+                <div id="nf-fields-adc" class="nick-fields" hidden>
+                  <label class="field">Tên gọi nick ADC
+                    <input id="nf-adc-label" placeholder="VD: Gemini ADC #2" autocomplete="off" />
+                  </label>
+                  <label class="field">GCP Project ID
+                    <input id="nf-adc-project" class="mono" placeholder="VD: my-gcp-project-01" autocomplete="off" />
+                  </label>
+                  <button type="button" id="nf-adc-btn" class="btn primary small">Tạo &amp; Login ADC</button>
+                </div>
+
+                <div id="nf-fields-pool" class="nick-fields" hidden>
+                  <button type="button" id="nf-pool-btn" class="btn primary small">Thêm nick GPT vô pool agy-byom</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="acct-block">
+            <div class="block-bar">
+              <div>
+                <h2 id="surface-title">Khu 3 · Kết Nối Hệ Thống Chung (IDE · App · CLI &amp; GitHub)</h2>
+                <p id="surface-sub" class="muted small">Kiểm tra nhanh trạng thái đăng nhập gốc trên từng môi trường và hạn mức chung.</p>
+              </div>
+            </div>
+            <div id="acct-grid" class="acct-grid"></div>
           </div>
         </div>
-
-        <div class="acct-subhead">Bề mặt đăng nhập chung (IDE / Agent / CLI)</div>
-        <div id="acct-grid" class="acct-grid"></div>
       </section>
     </main>
+  </div>
 
-    <aside id="drawer" class="drawer" hidden>
+  <div id="drawer-backdrop" class="drawer-backdrop" hidden>
+    <aside id="drawer" class="drawer" role="dialog" aria-modal="true" hidden>
       <div class="drawer-head">
-        <input id="d-title" class="title-input" placeholder="Tên việc" />
-        <span id="d-dirty" class="dirty-pill" hidden>Chưa lưu</span>
-        <button id="d-close" class="icon-btn" title="Đóng">×</button>
-      </div>
-      <div class="drawer-body">
-        <label class="field">App / project
-          <div class="row">
-            <input id="d-project" class="mono grow" placeholder="C:\path\to\project" />
-            <button id="d-pick" class="btn small">Chọn</button>
-          </div>
-        </label>
-        <label class="field">Mục tiêu
-          <textarea id="d-goal" rows="2" placeholder="Một câu mô tả kết quả cần có"></textarea>
-        </label>
-
-        <div class="section-head">
-          <span>Agent</span>
-          <span id="d-avail" class="muted small"></span>
+        <div class="drawer-head-main grow">
+          <span id="d-status-pill" class="status-pill">Hàng đợi</span>
+          <input id="d-title" class="title-input grow" placeholder="Đặt tên kèo (VD: Fix giao diện + chia 2 agent)" />
         </div>
-        <div id="d-agents"></div>
-        <button id="d-add-agent" class="btn ghost small">+ Thêm agent</button>
+        <span id="d-dirty" class="dirty-pill" hidden>Chưa lưu</span>
+        <button id="d-close" class="btn ghost small" type="button" title="Thu nhỏ lại">Đóng</button>
+      </div>
 
-        <label class="check"><input type="checkbox" id="d-codex" /> Codex review sau khi ghép</label>
+      <div class="drawer-body">
+        <div class="modal-section">
+          <div class="section-head">
+            <span id="lbl-sec-goal">1. Mục tiêu cần chốt</span>
+          </div>
+          <label class="field">
+            <textarea id="d-goal" rows="2" placeholder="Viết gọn kết quả muốn thu về sau khi đội agent chạy xong"></textarea>
+          </label>
+        </div>
+
+        <div class="modal-section">
+          <div class="section-head">
+            <span id="lbl-sec-conv">2. Folder Conversations của Antigravity &amp; Chọn Phiên Chat</span>
+            <button id="d-open-ag" class="btn ghost small" type="button">Mở Antigravity</button>
+          </div>
+
+          <label class="field"><span id="lbl-proj-path">Đường dẫn (mặc định trỏ thẳng folder conversations hiện tại của AG)</span>
+            <div class="row wrap-row">
+              <input id="d-project" class="mono grow" placeholder="~/.gemini/antigravity/conversations" />
+              <button id="d-reset-ag-dir" class="btn small ghost" type="button" title="Trỏ thẳng về thư mục conversations hiện tại của Antigravity">Folder AG</button>
+              <button id="d-pick" class="btn small" type="button">Chọn folder</button>
+              <button id="d-pick-conv-file" class="btn small ghost" type="button" title="Mở thẳng folder conversations để chọn file chat .db">Chọn file chat</button>
+            </div>
+          </label>
+
+          <div class="conv-picker-box">
+            <div class="conv-mode-bar">
+              <button id="d-mode-new" class="seg-btn active" type="button">Tạo chat mới trong AG</button>
+              <button id="d-mode-existing" class="seg-btn" type="button">Chọn chat hiện có trong AG</button>
+              <button id="d-refresh-convs" class="btn ghost small push-right" type="button">Làm mới list chat</button>
+            </div>
+            <div id="d-conv-existing-wrap" class="conv-existing-wrap" hidden>
+              <select id="d-link" class="grow"></select>
+            </div>
+            <div id="d-conv-hint" class="muted small">Khi bấm Giao việc hoặc Copy prompt, bạn dán vào chat mới trong Antigravity (hoặc app tự mở chat mới nếu đã nối dây LS).</div>
+          </div>
+        </div>
+
+        <div class="modal-section">
+          <div class="section-head">
+            <span id="lbl-sec-agents">3. Chia đội Agent (Ghim Nick + Model chạy song song)</span>
+            <span id="d-avail" class="muted small"></span>
+          </div>
+          <div id="d-agents" class="agents-grid"></div>
+          <div class="row between-row">
+            <button id="d-add-agent" class="btn ghost small" type="button">+ Thêm Agent</button>
+            <label class="check"><input type="checkbox" id="d-codex" /> <span id="lbl-codex-check">Ghép nhánh xong nhờ Codex soi lại code</span></label>
+          </div>
+        </div>
 
         <div id="d-errors"></div>
 
-        <div id="d-chat-wrap" hidden>
-          <div class="section-head"><span>Hội thoại</span><span id="d-run" class="muted small"></span></div>
+        <div id="d-chat-wrap" class="modal-section" hidden>
+          <div class="section-head">
+            <span id="lbl-sec-chat">4. Diễn biến trong phiên Chat / Swarm đã gắn</span>
+            <span id="d-run" class="muted small"></span>
+          </div>
           <div id="d-chat" class="chat"></div>
         </div>
-        <div id="d-link-wrap" class="field" hidden>
-          <span>Gắn phiên swarm đang chạy</span>
-          <select id="d-link"></select>
-        </div>
       </div>
+
       <div class="drawer-foot">
-        <button id="d-delete" class="btn ghost danger small">Xoá</button>
+        <button id="d-delete" class="btn ghost danger small" type="button">Xoá kèo</button>
         <div class="row drawer-actions">
-          <button id="d-status" class="btn small"></button>
-          <button id="d-save" class="btn">Lưu</button>
-          <button id="d-copy" class="btn">Copy prompt</button>
-          <button id="d-dispatch" class="btn primary">Giao việc</button>
+          <button id="d-status" class="btn small" type="button"></button>
+          <button id="d-save" class="btn" type="button">Lưu nháp</button>
+          <button id="d-copy-ag2" class="btn ghost small" type="button" hidden title="Copy phần prompt dành riêng cho cửa sổ Antigravity #2">Copy riêng AG #2</button>
+          <button id="d-copy" class="btn copy-btn" type="button">Copy prompt</button>
+          <button id="d-dispatch" class="btn primary" type="button">Chốt giao việc</button>
         </div>
       </div>
     </aside>

@@ -1,31 +1,31 @@
-# AGY Team Console (v0.3.0)
+# AGY Team Console (v0.4.0)
 
-Bảng giao việc đa nick & đa model (**GPT · Gemini · Claude · Codex**) cho **Google Antigravity** `/swarm`, hỗ trợ ghim từng agent theo đúng cặp **`(Nick + Model)`**, quản lý đăng nhập theo **IDE / Agent / CLI**, đọc lượt dùng trực tiếp, nhúng **Agent Office 3D**, và bộ chọn màu giao diện.
+Bảng chia việc đa nick & đa model (**GPT · Gemini · Claude · Codex**) dành cho **Google Antigravity** `/swarm`: giao diện Việt hoá phong cách GenZ gọn gàng (ít icon/emote), bảng việc chia ô đều nhau phóng to khi bấm, hỗ trợ đăng nhập & chạy song song **2 tài khoản Antigravity (Gemini)** hoặc **2 tài khoản Codex**, trỏ thẳng thư mục `conversations` của Antigravity để chọn chat sẵn có hoặc tạo chat mới, và nhúng **Agent Office 3D** kèm bộ chống quay/trượt chuột.
 
-App chỉ **hiển thị, chọn nick & model, chia việc và theo dõi**. Mọi thực thi và phản hồi cuối vẫn nằm trong chat Antigravity.
+> App chỉ đóng vai trò **hiển thị, chọn nick & model, chia việc và theo dõi**. Toàn bộ thực thi và phản hồi cuối cùng luôn diễn ra trong khung chat của **Antigravity**.
 
 ---
 
-## ⬇ Tải ứng dụng (Windows x64 · v0.3.0)
+## Tải ứng dụng (Windows x64 · v0.4.0)
 
 - **Trang tải riêng (dành cho người có link):** <https://haquangdo2906-blip.github.io/agy-team-console/>
-- **Link tải trực tiếp bản đóng gói (`.zip` · 151.2 MB):** [**Tải AGY-Team-Console-win32-x64.zip**](https://github.com/haquangdo2906-blip/agy-team-console/releases/latest/download/AGY-Team-Console-win32-x64.zip)
-- **SHA-256:** `784C6035E016CFCA35E9316936EDE5E32E4DC45842696F1F7C164B73CEF790B8`
+- **Link tải trực tiếp bản đóng gói (`.zip`):** [**Tải AGY-Team-Console-win32-x64.zip**](https://github.com/haquangdo2906-blip/agy-team-console/releases/latest/download/AGY-Team-Console-win32-x64.zip)
+- **SHA-256:** `PENDING_BUILD_SHA256`
 - **Tất cả bản phát hành:** <https://github.com/haquangdo2906-blip/agy-team-console/releases/latest>
 
-> Giải nén file `.zip` và chạy `AGY Team Console.exe`. Nếu muốn nút **Giao việc** tự mở thẳng cuộc trò chuyện mới trong Antigravity, chạy `powershell -File launch-from-antigravity.ps1` từ bên trong terminal của Antigravity.
+> Giải nén file `.zip` và chạy `AGY Team Console.exe`. Nếu muốn nút **Chốt giao việc** tự mở thẳng cuộc trò chuyện mới trong Antigravity qua loopback LS, chạy `powershell -File launch-from-antigravity.ps1` từ bên trong terminal của Antigravity.
 
 ---
 
-## Tính năng chính
+## Điểm mới ở bản v0.4.0
 
-| Tab / Thành phần | Mô tả |
+| Hạng mục | Chi tiết |
 |---|---|
-| **Hồ sơ Đa Nick (`(Nick + Model)`)** | Đăng nhập & lưu nhiều nick (*Antigravity*, *ChatGPT Pool*, *Codex độc lập qua `CODEX_HOME`*, *Google Cloud ADC*, *API Key riêng*); mỗi dòng agent chọn trực tiếp đúng **Nick + Model** còn lượt, cô lập quota & runtime và từ chối giao việc nếu không xác nhận ghim được đúng nick. |
-| **Việc** | Bảng 3 cột *Chờ giao → Đang chạy → Xong*, sinh prompt `/swarm` kèm `AGY_EXECUTION_MANIFEST` cấu trúc theo từng cơ chế khởi chạy (`swarm_worker`, `codex_cli_isolated`, `agy_adc_isolated`). |
-| **Văn phòng** | Tự bật và nhúng [Agent Office](https://github.com/AgentSystemLabs/agent-office) 3D ngay trong tab ứng dụng, xác thực phiên an toàn từ main process và kết nối sẵn GitHub CLI. |
-| **Tài khoản (`IDE` · `Agent` · `CLI`)** | Nút đăng nhập / đồng bộ riêng cho từng bề mặt trên Antigravity, ChatGPT (`agy-byom`), Claude, Codex và GitHub. |
-| **🎨 Màu sắc** | 4 chế độ nền (*Đêm xanh*, *Tối than*, *Rừng ngọc*, *Sáng*) kết hợp 6 bảng màu nhấn. |
+| **Việt hoá phong cách GenZ** | Giao diện tiếng Việt phong cách GenZ gãy gọn, hạn chế tối đa icon/emote rườm rà; có nút chuyển nhanh `Vibe: GenZ` / `Vibe: Chuẩn` ngay trên thanh đầu trang. |
+| **Bảng Việc ngăn vách & Ô đều nhau** | Ngăn tách rõ 3 cột (*Hàng đợi · Đang cày · Đã chốt*) bằng đường kẻ rõ nét; tất cả các ô có kích thước bằng nhau, mặc định thu gọn và **chỉ phóng to hiện chi tiết khi bấm vào ô**. |
+| **Song song 2 Acc Antigravity (Gemini) / 2 Acc Codex** | Trang **Tài khoản** dựng sẵn cặp đôi 2 slot độc lập cho cả **Antigravity (Gemini)** (*Acc #1 chính + Acc #2 qua Cửa sổ AG riêng `--user-data-dir`, API Key Gemini #2 hoặc Google ADC*) và **Codex** (*Acc #1 `~/.codex` + Acc #2 cô lập `CODEX_HOME`*), cho phép đăng nhập và chạy song song 2 nick cùng lúc. |
+| **Trỏ thẳng folder `conversations` của AG** | Đường dẫn mặc định dẫn thẳng tới `~/.gemini/antigravity/conversations`, cho phép **chọn cuộc hội thoại hiện có trong Antigravity** (kèm xem trước nội dung chat) hoặc **tạo chat mới**. |
+| **Sửa nút Copy Prompt & Chuột 3D** | Nút **Copy prompt** tự động điền giá trị mặc định hợp lệ, khôi phục liên kết nick cho các việc cũ và luôn copy tin cậy vào clipboard; tích hợp `office-preload.js` khóa dứt điểm lỗi chuột bị quay vòng hoặc trượt trong **Agent Office 3D**. |
 
 ## Chạy từ mã nguồn & Kiểm thử
 
@@ -43,7 +43,7 @@ npm.cmd start
 npm.cmd run package
 ```
 
-## Bảo mật
-- Ràng buộc `sender` + `senderFrame` + URL tài liệu ở toàn bộ kênh IPC; khoá điều hướng ngoài origin; `redirect: 'error'` trên RPC loopback.
-- Che toàn bộ chuỗi nhạy cảm (`ghp_*`, `gho_*`, `github_pat_*`, `sk-*`, `AIza*`, `Bearer`, `GH_TOKEN`, `password`) trước khi ghi log hoặc trả qua IPC; không lưu API key hay OAuth token vào mã nguồn hoặc `nicks.json`.
-- Dữ liệu cục bộ của người dùng nằm tại `~/.agy-team/` (`tasks.json`, `models.json`, `nicks.json`, `nicks/`).
+## Bảo mật & Quyền riêng tư
+- Xác thực chặt `sender` + `senderFrame` + đường dẫn file tài liệu trên toàn bộ kênh IPC; khoá điều hướng ngoài origin; chặn HTTP redirect trên RPC loopback.
+- Tự động che mọi chuỗi nhạy cảm (`ghp_*`, `gho_*`, `github_pat_*`, `sk-*`, `AIza*`, `Bearer`, `GH_TOKEN`, `password`) trước khi ghi log hoặc hiển thị; không lưu API key hay OAuth token vào mã nguồn hoặc `nicks.json`.
+- Mọi đường dẫn người dùng được lấy động qua `os.homedir()` tại runtime; dữ liệu cục bộ lưu tại `~/.agy-team/`.

@@ -27,7 +27,7 @@
       padding: 28px 16px;
     }
     .wrap {
-      max-width: 680px;
+      max-width: 700px;
       width: 100%;
       background: var(--card);
       border: 1px solid var(--line);
@@ -42,7 +42,7 @@
       color: #0b1020; font-weight: 800; display: grid; place-items: center;
     }
     h1 { margin: 0; font-size: 24px; }
-    .sub { color: var(--muted); margin: 4px 0 22px; line-height: 1.5; }
+    .sub { color: var(--muted); margin: 4px 0 22px; line-height: 1.55; }
     .cta-box {
       background: rgba(138, 180, 248, 0.08);
       border: 1px solid rgba(138, 180, 248, 0.3);
@@ -101,29 +101,28 @@
       </div>
     </div>
     <p class="sub">
-      Bảng giao việc đa model (GPT · Gemini · Claude · Codex) cho Google Antigravity, kèm đăng nhập IDE / Agent / CLI, theo dõi lượt dùng trực tiếp và nhúng Agent Office 3D.
+      Bảng chia việc đa nick &amp; đa model (GPT · Gemini · Claude · Codex) cho Google Antigravity: Việt hoá phong cách GenZ gọn gàng, chạy song song 2 acc Antigravity (Gemini) hoặc 2 acc Codex, trỏ thẳng folder <code>conversations</code> của AG và nhúng Agent Office 3D chống quay/trượt chuột.
     </p>
 
     <div class="cta-box">
       <div>
-        <div style="font-weight:600; margin-bottom:4px;">Bản đóng gói Windows x64 (v0.3.0 · 151.2 MB)</div>
+        <div id="pkg-title" style="font-weight:600; margin-bottom:4px;">Bản đóng gói Windows x64 (v0.4.0 · PENDING_MB MB)</div>
         <div class="meta"><b>Tải trực tiếp</b> · Giải nén và chạy <code>AGY Team Console.exe</code></div>
-        <div class="meta" style="margin-top:4px; font-size:11.5px; word-break:break-all;">SHA-256: <code>784C6035E016CFCA35E9316936EDE5E32E4DC45842696F1F7C164B73CEF790B8</code></div>
+        <div class="meta" style="margin-top:4px; font-size:11.5px; word-break:break-all;">SHA-256: <code>PENDING_BUILD_SHA256</code></div>
       </div>
-      <a class="dl-btn" href="https://github.com/haquangdo2906-blip/agy-team-console/releases/latest/download/AGY-Team-Console-win32-x64.zip">⬇ Tải về (.zip)</a>
+      <a class="dl-btn" href="https://github.com/haquangdo2906-blip/agy-team-console/releases/latest/download/AGY-Team-Console-win32-x64.zip">Tải về (.zip)</a>
     </div>
 
     <ul>
-      <li><b>Hồ sơ Đa Nick (Gọi Agent theo từng Nick + Model):</b> Quản lý không giới hạn hồ sơ nick (Antigravity, ChatGPT pool, Codex độc lập qua <code>CODEX_HOME</code>, Google Cloud ADC, API Key riêng); giao từng dòng agent theo đúng cặp <code>(Nick, Model)</code> kèm cô lập quota/runtime.</li>
-      <li><b>Bảng việc 3 cột:</b> Chờ giao → Đang chạy → Xong; chỉ hiện các model đang còn lượt (kèm % 5h, tuần và giờ reset).</li>
-      <li><b>Tài khoản 3 bề mặt (IDE / Agent / CLI):</b> Antigravity, ChatGPT (pool <code>agy-byom</code>), Claude, Codex và GitHub; đã đăng nhập sẽ tự chuyển xanh <code>✓ Đã đăng nhập</code>.</li>
-      <li><b>Văn phòng 3D:</b> Nhúng trực tiếp Agent Office ngay trong tab Văn phòng.</li>
-      <li><b>Tuỳ chỉnh giao diện:</b> 4 nền màu (Đêm xanh, Tối than, Rừng ngọc, Sáng) và 6 màu nhấn.</li>
+      <li><b>Song song 2 Acc Antigravity (Gemini) &amp; 2 Acc Codex:</b> Đăng nhập một lúc 2 tài khoản Antigravity/Gemini (Acc #1 chính + Acc #2 qua Cửa sổ AG riêng <code>--user-data-dir</code>, API Key Gemini #2 hoặc Google ADC) và 2 tài khoản Codex (Acc #1 <code>~/.codex</code> + Acc #2 cô lập <code>CODEX_HOME</code>) để giao việc chạy song song.</li>
+      <li><b>Bảng Việc ngăn vách &amp; Ô đều nhau:</b> Phân chia 3 cột có đường kẻ rõ nét, các ô kèo to bằng nhau, chỉ khi bấm vào ô mới phóng to hiện chi tiết.</li>
+      <li><b>Trỏ thẳng folder <code>conversations</code> của AG:</b> Chọn trực tiếp cuộc hội thoại sẵn có trong Antigravity hoặc tạo chat mới; nút <code>Copy prompt</code> hoạt động tin cậy cho mọi kèo.</li>
+      <li><b>Việt hoá phong cách GenZ &amp; Văn phòng 3D mượt:</b> Giao diện ít icon/emote, chuyển nhanh <code>Vibe: GenZ</code> / <code>Vibe: Chuẩn</code>, và tích hợp bộ chống trượt/quay vòng chuột cho Agent Office 3D.</li>
     </ul>
 
     <div class="foot">
       <span>Mã nguồn &amp; các bản phát hành: <a href="https://github.com/haquangdo2906-blip/agy-team-console">GitHub Repository</a></span>
-      <a href="https://github.com/haquangdo2906-blip/agy-team-console/releases/latest">Xem Release Notes →</a>
+      <a href="https://github.com/haquangdo2906-blip/agy-team-console/releases/latest">Xem Release Notes</a>
     </div>
   </div>
 </body>
