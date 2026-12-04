@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { fileURLToPath } = require('node:url');
 const { app, BrowserWindow, WebContentsView, ipcMain, dialog, clipboard, shell } = require('electron');
 
 const status = require('./lib/status');
@@ -15,6 +16,21 @@ const office = require('./lib/office');
 
 let mainWin = null;
 let officeView = null;
+let autoLoginInFlight = false;
+const activePoolLocks = new Map();
+let prepareDispatchChain = Promise.resolve();
+
+const RENDERER_INDEX_PATH = path.join(__dirname, 'renderer', 'index.html');
+function normalizeRealPath(p) {
+  let resolved;
+  try {
+    resolved = fs.realpathSync(p);
+  } catch {
+    resolved = path.resolve(p);
+  }
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+const EXPECTED_RENDERER_PATH = normalizeRealPath(RENDERER_INDEX_PATH);
 
 function isOfficeOrigin(urlStr) {
   try {
@@ -66,23 +82,92 @@ function ensureOfficeView() {
   return officeView;
 }
 
-/** On the office's sign-in page, sign in with the floor's shared password (same-origin fetch, cookie kept in the partition). */
+function extractSetCookies(headers) {
+  if (!headers) return [];
+  let rawList = [];
+  if (typeof headers.getSetCookie === 'function') {
+    rawList = headers.getSetCookie();
+  }
+  if ((!rawList || !rawList.length) && typeof headers.get === 'function') {
+    const single = headers.get('set-cookie');
+    if (single) rawList = [single];
+  }
+  if ((!rawList || !rawList.length) && typeof headers === 'object') {
+    const plain = headers['set-cookie'] || headers['Set-Cookie'];
+    if (Array.isArray(plain)) rawList = plain;
+    else if (typeof plain === 'string' && plain) rawList = [plain];
+  }
+  const cookies = [];
+  for (const raw of rawList) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const parts = raw.split(';').map((p) => p.trim());
+    const eq = parts[0].indexOf('=');
+    if (eq <= 0) continue;
+    const name = parts[0].slice(0, eq).trim();
+    const value = parts[0].slice(eq + 1).trim();
+    if (!name || /[\s\x00-\x1f]/.test(name)) continue;
+    let cookiePath = '/';
+    for (let i = 1; i < parts.length; i++) {
+      const m = parts[i].match(/^path=(.+)$/i);
+      if (m && m[1].trim().startsWith('/')) cookiePath = m[1].trim();
+    }
+    cookies.push({ name, value, path: cookiePath });
+  }
+  return cookies;
+}
+
+/** On the office's sign-in page, authenticate from main process and set the session cookie on the partition (never inject password into page JS). */
 async function autoLogin() {
-  if (!officeView) return;
+  if (!officeView || autoLoginInFlight) return;
   const wc = officeView.webContents;
-  const url = wc.getURL();
-  if (!isOfficeOrigin(url)) return;
-  const pw = office.readPassword(officeFloor());
-  if (!pw) return;
+  if (!wc || (typeof wc.isDestroyed === 'function' && wc.isDestroyed())) return;
+  if (!isOfficeOrigin(wc.getURL())) return;
+  autoLoginInFlight = true;
   try {
-    const me = await wc.executeJavaScript("fetch('/api/whoami').then(r => r.ok).catch(() => false)");
-    if (me) return;
-    const ok = await wc.executeJavaScript(
-      `fetch('/api/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: ${JSON.stringify(pw)} }) }).then(r => r.ok).catch(() => false)`
-    );
-    if (ok) wc.loadURL(office.URL);
+    if (!(await office.isUp())) return;
+    if (!officeView || (typeof wc.isDestroyed === 'function' && wc.isDestroyed()) || !isOfficeOrigin(wc.getURL())) return;
+    if (wc.session && wc.session.cookies && typeof wc.session.cookies.get === 'function') {
+      const existing = await wc.session.cookies.get({ url: office.URL }).catch(() => []);
+      if (Array.isArray(existing) && existing.length > 0) {
+        const cookieHeader = existing.map((c) => `${c.name}=${c.value}`).join('; ');
+        const me = await fetch(`${office.URL}/api/whoami`, {
+          method: 'GET',
+          redirect: 'error',
+          headers: { cookie: cookieHeader },
+          signal: AbortSignal.timeout(1500),
+        })
+          .then((r) => r.ok)
+          .catch(() => false);
+        if (me) return;
+      }
+    }
+    const pw = office.readPassword(officeFloor());
+    if (!pw) return;
+    const loginRes = await fetch(`${office.URL}/api/login`, {
+      method: 'POST',
+      redirect: 'error',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ password: pw }),
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!loginRes.ok) return;
+    const cookies = extractSetCookies(loginRes.headers);
+    if (!cookies.length || !wc.session || !wc.session.cookies || typeof wc.session.cookies.set !== 'function') return;
+    for (const c of cookies) {
+      await wc.session.cookies.set({
+        url: office.URL,
+        name: c.name,
+        value: c.value,
+        httpOnly: true,
+        path: c.path || '/',
+      });
+    }
+    if (!officeView || (typeof wc.isDestroyed === 'function' && wc.isDestroyed()) || !isOfficeOrigin(wc.getURL())) return;
+    wc.loadURL(office.URL);
   } catch {
     // leave the sign-in page for the user
+  } finally {
+    autoLoginInFlight = false;
   }
 }
 
@@ -119,9 +204,22 @@ function gptConnected(byom) {
   return Boolean(byom && byom.ok && byom.accounts.some((a) => a.status === 'connected' && a.active !== false));
 }
 
+function isTrustedIpcEvent(event, win = mainWin) {
+  if (!win || (typeof win.isDestroyed === 'function' && win.isDestroyed())) return false;
+  if (!event || !win.webContents || event.sender !== win.webContents) return false;
+  if (!event.senderFrame || event.senderFrame !== win.webContents.mainFrame) return false;
+  if (typeof event.senderFrame.url !== 'string' || !event.senderFrame.url.startsWith('file:')) return false;
+  try {
+    const senderPath = fileURLToPath(event.senderFrame.url);
+    return normalizeRealPath(senderPath) === EXPECTED_RENDERER_PATH;
+  } catch {
+    return false;
+  }
+}
+
 function handleIpc(channel, handler) {
   ipcMain.handle(channel, (event, ...args) => {
-    if (!mainWin || mainWin.isDestroyed() || !event || event.sender !== mainWin.webContents) {
+    if (!isTrustedIpcEvent(event, mainWin)) {
       throw new Error('Unauthorized IPC sender');
     }
     return handler(event, ...args);
@@ -138,6 +236,54 @@ function ensureSafeNickId(nickInput) {
       .replace(/^-+|-+$/g, '')
       .slice(0, 24) || 'nick';
   return `${base}-${Date.now().toString(36).slice(-5)}`.slice(0, 39);
+}
+
+function createIsolatedNickProfileDir(id) {
+  const nicksRoot = path.join(store.DATA_DIR, 'nicks');
+  fs.mkdirSync(nicksRoot, { recursive: true });
+  const realRoot = fs.realpathSync(nicksRoot);
+  const target = typeof store.nickProfileDir === 'function' ? store.nickProfileDir(id) : path.join(nicksRoot, id);
+  if (fs.existsSync(target) && fs.lstatSync(target).isSymbolicLink()) {
+    throw new Error('Thư mục profile không được là symlink hoặc junction');
+  }
+  fs.mkdirSync(target, { recursive: true });
+  const realTarget = fs.realpathSync(target);
+  const rel = path.relative(realRoot, realTarget);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error('Thư mục profile thoát ra ngoài vùng dữ liệu an toàn');
+  }
+  return realTarget;
+}
+
+function findRunningByomPoolConflict(targetByomAccountId, currentTaskId, nicks) {
+  const persisted = store.loadTasks();
+  const byId = new Map(persisted.map((t) => [t.id, t]));
+  const now = Date.now();
+  for (const [lockedTaskId, lockInfo] of activePoolLocks.entries()) {
+    const task = byId.get(lockedTaskId);
+    if (task && task.status !== 'running' && now - lockInfo.lockedAt > 15000) {
+      activePoolLocks.delete(lockedTaskId);
+      continue;
+    }
+    if (!task && now - lockInfo.lockedAt > 15000) {
+      activePoolLocks.delete(lockedTaskId);
+      continue;
+    }
+    if (lockedTaskId !== currentTaskId && lockInfo.byomAccountId !== targetByomAccountId) {
+      return `Đang có việc "${(task && task.title) || lockInfo.title || lockedTaskId}" giữ nick ChatGPT pool khác (${lockInfo.byomAccountId}); hãy đợi việc đó xong hoặc dùng nick codex-home độc lập.`;
+    }
+  }
+  const nickById = new Map((Array.isArray(nicks) ? nicks : []).map((n) => [n.id, n]));
+  for (const task of persisted) {
+    if (!task || task.id === currentTaskId || task.status !== 'running') continue;
+    for (const a of Array.isArray(task.agents) ? task.agents : []) {
+      const n = a && a.nickId ? nickById.get(a.nickId) : null;
+      if (n && n.authMode === 'byom-chatgpt' && n.byomAccountId && n.byomAccountId !== targetByomAccountId) {
+        return `Đang có việc "${task.title || task.id}" chạy trên nick ChatGPT pool khác (${n.label || n.byomAccountId}); hãy đợi việc đó xong hoặc dùng nick codex-home độc lập.`;
+      }
+    }
+  }
+  return null;
 }
 
 async function buildNickCatalogResponse() {
@@ -170,27 +316,38 @@ function registerIpc() {
     const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
     const existing = saved.find((n) => n.id === id) || null;
     const payload = { ...nickInput, id };
-    if (payload.profileDir) {
-      const dataRoot = path.resolve(store.DATA_DIR);
-      const resolved = path.resolve(String(payload.profileDir));
-      const prefix = dataRoot.endsWith(path.sep) ? dataRoot : dataRoot + path.sep;
-      if (!resolved.startsWith(prefix)) delete payload.profileDir;
+    delete payload.profileDir;
+    if (payload.authMode === 'codex-home' || payload.authMode === 'ag-adc') {
+      payload.profileDir = createIsolatedNickProfileDir(id);
     }
     if (payload.authMode === 'byom-api') {
       if (payload.apiKey) {
+        if (!payload.defaultModel || typeof payload.defaultModel !== 'string' || !payload.defaultModel.trim()) {
+          throw new Error('Model ID không hợp lệ');
+        }
         const providerId = payload.byomProviderId || id;
+        const slug = String(payload.defaultModel)
+          .split('/')
+          .pop()
+          .replace(/[^a-z0-9._-]/gi, '-')
+          .replace(/^-+|-+$/g, '')
+          .toLowerCase();
+        if (!slug) throw new Error('Model ID không hợp lệ');
+        const alias = `${id}-${slug}`.slice(0, 60).replace(/-+$/, '');
         const res = await accounts.addApiProvider({
           id: providerId,
+          alias,
           preset: payload.preset || 'gemini',
           model: payload.defaultModel,
           apiKey: payload.apiKey,
         });
         if (!res.ok) throw new Error(res.output || 'Không thêm được API provider vào agy-byom');
         payload.byomProviderId = providerId;
-        if (payload.defaultModel && (!Array.isArray(payload.modelIds) || !payload.modelIds.length)) {
-          payload.modelIds = [payload.defaultModel, `byom/${payload.defaultModel}`];
-        }
-      } else if (!existing) {
+        payload.modelIds = [`byom/${alias}`];
+      } else if (existing) {
+        payload.byomProviderId = existing.byomProviderId;
+        payload.modelIds = existing.modelIds;
+      } else {
         throw new Error('API key trống');
       }
     }
@@ -215,13 +372,26 @@ function registerIpc() {
     let nick = catalog.find((n) => n.id === nickId) || saved.find((n) => n.id === nickId) || null;
     if (!nick && nickId === 'ag-default') nick = { id: 'ag-default', authMode: 'ag-default' };
     if (!nick) throw new Error('Không tìm thấy hồ sơ nick.');
+    if (nick.authMode === 'byom-chatgpt' && nick.byomAccountId) {
+      const conflict = findRunningByomPoolConflict(nick.byomAccountId, null, catalog);
+      if (conflict) throw new Error(conflict);
+    }
     const r = await accounts.loginNick(nick);
     return { ok: Boolean(r && r.ok), hint: (r && r.hint) || '' };
   });
 
   handleIpc('tasks:list', () => store.loadTasks());
-  handleIpc('tasks:save', (_e, t) => store.upsertTask(t));
-  handleIpc('tasks:delete', (_e, id) => store.deleteTask(id));
+  handleIpc('tasks:save', (_e, t) => {
+    const saved = store.upsertTask(t);
+    if (saved && saved.status !== 'running') {
+      activePoolLocks.delete(saved.id);
+    }
+    return saved;
+  });
+  handleIpc('tasks:delete', (_e, id) => {
+    activePoolLocks.delete(id);
+    return store.deleteTask(id);
+  });
   handleIpc('tasks:validate', async (_e, t) => {
     const m = store.loadModels();
     const byom = await status.getByomAccounts();
@@ -234,26 +404,64 @@ function registerIpc() {
     const norm = store.normalizeTask(t);
     const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
     const nicks = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : null;
-    if (Array.isArray(nicks) && Array.isArray(norm.agents)) {
-      const byom = await status.getByomAccounts().catch(() => null);
-      const activeByomIds = new Set(
-        byom && byom.ok && Array.isArray(byom.accounts) ? byom.accounts.filter((a) => a.active).map((a) => a.id) : []
-      );
-      const switched = new Set();
-      for (const a of norm.agents) {
-        if (!a || !a.nickId) continue;
-        const nick = nicks.find((n) => n.id === a.nickId);
-        if (nick && nick.authMode === 'byom-chatgpt' && nick.byomAccountId && !switched.has(nick.byomAccountId)) {
-          const isActive = nick.active === true || activeByomIds.has(nick.byomAccountId);
-          if (!isActive) {
-            const r = await accounts.chatgptAction('use', nick.byomAccountId);
-            if (!r.ok) throw new Error(`Không chuyển được nick ChatGPT "${nick.label || nick.id}": ${r.output || 'lỗi agy-byom'}`);
+    return prompt.buildTaskPrompt(norm, store.FILES.models, nicks);
+  });
+  handleIpc('tasks:prepareDispatch', (_e, t) => {
+    const runPrep = async () => {
+      const normalized = store.normalizeTask(t || {});
+      const m = store.loadModels();
+      const byom = await status.getByomAccounts();
+      const ids = new Set(store.availableModels(m.models, { gptConnected: gptConnected(byom) }).map((x) => x.id));
+      const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
+      const nicks = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : null;
+      const v = store.validateTask(normalized, ids, nicks);
+      if (!v.ok) throw new Error(v.errors.join(' '));
+
+      if (Array.isArray(nicks) && Array.isArray(normalized.agents)) {
+        let poolNick = null;
+        for (const a of normalized.agents) {
+          if (!a || !a.nickId) continue;
+          const found = nicks.find((n) => n.id === a.nickId);
+          if (found && found.authMode === 'byom-chatgpt' && found.byomAccountId) {
+            if (poolNick && poolNick.byomAccountId !== found.byomAccountId) {
+              throw new Error('Không thể dùng 2 nick ChatGPT pool khác nhau trong cùng một lượt giao việc.');
+            }
+            poolNick = found;
           }
-          switched.add(nick.byomAccountId);
+        }
+        if (poolNick) {
+          const conflict = findRunningByomPoolConflict(poolNick.byomAccountId, normalized.id, nicks);
+          if (conflict) throw new Error(conflict);
+          const useRes = await accounts.chatgptAction('use', poolNick.byomAccountId);
+          if (!useRes || !useRes.ok) {
+            throw new Error(`Không chuyển được nick ChatGPT "${poolNick.label || poolNick.id}": ${(useRes && useRes.output) || 'lỗi agy-byom'}`);
+          }
+          const verifyByom = await status.getByomAccounts();
+          const confirmed =
+            verifyByom &&
+            verifyByom.ok &&
+            Array.isArray(verifyByom.accounts) &&
+            verifyByom.accounts.some(
+              (acc) => acc.id === poolNick.byomAccountId && acc.active === true && (!acc.status || acc.status === 'connected')
+            );
+          if (!confirmed) {
+            throw new Error(`Không xác nhận được nick ChatGPT "${poolNick.label || poolNick.id}" đang active trong agy-byom.`);
+          }
+          activePoolLocks.set(normalized.id, {
+            byomAccountId: poolNick.byomAccountId,
+            title: normalized.title,
+            lockedAt: Date.now(),
+          });
         }
       }
-    }
-    return prompt.buildTaskPrompt(norm, store.FILES.models, nicks);
+      return {
+        ok: true,
+        prompt: prompt.buildTaskPrompt(normalized, store.FILES.models, nicks),
+      };
+    };
+    const p = prepareDispatchChain.then(runPrep, runPrep);
+    prepareDispatchChain = p.catch(() => {});
+    return p;
   });
   handleIpc('project:choose', async (_e, current) => {
     const r = await dialog.showOpenDialog({ properties: ['openDirectory'], defaultPath: current || undefined });
@@ -281,7 +489,33 @@ function registerIpc() {
   handleIpc('acct:loginChatGPT', () => accounts.loginChatGPT());
   handleIpc('acct:loginCodex', () => accounts.loginCodex());
   handleIpc('acct:openAntigravity', () => accounts.openAntigravity());
-  handleIpc('acct:chatgptAction', (_e, action, id) => accounts.chatgptAction(action, id));
+  handleIpc('acct:chatgptAction', async (_e, action, id) => {
+    if (action === 'use' || action === 'disable' || action === 'logout') {
+      const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
+      const catalog = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : [];
+      if (action === 'use') {
+        const conflict = findRunningByomPoolConflict(id, null, catalog);
+        if (conflict) throw new Error(conflict);
+      } else {
+        for (const [, lockInfo] of activePoolLocks.entries()) {
+          if (lockInfo.byomAccountId === id) {
+            throw new Error(`Không thể ${action} nick ChatGPT đang chạy việc "${lockInfo.title || id}".`);
+          }
+        }
+        const nickById = new Map((Array.isArray(catalog) ? catalog : []).map((n) => [n.id, n]));
+        for (const task of store.loadTasks()) {
+          if (!task || task.status !== 'running') continue;
+          for (const a of Array.isArray(task.agents) ? task.agents : []) {
+            const n = a && a.nickId ? nickById.get(a.nickId) : null;
+            if (n && n.authMode === 'byom-chatgpt' && n.byomAccountId === id) {
+              throw new Error(`Không thể ${action} nick ChatGPT đang chạy việc "${task.title || task.id}".`);
+            }
+          }
+        }
+      }
+    }
+    return accounts.chatgptAction(action, id);
+  });
   handleIpc('acct:addProvider', (_e, args) => accounts.addApiProvider(args));
   handleIpc('acct:presets', () => accounts.PRESETS);
   handleIpc('acct:loginGitHub', () => accounts.loginGitHub());
@@ -440,4 +674,4 @@ if (app && typeof app.whenReady === 'function') {
   });
 }
 
-module.exports = { isOfficeOrigin, registerIpc, createWindow, ensureOfficeView, autoLogin };
+module.exports = { isOfficeOrigin, isTrustedIpcEvent, registerIpc, createWindow, ensureOfficeView, autoLogin };

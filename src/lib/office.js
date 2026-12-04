@@ -42,8 +42,19 @@ function entryPath() {
 
 async function isUp() {
   try {
-    const r = await fetch(`${URL}/api/login`, { signal: AbortSignal.timeout(1500) });
-    return r.ok;
+    const r = await fetch(`${URL}/api/login`, {
+      method: 'GET',
+      redirect: 'error',
+      signal: AbortSignal.timeout(1500),
+    });
+    if (r.status !== 200) return false;
+    const xfo =
+      r.headers && typeof r.headers.get === 'function'
+        ? r.headers.get('x-frame-options')
+        : r.headers && (r.headers['x-frame-options'] || r.headers['X-Frame-Options']);
+    if (!xfo || String(xfo).trim().toUpperCase() !== 'DENY') return false;
+    const body = await r.json();
+    return Boolean(body && typeof body === 'object' && typeof body.accounts === 'boolean' && typeof body.shared === 'boolean');
   } catch {
     return false;
   }
