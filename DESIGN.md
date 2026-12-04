@@ -1,6 +1,6 @@
 ---
 name: AGY Team Console
-description: Studio Precision desktop orchestration console (Linear × Raycast × Cockpit Precision)
+description: Studio Command Deck desktop orchestration console (Linear × Raycast × Cockpit Precision · v0.7.0)
 colors:
   midnight-bg: "#080c14"
   midnight-col: "#0b101b"
@@ -209,13 +209,13 @@ components:
     padding: "14px 15px"
 ---
 
-# Design System: AGY Team Console (v0.6.0)
+# Design System: AGY Team Console (v0.7.0)
 
 ## Overview
 
-**Creative North Star: "Studio Cockpit Precision"**
+**Creative North Star: "Studio Command Deck & Cockpit Precision"**
 
-AGY Team Console v0.6.0 adopts an instrument-grade **Linear × Raycast × Cockpit Precision** language built for high-density multi-account orchestration (`Antigravity`, `Codex`, `ChatGPT`, `Claude`) and parallel `/swarm` dispatch. Visual hierarchy comes from calibrated surface luminance steps, crisp `1px` architectural hairlines, top-edge specular highlights (`inset 0 1px 0 var(--edge-shine)`), and disciplined variable typography—never from decorative gradients or thick colored side-tabs.
+AGY Team Console v0.7.0 evolves the instrument-grade **Linear × Raycast × Cockpit Precision** language into a reactive **Command Deck** built for multi-account orchestration (`Antigravity (Gemini · Claude)` & `GPT · Codex`), flexible queue dispatch, tier-gated model routing (`ULTRA` / `PRO` / `PLUS` / `FREE`), and direct Antigravity Daemon chat injection. Visual hierarchy comes from calibrated surface luminance steps, crisp `1px` architectural hairlines, top-edge specular highlights (`inset 0 1px 0 var(--edge-shine)`), and disciplined variable typography—never from decorative gradients or thick colored side-tabs.
 
 Every surface, badge, and interactive control uses opaque, high-contrast color tokens rather than low-contrast translucent washes or multi-hue gradients. All **4 surface modes × 6 monochromatic accents** (24 combinations) enforce explicit solid hex pairings with verified **WCAG AAA (`>= 7.0:1`)** contrast on solid interactive controls and **WCAG AA (`>= 4.8:1`)** across all body, secondary, and status text.
 
@@ -317,10 +317,11 @@ Each `(mode, accent)` pair defines `--accent` (text, strokes, focus rings), `--a
 
 ## Layout
 
-- **Topbar (`52px` fixed height):** Horizontal bar (`padding: 0 18px`) housing geometric `.brand`, recessed segmented `.tabs`, live connection pill `#conn`, and primary action `#btn-new`.
-- **Compartmentalized Kanban Board (`.board`):** Three-column grid (`grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 14px 18px; gap: 14px; border-bottom: 0`). Each `.col` is a self-contained bay (`background-color: var(--col-bg); border: 1px solid var(--line); border-radius: 12px; overflow: hidden`) containing uniform `118px` task cards (`.card`).
-- **Cockpit Overview Grid (`.cockpit-grid`):** Auto-filling account cards (`repeat(auto-fill, minmax(350px, 1fr)); gap: 14px`), collapsing to `1fr` below `760px`, with an internal `2×2` quota grid (`.ck-quota-grid`).
-- **Square 1:1 Agent Grid (`.agents-grid`):** Responsive square grid (`repeat(auto-fill, minmax(var(--agent-tile-min, 240px), 1fr)); gap: 12px; align-items: stretch`) where every `.agent` and `.agent-add-tile` enforces `aspect-ratio: 1 / 1; min-height: 220px; min-width: 0` (`padding: 10px 11px; gap: 5px; overflow-y: auto`), preserving exact `1:1` geometry across compact (`680×580`), medium (`760×640`), and wide (`1120×740`) modal presets.
+- **Command Deck Topbar (`52px` fixed height):** Horizontal bar (`padding: 0 18px`) housing geometric `.brand` (`v0.7`), recessed segmented `.tabs` with live count badges (`.tab-badge`), active Antigravity account switch pill (`#top-active-nick`), live Daemon pill (`#conn`), and primary action `#btn-new`.
+- **Flexible Orchestration Board (`.board`):** Supports three seamless modes via `.board-subbar` (`.board-stage-pills`, `.board-layout-pills`, `#board-search`): compartmentalized 3-column Kanban (`repeat(3, minmax(0, 1fr))`), single-stage expanded Queue (`Hàng đợi`) with inline `@agent` Nick dropdowns & direct `Đẩy thẳng Chat AG` actions, and wide card grid / orchestration list layouts.
+- **Ready-Nicks Threshold Strip (`#ck-ready-banner` & `#d-ready-nicks`):** Houses summary telemetry, precision `0%–90%` range slider (`#ck-ready-range`, `#d-ready-range`) with `tabular-nums` readout, and live-filtered `[email · ULTRA · 94%]` chips.
+- **Cockpit Overview Grid (`.cockpit-grid`):** Auto-filling account cards (`repeat(auto-fill, minmax(350px, 1fr)); gap: 14px`), collapsing to `1fr` below `760px`, with an internal `2×2` quota grid (`.ck-quota-grid`) and explicit labeled action buttons (`Kích hoạt`, `Mở cửa sổ`, `Giao việc`).
+- **Square 1:1 Agent Grid (`.agents-grid`):** Responsive square grid (`repeat(auto-fill, minmax(var(--agent-tile-min, 240px), 1fr)); gap: 12px; align-items: stretch`) where every `.agent` and `.agent-add-tile` enforces `aspect-ratio: 1 / 1; min-height: 200px; min-width: 0` (`padding: 10px 11px; gap: 5px; overflow-y: auto`), preserving exact `1:1` geometry across compact (`680×580`), medium (`760×640`), and wide (`1120×740`) modal presets.
 
 ## Elevation & Depth
 
