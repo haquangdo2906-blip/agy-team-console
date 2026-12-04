@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFile, spawn } = require('node:child_process');
+const store = require('./store');
 
 const HOME = os.homedir();
 const LOCALAPPDATA = process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local');
@@ -35,6 +36,21 @@ const PATHS = {
   codexBinRoot: path.join(LOCALAPPDATA, 'OpenAI', 'Codex', 'bin'),
 };
 
+function redactSecrets(text) {
+  if (text == null) return '';
+  let out = String(text);
+  out = out.replace(/github_pat_[A-Za-z0-9_]{12,}/g, '••••');
+  out = out.replace(/gh[pousr]_[A-Za-z0-9_]{12,}/g, '••••');
+  out = out.replace(/sk-(?:proj-)?[A-Za-z0-9_-]{12,}/g, '••••');
+  out = out.replace(/AIza[0-9A-Za-z_-]{16,}/g, '••••');
+  out = out.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1••••');
+  out = out.replace(/(GH_TOKEN=)\S+/g, '$1••••');
+  out = out.replace(/(password\s*[:=]\s*)\S+/gi, '$1••••');
+  out = out.replace(/((?:api[_-]?key|access[_-]?token|refresh[_-]?token|oauth[_-]?token|client[_-]?secret)\s*[:=]\s*)\S+/gi, '$1••••');
+  out = out.replace(/(key=)[^\s&#"']+/gi, '$1••••');
+  return out;
+}
+
 function run(file, args, timeoutMs = 15000, extraEnv = null) {
   return new Promise((resolve) => {
     const env = extraEnv ? { ...process.env, ...extraEnv } : process.env;
@@ -42,7 +58,7 @@ function run(file, args, timeoutMs = 15000, extraEnv = null) {
       resolve({
         ok: !err,
         code: err && typeof err.code === 'number' ? err.code : err ? -1 : 0,
-        error: err ? err.message : null,
+        error: err ? redactSecrets(err.message) : null,
         stdout: String(stdout || ''),
         stderr: String(stderr || ''),
       });
@@ -78,11 +94,11 @@ async function getAgyVersion() {
   const nick1Logged = fs.existsSync(PATHS.agyOauthToken);
   const nick2UserExists = Boolean(PATHS.nick2Root && fs.existsSync(PATHS.nick2Root));
   const nick2Logged = Boolean(nick2UserExists && fs.existsSync(path.join(PATHS.nick2Root, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')));
-  if (!r.ok) return { ok: false, error: r.error || r.stderr.trim(), nick1Logged, nick2UserExists, nick2Logged };
+  if (!r.ok) return { ok: false, error: redactSecrets(r.error || r.stderr.trim()), nick1Logged, nick2UserExists, nick2Logged };
   return {
     ok: true,
     path: exe,
-    version: (r.stdout || r.stderr).trim().split(/\r?\n/)[0],
+    version: redactSecrets((r.stdout || r.stderr).trim().split(/\r?\n/)[0]),
     nick1Logged,
     nick2UserExists,
     nick2Logged,
@@ -107,11 +123,11 @@ function parseAgyUsage(json) {
   };
 }
 
-async function getAgyQuota() {
+async function getAgyQuota(extraEnv = null, timeoutMs = 20000) {
   const exe = resolveExe(PATHS.agy, 'agy');
-  const r = await run(exe, ['-p', '/usage', '--output-format', 'json'], 20000);
+  const r = await run(exe, ['-p', '/usage', '--output-format', 'json'], timeoutMs, extraEnv);
   const json = tryParseJson(r.stdout);
-  if (!json) return { ok: false, error: r.error || r.stderr.trim() || 'Không lấy được quota' };
+  if (!json) return { ok: false, error: redactSecrets(r.error || r.stderr.trim() || 'Không lấy được quota') };
   return parseAgyUsage(json);
 }
 
@@ -147,6 +163,14 @@ function byomFallback(modelsFilePath) {
   return [...byId.values()];
 }
 
+function pickQuotaBuckets(quota, re) {
+  const g = quota && quota.ok && Array.isArray(quota.groups) ? quota.groups.find((x) => re.test(x.name)) : null;
+  if (!g) return null;
+  const b5 = g.buckets.find((b) => b.window === '5h') || null;
+  const bw = g.buckets.find((b) => b.window === 'weekly') || null;
+  return { b5, bw };
+}
+
 /**
  * Live snapshot without asking an agent: `agy models` (ids) + `agy -p /usage` (local slash command, 0 tokens)
  * for Antigravity quota, keeping the 5h and weekly buckets. byom/* models route through agy-byom
@@ -158,16 +182,9 @@ async function refreshModelsLive(modelsFilePath) {
   const endpoint = process.env.CLOUD_CODE_URL || (gw && gw.ok && gw.endpointBase ? gw.endpointBase : 'http://127.0.0.1:24180');
   let modelsRes = await run(exe, ['models'], 20000, endpoint ? { CLOUD_CODE_URL: endpoint, GOOGLE_GEMINI_BASE_URL: endpoint } : null);
   if (!modelsRes.ok && !process.env.CLOUD_CODE_URL) modelsRes = await run(exe, ['models'], 20000);
-  if (!modelsRes.ok) throw new Error(modelsRes.error || modelsRes.stderr.trim() || 'agy models thất bại');
-  const pick = (re) => {
-    const g = quota.ok ? quota.groups.find((x) => re.test(x.name)) : null;
-    if (!g) return null;
-    const b5 = g.buckets.find((b) => b.window === '5h') || null;
-    const bw = g.buckets.find((b) => b.window === 'weekly') || null;
-    return { b5, bw };
-  };
-  const gem = pick(/gemini/i);
-  const third = pick(/claude|gpt/i);
+  if (!modelsRes.ok) throw new Error(redactSecrets(modelsRes.error || modelsRes.stderr.trim() || 'agy models thất bại'));
+  const gem = pickQuotaBuckets(quota, /gemini/i);
+  const third = pickQuotaBuckets(quota, /claude|gpt/i);
   const models = [];
   for (const line of modelsRes.stdout.split(/\r?\n/)) {
     const parts = line.split('\t');
@@ -193,92 +210,7 @@ async function refreshModelsLive(modelsFilePath) {
     if (fallback.length) payload.source += ' (+byom fallback)';
   }
   if (modelsFilePath) {
-    fs.mkdirSync(path.dirname(modelsFilePath), { recursive: true });
-    fs.writeFileSync(modelsFilePath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
-  }
-  return payload;
-}
-
-async function refreshModelsDirect(modelsFilePath) {
-  const exe = resolveExe(PATHS.agy, 'agy');
-  const [modelsRes, quota] = await Promise.all([run(exe, ['models'], 20000), getAgyQuota()]);
-  if (!modelsRes.ok) throw new Error(modelsRes.error || modelsRes.stderr.trim() || 'agy models thất bại');
-
-  let geminiQuota = null;
-  let geminiReset = null;
-  let claudeQuota = null;
-  let claudeReset = null;
-  if (quota.ok) {
-    for (const g of quota.groups) {
-      const b5h = g.buckets.find((b) => b.window === '5h') || g.buckets[0];
-      if (!b5h) continue;
-      if (/gemini/i.test(g.name)) {
-        geminiQuota = b5h.pct;
-        geminiReset = b5h.resetTime;
-      } else if (/claude/i.test(g.name)) {
-        claudeQuota = b5h.pct;
-        claudeReset = b5h.resetTime;
-      }
-    }
-  }
-
-  const byId = new Map();
-  if (modelsFilePath && fs.existsSync(modelsFilePath)) {
-    try {
-      const existing = JSON.parse(fs.readFileSync(modelsFilePath, 'utf8'));
-      for (const m of existing.models || []) {
-        if (m && m.id && String(m.id).startsWith('byom/')) byId.set(m.id, m);
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  if (fs.existsSync(PATHS.agyCliSettings)) {
-    try {
-      const cfg = JSON.parse(fs.readFileSync(PATHS.agyCliSettings, 'utf8'));
-      const custom = (cfg.customModelsConfig && cfg.customModelsConfig.customModels) || [];
-      const efforts = [
-        ['low', 'Low'],
-        ['medium', 'Medium'],
-        ['high', 'High'],
-        ['xhigh', 'Extra'],
-      ];
-      for (const cm of custom) {
-        const slug = String(cm.modelName || '').split('/').pop();
-        if (!slug) continue;
-        for (const [eff, effLabel] of efforts) {
-          const id = `byom/${slug}-${eff}`;
-          if (!byId.has(id)) {
-            byId.set(id, { id, displayName: `${cm.label || slug} (${effLabel})`, quotaRemaining: '100%', quotaResets: null });
-          }
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  for (const line of modelsRes.stdout.split(/\r?\n/)) {
-    const parts = line.split('\t');
-    if (parts.length < 2) continue;
-    const id = parts[0].trim();
-    const displayName = parts[1].trim();
-    if (!id || id.startsWith('Fetching')) continue;
-    const isClaude = /claude|opus|sonnet/i.test(id);
-    byId.set(id, {
-      id,
-      displayName,
-      quotaRemaining: isClaude ? claudeQuota : geminiQuota,
-      quotaResets: isClaude ? claudeReset : geminiReset,
-    });
-  }
-
-  const models = Array.from(byId.values()).sort((a, b) => a.id.localeCompare(b.id));
-  const payload = { capturedAt: new Date().toISOString(), source: 'agy models + /usage + agy-byom', models, quota };
-  if (modelsFilePath) {
-    fs.mkdirSync(path.dirname(modelsFilePath), { recursive: true });
-    fs.writeFileSync(modelsFilePath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+    store.writeJson(modelsFilePath, payload);
   }
   return payload;
 }
@@ -308,7 +240,7 @@ async function getByomAccounts() {
   const exe = resolveExe(PATHS.agyByom, 'agy-byom');
   const r = await run(exe, ['chatgpt', 'status', '--json']);
   const json = tryParseJson(r.stdout);
-  if (!json) return { ok: false, error: r.error || r.stderr.trim() || 'agy-byom không trả JSON' };
+  if (!json) return { ok: false, error: redactSecrets(r.error || r.stderr.trim() || 'agy-byom không trả JSON') };
   return parseByomAccounts(json);
 }
 
@@ -317,7 +249,11 @@ async function getByomGateway() {
   const r = await run(exe, ['status']);
   const json = tryParseJson(r.stdout);
   if (!json) {
-    return { ok: false, error: r.error || 'agy-byom status không trả JSON', raw: (r.stdout || r.stderr).slice(0, 800) };
+    return {
+      ok: false,
+      error: redactSecrets(r.error || 'agy-byom status không trả JSON'),
+      raw: redactSecrets((r.stdout || r.stderr).slice(0, 800)),
+    };
   }
   const ag = json.antigravity || {};
   return {
@@ -345,18 +281,23 @@ function resolveCodexBin() {
   return candidates.length ? candidates[0].exe : null;
 }
 
+function isCodexLoginText(text) {
+  return /logged in/i.test(text) && !/not logged in/i.test(text);
+}
+
 async function getCodexStatus() {
   const exe = resolveCodexBin();
   if (!exe) return { ok: false, error: 'Không tìm thấy codex.exe' };
   const v = await run(exe, ['--version']);
   const l = await run(exe, ['login', 'status']);
-  const login = [l.stdout, l.stderr].map((s) => s.trim()).filter(Boolean).join(' | ');
+  const rawLogin = [l.stdout, l.stderr].map((s) => s.trim()).filter(Boolean).join(' | ');
+  const login = redactSecrets(rawLogin);
   return {
     ok: v.ok && l.ok,
     path: exe,
-    version: (v.stdout || v.stderr).trim(),
+    version: redactSecrets((v.stdout || v.stderr).trim()),
     login,
-    loggedIn: /logged in/i.test(login),
+    loggedIn: isCodexLoginText(rawLogin),
   };
 }
 
@@ -371,7 +312,7 @@ function getCodexMcpStatus() {
       result.serverPath = Array.isArray(entry.args) ? entry.args[0] : null;
     }
   } catch (e) {
-    result.error = `mcp_config.json lỗi: ${e.message}`;
+    result.error = redactSecrets(`mcp_config.json lỗi: ${e.message}`);
   }
   try {
     if (fs.existsSync(PATHS.mcpSchemaDir)) {
@@ -385,7 +326,12 @@ function getCodexMcpStatus() {
     const logPath = path.join(path.dirname(result.serverPath), 'server.log');
     try {
       if (fs.existsSync(logPath)) {
-        result.logTail = fs.readFileSync(logPath, 'utf8').trim().split(/\r?\n/).slice(-20);
+        result.logTail = fs
+          .readFileSync(logPath, 'utf8')
+          .trim()
+          .split(/\r?\n/)
+          .slice(-20)
+          .map((line) => redactSecrets(line));
       }
     } catch {
       // ignore
@@ -457,7 +403,7 @@ async function getGhStatus() {
     path: gh,
     loggedIn: Boolean(m),
     viaGitCredential,
-    account: m ? m[1] : gitCred && gitCred.username ? gitCred.username : null,
+    account: m ? redactSecrets(m[1]) : gitCred && gitCred.username ? redactSecrets(gitCred.username) : null,
     gitCredential,
   };
 }
@@ -476,13 +422,47 @@ function resolveGh() {
   return candidates.find((c) => fs.existsSync(c)) || 'gh';
 }
 
-/** Presence of the sign-in key in an Electron app's state DB (the value itself is never read). */
-function appSignedIn(appDirName) {
+function vscdbPath(appDirName) {
+  if (appDirName && path.isAbsolute(appDirName) && appDirName.endsWith('.vscdb')) {
+    return appDirName;
+  }
+  const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+  return path.join(appData, String(appDirName || ''), 'User', 'globalStorage', 'state.vscdb');
+}
+
+const VSCDB_NEEDLE = Buffer.from('antigravityUnifiedStateSync.oauthToken', 'utf8');
+const VSCDB_CHUNK_SIZE = 64 * 1024;
+const VSCDB_OVERLAP = 64;
+
+/**
+ * Async chunked check for presence of the sign-in key in an Electron app's state DB
+ * without loading the entire SQLite file into memory (64KB chunks + 64-byte tail overlap).
+ */
+async function appSignedIn(appDirName) {
+  let fh = null;
   try {
-    const file = path.join(process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming'), appDirName, 'User', 'globalStorage', 'state.vscdb');
-    return fs.readFileSync(file).includes(Buffer.from('antigravityUnifiedStateSync.oauthToken'));
+    const file = vscdbPath(appDirName);
+    fh = await fs.promises.open(file, 'r');
+    const buf = Buffer.allocUnsafe(VSCDB_OVERLAP + VSCDB_CHUNK_SIZE);
+    let carry = 0;
+    let position = 0;
+    for (;;) {
+      const { bytesRead } = await fh.read(buf, carry, VSCDB_CHUNK_SIZE, position);
+      if (bytesRead <= 0) break;
+      const slice = buf.subarray(0, carry + bytesRead);
+      if (slice.includes(VSCDB_NEEDLE)) return true;
+      position += bytesRead;
+      const nextCarry = Math.min(VSCDB_OVERLAP, slice.length);
+      slice.copy(buf, 0, slice.length - nextCarry, slice.length);
+      carry = nextCarry;
+    }
+    return false;
   } catch {
     return false;
+  } finally {
+    if (fh) {
+      await fh.close().catch(() => {});
+    }
   }
 }
 
@@ -507,10 +487,11 @@ function codexDesktopInstalled() {
 }
 
 /** Sign-in state per surface (IDE / Agent app / CLI) for each provider. */
-function buildSurfaces({ agy, byomAccounts, byomGateway, codex, gh }) {
+function buildSurfaces(opts = {}) {
+  const { agy, byomAccounts, byomGateway, codex, gh, ideSignedIn, agentSignedIn } = opts;
   const gptConnected = Boolean(byomAccounts && byomAccounts.ok && byomAccounts.accounts.some((a) => a.status === 'connected'));
-  const ide = appSignedIn('Antigravity IDE');
-  const agent = appSignedIn('Antigravity');
+  const ide = ideSignedIn !== undefined ? Boolean(ideSignedIn) : fs.existsSync(vscdbPath('Antigravity IDE'));
+  const agent = agentSignedIn !== undefined ? Boolean(agentSignedIn) : fs.existsSync(vscdbPath('Antigravity'));
   const cli = Boolean(agy && agy.nick1Logged);
   const g = byomGateway || {};
   return {
@@ -522,33 +503,387 @@ function buildSurfaces({ agy, byomAccounts, byomGateway, codex, gh }) {
   };
 }
 
+/* ---------- multi-nick catalog ---------- */
+
+const DEFAULT_CODEX_MODELS = [
+  { id: 'gpt-6.2-sol-high', displayName: 'GPT-6.2-Sol (High)' },
+  { id: 'gpt-6.2-sol-medium', displayName: 'GPT-6.2-Sol (Medium)' },
+  { id: 'gpt-6.2-astra-high', displayName: 'GPT-6.2-Astra (High)' },
+  { id: 'gpt-6.1-sol-high', displayName: 'GPT-6.1-Sol (High)' },
+  { id: 'gpt-5.6-sol-medium', displayName: 'GPT-5.6-Sol (Medium)' },
+];
+
+function normalizeCatalogModel(m) {
+  const quotaRemaining = m.quotaRemaining ?? null;
+  const weeklyRemaining = m.weeklyRemaining ?? null;
+  return {
+    id: m.id,
+    displayName: m.displayName || m.id,
+    provider: m.provider || store.providerOf(m.id),
+    quotaRemaining,
+    quotaPercent: m.quotaPercent !== undefined ? m.quotaPercent : store.parsePercent(quotaRemaining),
+    quotaResets: m.quotaResets || null,
+    weeklyRemaining,
+    weeklyPercent: m.weeklyPercent !== undefined ? m.weeklyPercent : store.parsePercent(weeklyRemaining),
+    weeklyResets: m.weeklyResets || null,
+  };
+}
+
+function filterNickAvailableModels(models) {
+  return models.filter((m) => {
+    if (m.quotaPercent !== null && m.quotaPercent <= 0) return false;
+    if (m.weeklyPercent != null && m.weeklyPercent <= 0) return false;
+    return true;
+  });
+}
+
+function applyQuotaToNativeModels(baseModels, quota, clearWhenMissing = false) {
+  if (!quota || !quota.ok) {
+    if (!clearWhenMissing) return baseModels;
+    return baseModels.map((m) =>
+      normalizeCatalogModel({
+        id: m.id,
+        displayName: m.displayName,
+        provider: m.provider,
+        quotaRemaining: null,
+        quotaResets: null,
+        weeklyRemaining: null,
+        weeklyResets: null,
+      })
+    );
+  }
+  const gem = pickQuotaBuckets(quota, /gemini/i);
+  const third = pickQuotaBuckets(quota, /claude|gpt/i);
+  return baseModels.map((m) => {
+    const q = /claude|opus|sonnet/i.test(m.id) ? third : /gemini/i.test(m.id) ? gem : null;
+    return normalizeCatalogModel({
+      id: m.id,
+      displayName: m.displayName,
+      provider: m.provider,
+      quotaRemaining: q && q.b5 ? q.b5.pct : null,
+      quotaResets: q && q.b5 ? q.b5.resetTime : null,
+      weeklyRemaining: q && q.bw ? q.bw.pct : null,
+      weeklyResets: q && q.bw ? q.bw.resetTime : null,
+    });
+  });
+}
+
+function matchByomApiModels(allByomModels, nick) {
+  const rawIds = Array.isArray(nick.modelIds) ? nick.modelIds.map((x) => String(x || '').trim()).filter(Boolean) : [];
+  const pid = nick.byomProviderId ? String(nick.byomProviderId).trim().toLowerCase() : '';
+  return allByomModels.filter((m) => {
+    const mid = String(m.id || '').toLowerCase();
+    for (const rawTarget of rawIds) {
+      const target = rawTarget.toLowerCase();
+      const slug = target.replace(/^byom\//, '').split('/').pop();
+      if (mid === target || mid === `byom/${target}`) return true;
+      if (slug && (mid === `byom/${slug}` || mid.startsWith(`byom/${slug}-`))) return true;
+    }
+    if (pid && !rawIds.length) {
+      if (mid.startsWith(`byom/${pid}/`) || mid.startsWith(`byom/${pid}-`) || mid.includes(pid)) return true;
+    }
+    return false;
+  });
+}
+
+async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options = {}) {
+  const savedList = savedNicks === null ? store.loadNicks() : Array.isArray(savedNicks) ? savedNicks : [];
+  const savedById = new Map(savedList.filter((n) => n && n.id).map((n) => [n.id, n]));
+
+  let capturedAt = null;
+  let allModels = [];
+  if (modelsPayload !== null && modelsPayload !== undefined) {
+    const rawArr = Array.isArray(modelsPayload) ? modelsPayload : Array.isArray(modelsPayload.models) ? modelsPayload.models : [];
+    capturedAt = !Array.isArray(modelsPayload) && modelsPayload.capturedAt ? modelsPayload.capturedAt : null;
+    allModels = rawArr.map(normalizeCatalogModel);
+  } else {
+    const loaded = store.loadModels();
+    capturedAt = loaded.capturedAt || null;
+    allModels = loaded.models.map(normalizeCatalogModel);
+    if (!allModels.some((m) => String(m.id).startsWith('byom/'))) {
+      const fb = byomFallback(store.FILES.models).map(normalizeCatalogModel);
+      allModels.push(...fb);
+    }
+  }
+
+  const nativeAgModels = allModels.filter((m) => !String(m.id).startsWith('byom/'));
+  const allByomModels = allModels.filter((m) => String(m.id).startsWith('byom/'));
+  const gptByomModels = allByomModels.filter((m) => /^byom\/gpt-/i.test(String(m.id)));
+
+  const [ideSigned, agentSigned, byom] = await Promise.all([
+    typeof options.agDefaultLoggedIn === 'boolean' ? Promise.resolve(options.agDefaultLoggedIn) : appSignedIn('Antigravity IDE'),
+    typeof options.agDefaultLoggedIn === 'boolean' ? Promise.resolve(options.agDefaultLoggedIn) : appSignedIn('Antigravity'),
+    options.byomAccounts ? Promise.resolve(options.byomAccounts) : getByomAccounts(),
+  ]);
+
+  const agLoggedIn =
+    typeof options.agDefaultLoggedIn === 'boolean'
+      ? options.agDefaultLoggedIn
+      : Boolean(fs.existsSync(PATHS.agyOauthToken) || ideSigned || agentSigned);
+
+  const catalog = [];
+  const seenIds = new Set();
+
+  // 1. Default Antigravity profile
+  const savedAgDefault = savedById.get('ag-default');
+  seenIds.add('ag-default');
+  catalog.push({
+    id: 'ag-default',
+    label: (savedAgDefault && savedAgDefault.label) || 'Antigravity Chính',
+    provider: 'antigravity',
+    authMode: 'ag-default',
+    builtIn: true,
+    profileDir: null,
+    byomAccountId: null,
+    byomProviderId: null,
+    gcpProject: null,
+    email: (savedAgDefault && savedAgDefault.email) || null,
+    loggedIn: agLoggedIn,
+    canPin: agLoggedIn,
+    pinReason: 'Phiên Antigravity mặc định',
+    capturedAt,
+    models: nativeAgModels,
+    availableModels: agLoggedIn ? filterNickAvailableModels(nativeAgModels) : [],
+  });
+
+  // 2. Auto-discovered ChatGPT pool accounts from agy-byom
+  const byomAccounts = byom && byom.ok && Array.isArray(byom.accounts) ? byom.accounts : [];
+  for (const acc of byomAccounts) {
+    if (!acc || !acc.id) continue;
+    const nickId = `gpt-${acc.id}`;
+    seenIds.add(nickId);
+    const savedMatch = savedById.get(nickId);
+    const customLabel = savedMatch && savedMatch.label ? savedMatch.label : null;
+    const loggedIn = acc.status === 'connected';
+    const canPin = loggedIn;
+    catalog.push({
+      id: nickId,
+      label: customLabel || `${acc.name || acc.email || acc.id} (${acc.planType || 'GPT'})`,
+      provider: 'chatgpt',
+      authMode: 'byom-chatgpt',
+      builtIn: true,
+      profileDir: null,
+      byomAccountId: acc.id,
+      byomProviderId: null,
+      gcpProject: null,
+      email: acc.email || null,
+      loggedIn,
+      canPin,
+      pinReason: acc.active ? 'Đang active trong pool agy-byom' : 'Tự chuyển active qua agy-byom chatgpt use khi giao việc',
+      capturedAt,
+      models: gptByomModels,
+      availableModels: loggedIn && canPin ? filterNickAvailableModels(gptByomModels) : [],
+    });
+  }
+
+  // 3. Saved custom multi-nick profiles
+  const codexExe = options.codexExe !== undefined ? options.codexExe : resolveCodexBin();
+  const agyExe = options.agyExe !== undefined ? options.agyExe : resolveExe(PATHS.agy, 'agy');
+  const remainingSaved = savedList.filter((n) => n && n.id && !seenIds.has(n.id));
+
+  const resolvedCustom = await Promise.all(
+    remainingSaved.map(async (nick) => {
+      const authMode = nick.authMode || 'codex-home';
+
+      if (authMode === 'codex-home') {
+        const profileDir = nick.profileDir || store.nickProfileDir(nick.id);
+        let loggedIn = false;
+        if (typeof options.checkCodexLogin === 'function') {
+          loggedIn = Boolean(await options.checkCodexLogin(profileDir, nick));
+        } else if (codexExe) {
+          const r = await run(codexExe, ['login', 'status'], 10000, { CODEX_HOME: profileDir });
+          loggedIn = r.ok && isCodexLoginText(`${r.stdout}\n${r.stderr}`);
+        } else {
+          loggedIn = fs.existsSync(path.join(profileDir, 'auth.json'));
+        }
+        const canPin = loggedIn;
+        const codexModels = gptByomModels.length
+          ? gptByomModels.map((m) =>
+              normalizeCatalogModel({
+                ...m,
+                id: String(m.id).replace(/^byom\//, ''),
+                provider: 'gpt',
+              })
+            )
+          : DEFAULT_CODEX_MODELS.map((m) => normalizeCatalogModel({ ...m, provider: 'gpt' }));
+        return {
+          id: nick.id,
+          label: nick.label || nick.id,
+          provider: nick.provider || 'codex',
+          authMode: 'codex-home',
+          builtIn: false,
+          profileDir,
+          byomAccountId: null,
+          byomProviderId: null,
+          gcpProject: null,
+          email: nick.email || null,
+          loggedIn,
+          canPin,
+          pinReason: loggedIn ? 'Cô lập qua CODEX_HOME riêng' : 'Chưa đăng nhập CODEX_HOME này',
+          capturedAt,
+          models: codexModels,
+          availableModels: loggedIn && canPin ? filterNickAvailableModels(codexModels) : [],
+        };
+      }
+
+      if (authMode === 'byom-api') {
+        const matched = matchByomApiModels(allByomModels, nick);
+        const loggedIn = matched.length > 0;
+        const canPin = loggedIn;
+        return {
+          id: nick.id,
+          label: nick.label || nick.id,
+          provider: nick.provider || 'antigravity',
+          authMode: 'byom-api',
+          builtIn: false,
+          profileDir: null,
+          byomAccountId: null,
+          byomProviderId: nick.byomProviderId || null,
+          gcpProject: null,
+          email: nick.email || null,
+          loggedIn,
+          canPin,
+          pinReason: 'Ghim qua route model riêng trên agy-byom',
+          capturedAt,
+          models: matched,
+          availableModels: loggedIn && canPin ? filterNickAvailableModels(matched) : [],
+        };
+      }
+
+      if (authMode === 'ag-adc') {
+        const profileDir = nick.profileDir || store.nickProfileDir(nick.id);
+        const gcpProject = nick.gcpProject ? String(nick.gcpProject).trim() : null;
+        const adcFile = path.join(profileDir, 'application_default_credentials.json');
+        const loggedIn = fs.existsSync(adcFile);
+        const canPin = loggedIn && Boolean(gcpProject);
+        let adcModels = nativeAgModels;
+        if (loggedIn && gcpProject) {
+          let adcQuota = null;
+          if (typeof options.checkAdcQuota === 'function') {
+            adcQuota = await options.checkAdcQuota(profileDir, gcpProject, nick);
+          } else {
+            const r = await run(agyExe, ['-p', '/usage', '--output-format', 'json'], 15000, {
+              CLOUDSDK_CONFIG: profileDir,
+              AGY_ADC_AUTH: 'true',
+              GOOGLE_CLOUD_QUOTA_PROJECT: gcpProject,
+            });
+            const json = tryParseJson(r.stdout);
+            adcQuota = json ? parseAgyUsage(json) : null;
+          }
+          adcModels = applyQuotaToNativeModels(nativeAgModels, adcQuota, modelsPayload === null);
+        }
+        const pinReason = !loggedIn
+          ? 'Chưa đăng nhập ADC (thiếu application_default_credentials.json)'
+          : !gcpProject
+          ? 'Thiếu GCP Project ID để cô lập quota ADC'
+          : 'Cô lập qua CLOUDSDK_CONFIG + GOOGLE_CLOUD_QUOTA_PROJECT';
+        return {
+          id: nick.id,
+          label: nick.label || nick.id,
+          provider: nick.provider || 'antigravity',
+          authMode: 'ag-adc',
+          builtIn: false,
+          profileDir,
+          byomAccountId: null,
+          byomProviderId: null,
+          gcpProject,
+          email: nick.email || null,
+          loggedIn,
+          canPin,
+          pinReason,
+          capturedAt,
+          models: adcModels,
+          availableModels: loggedIn && canPin ? filterNickAvailableModels(adcModels) : [],
+        };
+      }
+
+      if (authMode === 'byom-chatgpt') {
+        const acc = nick.byomAccountId ? byomAccounts.find((x) => x.id === nick.byomAccountId) : null;
+        const loggedIn = Boolean(acc && acc.status === 'connected');
+        const canPin = loggedIn;
+        return {
+          id: nick.id,
+          label: nick.label || nick.id,
+          provider: 'chatgpt',
+          authMode: 'byom-chatgpt',
+          builtIn: false,
+          profileDir: null,
+          byomAccountId: nick.byomAccountId || null,
+          byomProviderId: null,
+          gcpProject: null,
+          email: (acc && acc.email) || nick.email || null,
+          loggedIn,
+          canPin,
+          pinReason: loggedIn
+            ? acc.active
+              ? 'Đang active trong pool agy-byom'
+              : 'Tự chuyển active qua agy-byom chatgpt use khi giao việc'
+            : 'Chưa kết nối trong pool agy-byom',
+          capturedAt,
+          models: gptByomModels,
+          availableModels: loggedIn && canPin ? filterNickAvailableModels(gptByomModels) : [],
+        };
+      }
+
+      // ag-windows-user or any un-isolated profile
+      const winRoot = nick.profileDir || PATHS.nick2Root || '';
+      const loggedIn = Boolean(winRoot && fs.existsSync(path.join(winRoot, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')));
+      return {
+        id: nick.id,
+        label: nick.label || nick.id,
+        provider: nick.provider || 'antigravity',
+        authMode: authMode === 'ag-windows-user' ? 'ag-windows-user' : authMode,
+        builtIn: false,
+        profileDir: nick.profileDir || null,
+        byomAccountId: null,
+        byomProviderId: null,
+        gcpProject: null,
+        email: nick.email || null,
+        loggedIn,
+        canPin: false,
+        pinReason: 'Windows dùng chung keyring gemini:antigravity cho cùng OS user; cần dùng ADC hoặc API key riêng để ghim độc lập',
+        capturedAt,
+        models: nativeAgModels,
+        availableModels: [],
+      };
+    })
+  );
+
+  catalog.push(...resolvedCustom);
+  return catalog;
+}
+
 async function getAllStatus() {
-  const [agy, agyQuota, byomAccounts, byomGateway, codex, gh] = await Promise.all([
+  const [agy, agyQuota, byomAccounts, byomGateway, codex, gh, ideSignedIn, agentSignedIn] = await Promise.all([
     getAgyVersion(),
     getAgyQuota(),
     getByomAccounts(),
     getByomGateway(),
     getCodexStatus(),
     getGhStatus(),
+    appSignedIn('Antigravity IDE'),
+    appSignedIn('Antigravity'),
   ]);
-  const surfaces = buildSurfaces({ agy, byomAccounts, byomGateway, codex, gh });
+  const surfaces = buildSurfaces({ agy, byomAccounts, byomGateway, codex, gh, ideSignedIn, agentSignedIn });
   return { checkedAt: new Date().toISOString(), agy, agyQuota, byomAccounts, byomGateway, codex, gh, surfaces, codexMcp: getCodexMcpStatus() };
 }
 
 module.exports = {
   PATHS,
+  redactSecrets,
   tryParseJson,
   parseByomAccounts,
   parseAgyUsage,
   resolveCodexBin,
   getAgyVersion,
   getAgyQuota,
-  refreshModelsDirect,
   refreshModelsLive,
   getByomAccounts,
   getByomGateway,
   getCodexStatus,
   getCodexMcpStatus,
+  appSignedIn,
+  resolveNickCatalog,
   getAllStatus,
   buildSurfaces,
   resolveGh,
