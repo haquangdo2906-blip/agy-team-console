@@ -9,8 +9,8 @@ Bảng chia việc đa nick & đa model (**GPT · Gemini · Claude · Codex**) d
 ## Tải ứng dụng (Windows x64 · v0.5.0)
 
 - **Trang tải riêng (dành cho người có link):** <https://haquangdo2906-blip.github.io/agy-team-console/>
-- **Link tải trực tiếp bản đóng gói (`.zip`):** [**Tải AGY-Team-Console-win32-x64.zip**](https://github.com/haquangdo2906-blip/agy-team-console/releases/latest/download/AGY-Team-Console-win32-x64.zip)
-- **SHA-256:** `PENDING_BUILD_SHA256`
+- **Link tải trực tiếp bản đóng gói (`.zip`, 151.4 MB):** [**Tải AGY-Team-Console-win32-x64.zip**](https://github.com/haquangdo2906-blip/agy-team-console/releases/latest/download/AGY-Team-Console-win32-x64.zip)
+- **SHA-256:** `21bfed0855fada43d23d061b79397eb85607851bc80e633873bbcc004b19c442`
 - **Tất cả bản phát hành:** <https://github.com/haquangdo2906-blip/agy-team-console/releases/latest>
 
 > Giải nén file `.zip` và chạy `AGY Team Console.exe`. Nếu muốn nút **Chốt giao việc** tự mở thẳng cuộc trò chuyện mới trong Antigravity qua loopback LS, chạy `powershell -File launch-from-antigravity.ps1` từ bên trong terminal của Antigravity.

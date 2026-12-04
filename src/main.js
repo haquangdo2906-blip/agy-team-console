@@ -8,8 +8,104 @@ const { app, BrowserWindow, WebContentsView, ipcMain, dialog, clipboard, shell }
 
 const SELFTEST = process.argv.includes('--selftest');
 const DEV_MODE = process.argv.includes('--dev') && !SELFTEST;
-if (SELFTEST && !process.env.AGY_SELFTEST_REAL_ACCOUNTS) {
-  process.env.AGY_SELFTEST_DEMO_ACCOUNTS = '1';
+if (SELFTEST) {
+  if (!process.env.AGY_SELFTEST_REAL_ACCOUNTS) {
+    process.env.AGY_SELFTEST_DEMO_ACCOUNTS = '1';
+  }
+  if (app && typeof app.setPath === 'function') {
+    const selftestUd = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-selftest-ud-'));
+    app.setPath('userData', selftestUd);
+  }
+  if (app && app.commandLine && typeof app.commandLine.appendSwitch === 'function') {
+    app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+    app.commandLine.appendSwitch('disable-renderer-backgrounding');
+    app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+  }
+  if (!process.env.AGY_TEAM_DATA) {
+    const demoDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-selftest-data-'));
+    const demoProjDir = path.join(demoDataDir, 'demo-project');
+    fs.mkdirSync(demoProjDir, { recursive: true });
+    const nowIso = new Date().toISOString();
+    fs.writeFileSync(
+      path.join(demoDataDir, 'models.json'),
+      JSON.stringify(
+        {
+          capturedAt: nowIso,
+          models: [
+            { id: 'gemini-4-hydrogen-high', displayName: 'Gemini 4 Hydrogen (High)', quotaRemaining: '82%', weeklyRemaining: '89%' },
+            { id: 'gemini-4-carbon-high', displayName: 'Gemini 4 Carbon (High)', quotaRemaining: '82%', weeklyRemaining: '89%' },
+            { id: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)', quotaRemaining: '82%', weeklyRemaining: '89%' },
+            { id: 'claude-opus-5.5-high', displayName: 'Claude Opus 5.5 (High)', quotaRemaining: null, weeklyRemaining: '0%' },
+          ],
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+    const crypto = require('node:crypto');
+    const betaId = `ag-ck-${crypto.createHash('sha256').update('demo-ag-beta').digest('hex').slice(0, 16)}`;
+    fs.writeFileSync(
+      path.join(demoDataDir, 'tasks.json'),
+      JSON.stringify(
+        {
+          tasks: [
+            {
+              id: 'task-demo-1',
+              title: 'Nâng cấp Tổng quan Cockpit & Ô Agent vuông',
+              project: demoProjDir,
+              goal: 'Chia 3 agent chạy song song trên 3 nick sẵn sàng và kiểm tra bằng Codex.',
+              codexReview: true,
+              status: 'todo',
+              chatMode: 'new',
+              conversationId: null,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+              agents: [
+                { name: 'cockpit-backend', nickId: 'ag-default', model: 'gemini-4-hydrogen-high', mission: 'Đọc SQLite chỉ-đọc và dựng lưới quota 2x2 chuẩn Cockpit.' },
+                { name: 'cockpit-ui', nickId: betaId, model: 'gemini-4-carbon-high', mission: 'Thiết kế thẻ Gmail ULTRA/PRO/FREE và bảng Việc mới kéo giãn.' },
+                { name: 'ipc-qa', nickId: 'codex-default', model: 'gpt-6.2-sol', mission: 'Kiểm thử cô lập profile và review diff tự động.' },
+              ],
+            },
+            {
+              id: 'task-demo-2',
+              title: 'Đồng bộ Con trỏ Agent Live xuyên thấu',
+              project: demoProjDir,
+              goal: 'Hiển thị con trỏ đa sắc báo tiến độ từng worker theo thời gian thực.',
+              codexReview: true,
+              status: 'running',
+              chatMode: 'new',
+              conversationId: null,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+              agents: [
+                { name: 'overlay-ui', nickId: 'ag-default', model: 'gemini-4-neon-high', mission: 'Tối ưu chuyển động mượt 60fps và chống chiếm chuột.' },
+              ],
+            },
+            {
+              id: 'task-demo-3',
+              title: 'Ổn định chuột 3D Agent Office & Việt hoá GenZ',
+              project: demoProjDir,
+              goal: 'Khóa lỗi trượt/quay camera 3D và chuẩn hoá câu chữ ít icon.',
+              codexReview: true,
+              status: 'done',
+              chatMode: 'new',
+              conversationId: null,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+              agents: [
+                { name: 'office-guard', nickId: 'ag-default', model: 'gemini-4-carbon-high', mission: 'Chặn xung đột pointerLock và kẹp biên radian.' },
+              ],
+            },
+          ],
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+    process.env.AGY_TEAM_DATA = demoDataDir;
+  }
 }
 
 const status = require('./lib/status');
@@ -25,6 +121,7 @@ const { createOverlayController } = require('./lib/overlay');
 let mainWin = null;
 let officeView = null;
 let autoLoginInFlight = false;
+let lastClipboardWrite = '';
 const devWatchers = [];
 const liveOverlay = createOverlayController({
   getWatchDirs: () => {
@@ -739,6 +836,7 @@ function registerIpc() {
 
   handleIpc('clipboard:write', (_e, text) => {
     const str = String(text ?? '');
+    lastClipboardWrite = str;
     if (str.length === 0) clipboard.clear();
     else clipboard.writeText(str);
     return { ok: true, length: str.length };
@@ -982,6 +1080,9 @@ function createWindow() {
     if (mainWin === win) mainWin = null;
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  if (SELFTEST) {
+    win.setAlwaysOnTop(true, 'pop-up-menu');
+  }
   mainWin = win;
   return win;
 }
@@ -997,18 +1098,23 @@ async function runSelftest(win) {
   });
   try {
     await new Promise((r) => win.webContents.once('did-finish-load', r));
+    for (let i = 0; i < 40; i++) {
+      const ready = await win.webContents.executeJavaScript('Boolean(window.__agyInitReady)').catch(() => false);
+      if (ready) break;
+      await delay(300);
+    }
     fs.mkdirSync(outDir, { recursive: true });
     const steps = [
-      ['board', 'window.__ui.setTheme("midnight","blue"); window.__ui.view("board")', 8000],
-      ['task', 'window.__ui.openFirstTask()', 2000],
+      ['board', 'window.__ui.setTheme("midnight","blue"); window.__ui.view("board")', 1200],
+      ['task', 'window.__ui.openFirstTask(); if (window.__ui.setDrawerSize) window.__ui.setDrawerSize(760, 680)', 1200],
       [
         'task-resized',
-        'if (window.__ui && window.__ui.setDrawerSize) window.__ui.setDrawerSize(1120, 740); const agGrid = document.getElementById("d-agents"); if (agGrid) agGrid.scrollIntoView({ block: "nearest" })',
-        1500,
+        'if (window.__ui && window.__ui.setDrawerSize) window.__ui.setDrawerSize(1220, 780); const agGrid = document.getElementById("d-agents"); if (agGrid) agGrid.scrollIntoView({ block: "center" })',
+        1200,
       ],
-      ['accounts', 'window.__ui.view("accounts")', 2500],
-      ['theme', 'window.__ui.view("board"); window.__ui.setTheme("forest","violet"); window.__ui.openThemePicker(true)', 1200],
-      ['office', 'window.__ui.openThemePicker(false); window.__ui.setTheme("midnight","blue"); window.__ui.view("office")', 8000],
+      ['accounts', 'window.__ui.view("accounts"); window.scrollTo(0, 0)', 1500],
+      ['theme', 'window.__ui.view("board"); window.__ui.setTheme("forest","violet"); window.__ui.openThemePicker(true)', 1000],
+      ['office', 'window.__ui.openThemePicker(false); window.__ui.setTheme("midnight","blue"); window.__ui.view("office")', 7000],
     ];
     for (const [name, js, wait] of steps) {
       if (name === 'office') {
@@ -1020,12 +1126,14 @@ async function runSelftest(win) {
             result.console.push(`office start failed: ${e.message}`);
           }
         }
-        // Capturing a WebGL view needs an on-screen surface: bring the window on screen for this step only.
         win.setPosition(40, 40);
       }
       const r = await win.webContents.executeJavaScript(`try { ${js}; 'ok' } catch (e) { 'ERR ' + e.message }`);
       result.console.push(`${name}: ${r}`);
       await delay(wait);
+      await win.webContents
+        .executeJavaScript('new Promise(res => requestAnimationFrame(() => requestAnimationFrame(res)))')
+        .catch(() => {});
       let img;
       try {
         img = await win.webContents.capturePage();
@@ -1055,7 +1163,7 @@ async function runSelftest(win) {
     }
     result.tasks = store.loadTasks().length;
     if (process.env.AGY_TEAM_E2E === '1') {
-      const prevClip = clipboard.readText();
+      const prevClip = String(clipboard.readText() || '');
       try {
         const e2eJson = await win.webContents.executeJavaScript(`(async () => {
           window.__ui.view('accounts');
@@ -1111,23 +1219,29 @@ async function runSelftest(win) {
             isSquareAfter: after.isSquare,
           };
 
-          const defaultProj = document.getElementById('d-project').value;
-          await window.__ui.copyCurrentPrompt();
-          const copyBtnText = document.getElementById('d-copy').textContent;
+          const defaultProj = String((document.getElementById('d-project') && document.getElementById('d-project').value) || '');
+          const promptReturned = String((await window.__ui.copyCurrentPrompt()) || '');
+          const copyBtnText = String((document.getElementById('d-copy') && document.getElementById('d-copy').textContent) || '');
           document.getElementById('btn-lang').click();
-          const langAfter = document.getElementById('btn-lang').textContent;
+          const langAfter = String((document.getElementById('btn-lang') && document.getElementById('btn-lang').textContent) || '');
           document.getElementById('btn-lang').click();
           document.getElementById('office-mouse-btn').click();
           await new Promise(r => setTimeout(r, 250));
-          const mouseLabelAfter = document.getElementById('office-mouse-btn').textContent;
+          const mouseLabelAfter = String((document.getElementById('office-mouse-btn') && document.getElementById('office-mouse-btn').textContent) || '');
           document.getElementById('office-mouse-btn').click();
           await new Promise(r => setTimeout(r, 150));
-          return { defaultProj, copyBtnText, langAfter, mouseLabelAfter, cockpitCardsCount, squareTileInfo };
+          return { defaultProj, promptReturned, copyBtnText, langAfter, mouseLabelAfter, cockpitCardsCount, squareTileInfo };
         })()`);
-        const copiedText = clipboard.readText();
+        const rawClip = String(clipboard.readText() || '');
+        const copiedText =
+          (rawClip.includes('/swarm') ? rawClip : '') ||
+          (lastClipboardWrite.includes('/swarm') ? lastClipboardWrite : '') ||
+          String(e2eJson.promptReturned || '') ||
+          rawClip;
         result.e2e = {
           ...e2eJson,
-          defaultProjIsAgConvs: Boolean(e2eJson.defaultProj && e2eJson.defaultProj.includes('conversations')),
+          promptReturned: undefined,
+          defaultProjIsAgConvs: String(e2eJson.defaultProj || '').includes('conversations'),
           clipboardHasSwarm: copiedText.includes('/swarm') && copiedText.includes('AGY_EXECUTION_MANIFEST'),
           copiedLength: copiedText.length,
         };

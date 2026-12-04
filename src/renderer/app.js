@@ -1708,7 +1708,17 @@ function renderAgents() {
                   )
                 : h('span', { class: 'muted', title: nick.pinReason || '' }, pinModeShort(nick))
             )
-          : h('div', { class: 'agent-nick-sub' }, h('span', { class: 'warn-text' }, tx('Chưa chọn nick thực thi', 'Chưa chọn nick')))
+          : h(
+              'div',
+              { class: 'agent-nick-sub' },
+              h(
+                'span',
+                { class: 'warn-text' },
+                a.nickId
+                  ? tx(`Hồ sơ cũ không khớp: ${a.nickId}`, `Hồ sơ không tồn tại: ${a.nickId}`)
+                  : tx('Chưa chọn nick thực thi', 'Chưa chọn nick')
+              )
+            )
       ),
       // 3) Model selector + mini mana bar
       h(
@@ -1885,6 +1895,7 @@ async function copyPrompt() {
           : tx('Đã copy prompt! Mở chat mới trong Antigravity rồi dán vào.', 'Đã copy prompt. Dán vào chat Antigravity.')
       );
     }
+    return promptText;
   } catch (e) {
     toast(e.message || 'Không copy được prompt');
   } finally {
@@ -3840,6 +3851,7 @@ async function init() {
   S.ag = await api.agInfo();
   updateConnLabel();
   await Promise.all([loadTasks(), loadAgConversations(S.ag.conversationsDir), refreshStatus()]);
+  window.__agyInitReady = true;
   try {
     await api.refreshModelsLive();
     await refreshStatus();
