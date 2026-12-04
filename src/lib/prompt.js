@@ -31,6 +31,23 @@ function buildNickExecLine(agent, nick) {
   return `- @${agent.name}: \`swarm add\` worker \`@${agent.name}\` pin \`model: "${agent.model}"\`.`;
 }
 
+function buildExecutionManifest(task, resolvedPairs) {
+  return {
+    project: task.project || '',
+    agents: resolvedPairs.map(({ agent: a, nick }) => ({
+      name: a.name,
+      nickId: (nick && nick.id) || a.nickId || null,
+      authMode: (nick && nick.authMode) || null,
+      profileDir: (nick && nick.profileDir) || null,
+      byomAccountId: (nick && nick.byomAccountId) || null,
+      byomProviderId: (nick && nick.byomProviderId) || null,
+      gcpProject: (nick && nick.gcpProject) || null,
+      model: a.model,
+      branch: `feat/${a.name}`,
+    })),
+  };
+}
+
 function buildTaskPrompt(task, modelsPath, nickCatalogOrMap = null) {
   const lines = [`Dùng /swarm cho việc "${task.title}".`, `Project: \`${task.project}\``];
   if (task.goal) lines.push(`Mục tiêu: ${task.goal}`);
@@ -49,6 +66,9 @@ function buildTaskPrompt(task, modelsPath, nickCatalogOrMap = null) {
     }
   });
 
+  const manifest = buildExecutionManifest(task, resolvedPairs);
+  lines.push('', 'AGY_EXECUTION_MANIFEST:', '```json', JSON.stringify(manifest, null, 2), '```');
+
   const pinnedPairs = resolvedPairs.filter((p) => Boolean(p.nick));
   if (pinnedPairs.length) {
     lines.push('', 'Thực thi đúng Nick & Model đã ghim (chạy song song):');
@@ -61,6 +81,11 @@ function buildTaskPrompt(task, modelsPath, nickCatalogOrMap = null) {
   }
 
   lines.push(
+    '',
+    'Kiểm tra Pre-flight bắt buộc (thực hiện TRƯỚC khi tạo worktree hoặc khởi chạy worker):',
+    `- Xác minh thư mục project \`${task.project}\` tồn tại thực tế và là thư mục hợp lệ.`,
+    '- Đối chiếu từng agent trong `AGY_EXECUTION_MANIFEST` để xác nhận trạng thái đăng nhập / active thực tế của đúng nick được ghim (`ag-default`: phiên Antigravity đã đăng nhập; `byom-chatgpt`: `agy-byom chatgpt status --json` đúng `byomAccountId` đang `connected` & `active`; `byom-api`: đúng route `model` riêng; `codex-home`: `codex login status` với `CODEX_HOME` riêng đã đăng nhập; `ag-adc`: có `application_default_credentials.json` trong `profileDir` và đúng `gcpProject`).',
+    '- Nếu thư mục project không hợp lệ, hoặc BẤT KỲ nick/model nào lệch trạng thái đăng nhập/active hay hết lượt: DỪNG NGAY LẬP TỨC, tuyệt đối không đổi sang nick/model khác và báo lỗi rõ ràng trong chat này.',
     '',
     'Cách làm:',
     `1. Kiểm tra \`swarm models\`; nếu model nào hết lượt thì báo tao trước. Ghi snapshot vào \`${modelsPath}\` dạng {"capturedAt","models":[{"id","displayName","quotaRemaining","quotaResets"}]}.`,
