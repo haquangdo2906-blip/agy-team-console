@@ -1,6 +1,6 @@
 {
   "name": "agy-team-console",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "license": "MIT",
   "description": "Desktop console to configure multi-model Antigravity /swarm teams, Cockpit-style multi-account overview, and live agent cursors.",
   "main": "src/main.js",

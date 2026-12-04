@@ -2,18 +2,19 @@
 <html lang="vi">
 <head>
   <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:;" />
   <title>AGY Live Agent Cursors</title>
   <link rel="stylesheet" href="overlay.css" />
 </head>
 <body>
-  <div id="stage" class="stage"></div>
-  <div id="hud" class="hud">
-    <span class="hud-dot" id="hud-dot"></span>
-    <span id="hud-text">AG Live Cursors · Đang quét agent...</span>
+  <div id="stage" class="stage" aria-hidden="true"></div>
+  <div id="hud" class="hud" role="status" aria-live="polite">
+    <span class="hud-dot" id="hud-dot" aria-hidden="true"></span>
+    <span id="hud-text">AGY Live · Đang trực chờ agent chạy</span>
     <span class="hud-keys">Ctrl+Shift+O ẩn/hiện</span>
   </div>
-  <div id="flash" class="flash" hidden></div>
+  <div id="flash" class="flash" role="status" aria-live="polite" hidden></div>
   <script src="overlay-renderer.js"></script>
 </body>
 </html>
