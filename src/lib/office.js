@@ -64,11 +64,11 @@ async function isUp() {
       signal: AbortSignal.timeout(1500),
     });
     if (r.status !== 200) return false;
-    const xfo =
+    const ct =
       r.headers && typeof r.headers.get === 'function'
-        ? r.headers.get('x-frame-options')
-        : r.headers && (r.headers['x-frame-options'] || r.headers['X-Frame-Options']);
-    if (!xfo || String(xfo).trim().toUpperCase() !== 'DENY') return false;
+        ? r.headers.get('content-type')
+        : r.headers && (r.headers['content-type'] || r.headers['Content-Type']);
+    if (!ct || !String(ct).toLowerCase().includes('application/json')) return false;
     const body = await r.json();
     return Boolean(body && typeof body === 'object' && typeof body.accounts === 'boolean' && typeof body.shared === 'boolean');
   } catch {
