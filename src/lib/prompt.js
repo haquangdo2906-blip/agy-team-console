@@ -148,31 +148,66 @@ function buildTaskPrompt(task, modelsPath, nickCatalogOrMap = null) {
   return lines.join('\n');
 }
 
-function buildSecondaryAgPrompt(task, modelsPath, nickCatalogOrMap = null) {
-  const agents = Array.isArray(task && task.agents) ? task.agents : [];
-  const slot2Pairs = agents
-    .map((a) => ({ agent: a, nick: a && a.nickId ? findNick(nickCatalogOrMap, a.nickId) : null }))
-    .filter((p) => Boolean(p.nick && p.nick.authMode === 'ag-profile'));
-  if (!slot2Pairs.length) return null;
-  const uniqueEmails = [...new Set(slot2Pairs.map((p) => p.nick.email).filter(Boolean))];
-  const firstNick = slot2Pairs[0].nick;
-  const secondaryCatalog =
-    uniqueEmails.length === 1
-      ? [
-          {
-            id: 'ag-default',
-            label: firstNick.label || uniqueEmails[0],
-            email: uniqueEmails[0],
-            authMode: 'ag-default',
-          },
-        ]
-      : null;
+function buildSingleAgWindowPrompt(task, modelsPath, nick, pairs) {
+  const identity = (nick && (nick.email || nick.label || nick.id)) || 'AG #2';
+  const secondaryCatalog = [
+    {
+      id: 'ag-default',
+      label: (nick && nick.label) || identity,
+      email: (nick && nick.email) || null,
+      authMode: 'ag-default',
+      profileDir: (nick && nick.profileDir) || null,
+    },
+  ];
   const remapped = {
     ...task,
-    title: `${(task && task.title) || 'Việc mới'} (Nhánh Cửa sổ AG #2)`,
-    agents: slot2Pairs.map((p) => ({ ...p.agent, nickId: 'ag-default' })),
+    title: `${(task && task.title) || 'Việc mới'} (Nhánh Cửa sổ AG độc lập · ${identity})`,
+    agents: pairs.map((p) => ({ ...p.agent, nickId: 'ag-default' })),
   };
-  return buildTaskPrompt(remapped, modelsPath, secondaryCatalog);
+  const body = buildTaskPrompt(remapped, modelsPath, secondaryCatalog);
+  const preflightLine = `- Pre-flight Cửa sổ độc lập BẮT BUỘC: Xác nhận cửa sổ Antigravity này (\`--user-data-dir "${(nick && nick.profileDir) || ''}"\`) đang đăng nhập ĐÚNG tài khoản \`${identity}\` trước khi chạy; nếu đang ở tài khoản khác thì DỪNG NGAY LẬP TỨC, tuyệt đối không chạy nhầm.`;
+  return `${body}\n${preflightLine}`;
+}
+
+function buildSecondaryAgPrompt(task, modelsPath, nickCatalogOrMap = null, targetNickId = null) {
+  const agents = Array.isArray(task && task.agents) ? task.agents : [];
+  let slot2Pairs = agents
+    .map((a) => ({ agent: a, nick: a && a.nickId ? findNick(nickCatalogOrMap, a.nickId) : null }))
+    .filter((p) => Boolean(p.nick && p.nick.authMode === 'ag-profile'));
+  if (targetNickId != null && String(targetNickId).trim() !== '') {
+    const cleanTarget = String(targetNickId).trim();
+    slot2Pairs = slot2Pairs.filter((p) => p.nick.id === cleanTarget);
+  }
+  if (!slot2Pairs.length) return null;
+
+  const groups = new Map();
+  for (const pair of slot2Pairs) {
+    const nid = pair.nick.id;
+    if (!groups.has(nid)) {
+      groups.set(nid, { nick: pair.nick, pairs: [] });
+    }
+    groups.get(nid).pairs.push(pair);
+  }
+
+  if (groups.size === 1) {
+    const only = [...groups.values()][0];
+    return buildSingleAgWindowPrompt(task, modelsPath, only.nick, only.pairs);
+  }
+
+  const blocks = [];
+  for (const { nick, pairs } of groups.values()) {
+    const headerIdentity = nick.email || nick.label || nick.id;
+    const single = buildSingleAgWindowPrompt(task, modelsPath, nick, pairs);
+    blocks.push(
+      [
+        `=== CỬA SỔ ĐỘC LẬP [${headerIdentity}] ===`,
+        `Chỉ dán khối này vào đúng cửa sổ Antigravity độc lập của \`${headerIdentity}\` (\`--user-data-dir "${nick.profileDir || ''}"\`). Tuyệt đối KHÔNG dán chung với cửa sổ của tài khoản khác!`,
+        '',
+        single,
+      ].join('\n')
+    );
+  }
+  return blocks.join('\n\n');
 }
 
 function buildRefreshModelsPrompt(modelsPath) {
