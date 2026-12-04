@@ -474,6 +474,8 @@ function cockpitNickView(n) {
     }
   }
   const isReady = typeof n.isReady === 'boolean' ? n.isReady : Boolean(readyState === 'ready' && n.loggedIn && n.canPin);
+  const cockpitReady = Boolean(n.cockpitReady);
+  const needsIsolatedInit = Boolean(cockpitReady && !n.loggedIn && readyState === 'ready');
   const isCurrent =
     typeof n.isCurrent === 'boolean'
       ? n.isCurrent
@@ -499,8 +501,8 @@ function cockpitNickView(n) {
   if (!Number.isFinite(totalQuotaScore)) {
     if (Array.isArray(quotaGrid) && quotaGrid.length) {
       totalQuotaScore = quotaGrid.reduce((sum, c) => sum + (c && c.pct != null && Number.isFinite(Number(c.pct)) ? Number(c.pct) : 0), 0);
-      if (!isReady && readyState !== 'exhausted') totalQuotaScore = -1;
-    } else if (isReady) {
+      if (!isReady && !cockpitReady && readyState !== 'exhausted') totalQuotaScore = -1;
+    } else if (isReady || cockpitReady) {
       totalQuotaScore = avail.length * 25;
     } else {
       totalQuotaScore = -1;
@@ -523,6 +525,8 @@ function cockpitNickView(n) {
     platformLabel: nickProviderLabel(n.provider, n.authMode),
     readyState,
     isReady,
+    cockpitReady,
+    needsIsolatedInit,
     isCurrent,
     planTier,
     verifyUrl: n.verifyUrl || DEFAULT_VERIFY_URL,
@@ -1279,17 +1283,46 @@ function renderConvSelector() {
   }
 }
 
-function hasAgSlot2Agent(task) {
-  if (!task || !Array.isArray(task.agents)) return false;
-  return task.agents.some((a) => {
+function agProfileNicksInTask(task) {
+  if (!task || !Array.isArray(task.agents)) return [];
+  const seen = new Set();
+  const list = [];
+  for (const a of task.agents) {
+    if (!a || !a.nickId || seen.has(a.nickId)) continue;
     const n = findNick(a.nickId);
-    return Boolean(n && n.authMode === 'ag-profile');
-  });
+    if (n && n.authMode === 'ag-profile') {
+      seen.add(n.id);
+      list.push(n);
+    }
+  }
+  return list;
+}
+
+function hasAgSlot2Agent(task) {
+  return agProfileNicksInTask(task).length > 0;
 }
 
 function syncAg2CopyButton() {
   const ag2Btn = $('#d-copy-ag2');
-  if (ag2Btn && S.current) ag2Btn.hidden = !hasAgSlot2Agent(S.current);
+  if (!ag2Btn || !S.current) return;
+  const agProfiles = agProfileNicksInTask(S.current);
+  ag2Btn.hidden = agProfiles.length === 0;
+  if (!agProfiles.length) return;
+  if (agProfiles.length === 1) {
+    const v = cockpitNickView(agProfiles[0]);
+    ag2Btn.textContent = tx('Copy riêng AG #2', 'Copy riêng AG #2');
+    ag2Btn.title = tx(
+      `Copy phần prompt dành riêng cho cửa sổ Antigravity độc lập (${v.primaryTitle})`,
+      `Copy prompt riêng cho cửa sổ độc lập (${v.primaryTitle})`
+    );
+  } else {
+    const names = agProfiles.map((n) => cockpitNickView(n).primaryTitle).join(', ');
+    ag2Btn.textContent = tx(`Copy riêng ${agProfiles.length} cửa sổ AG phụ`, `Copy riêng (${agProfiles.length} cửa sổ AG)`);
+    ag2Btn.title = tx(
+      `Copy các khối prompt tách riêng cho ${agProfiles.length} cửa sổ Antigravity độc lập: ${names}`,
+      `Copy prompt tách riêng cho từng cửa sổ độc lập: ${names}`
+    );
+  }
 }
 
 function fillDrawer() {
@@ -1485,6 +1518,8 @@ function nickSelect(agent, onPick) {
         const tag =
           v.readyState === 'needs_verification'
             ? 'Cần xác minh web'
+            : v.needsIsolatedInit
+            ? 'Mở cửa sổ riêng 1 lần'
             : v.readyState === 'exhausted'
             ? 'Hết hạn mức'
             : 'Chưa đăng nhập';
@@ -1552,6 +1587,8 @@ function renderAgents() {
   }
   applyTileScale(S.tileScale, { save: false });
 
+  const agProfilesInTask = agProfileNicksInTask(S.current);
+  const multiAgProfiles = agProfilesInTask.length >= 2;
   const poolAccountIds = new Set();
   const tiles = S.current.agents.map((a, i) => {
     const nick = findNick(a.nickId);
@@ -1655,7 +1692,21 @@ function renderAgents() {
               'div',
               { class: 'agent-nick-sub' },
               h('span', { class: 'agent-nick-email', title: nv.primaryTitle }, nv.primaryTitle),
-              h('span', { class: 'muted', title: nick.pinReason || '' }, pinModeShort(nick))
+              multiAgProfiles && nick && nick.authMode === 'ag-profile'
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      class: 'agent-copy-win-btn',
+                      title: tx(
+                        `Copy prompt riêng chỉ cho cửa sổ ${nv.primaryTitle}`,
+                        `Copy prompt riêng cho cửa sổ ${nv.primaryTitle}`
+                      ),
+                      onclick: () => copySecondaryAgPrompt(nick.id),
+                    },
+                    '⎘ Copy riêng'
+                  )
+                : h('span', { class: 'muted', title: nick.pinReason || '' }, pinModeShort(nick))
             )
           : h('div', { class: 'agent-nick-sub' }, h('span', { class: 'warn-text' }, tx('Chưa chọn nick thực thi', 'Chưa chọn nick')))
       ),
@@ -1842,20 +1893,40 @@ async function copyPrompt() {
   }
 }
 
-async function copySecondaryAgPrompt() {
+async function copySecondaryAgPrompt(targetNickId = null) {
   if (!S.current || typeof api.secondaryAgPrompt !== 'function') return;
   const snap = snapshotTaskFromDrawer({ autoFillDefaults: true });
   if (!snap) return;
+  const specificId = typeof targetNickId === 'string' && targetNickId ? targetNickId : null;
+  const agProfiles = agProfileNicksInTask(S.current);
   try {
-    const text = await api.secondaryAgPrompt(snap);
+    const payload = specificId
+      ? { ...snap, agents: snap.agents.filter((a) => a.nickId === specificId) }
+      : snap;
+    const text = await api.secondaryAgPrompt(payload, specificId);
     if (!text) {
-      toast(tx('Chưa có agent nào ghim vào Cửa sổ AG #2.', 'Chưa có agent dùng Cửa sổ AG #2.'));
+      toast(tx('Chưa có agent nào ghim vào cửa sổ Antigravity phụ.', 'Chưa có agent dùng cửa sổ Antigravity phụ.'));
       return;
     }
     await writeClipboardReliable(text);
-    toast(tx('Đã copy phần prompt riêng cho Cửa sổ Antigravity #2!', 'Đã copy prompt riêng cho Antigravity #2.'));
+    if (specificId) {
+      const targetNick = findNick(specificId);
+      const label = targetNick ? cockpitNickView(targetNick).primaryTitle : specificId;
+      toast(tx(`Đã copy prompt riêng cho cửa sổ độc lập ${label}!`, `Đã copy prompt riêng cho cửa sổ ${label}.`));
+    } else if (agProfiles.length >= 2) {
+      const names = agProfiles.map((n) => cockpitNickView(n).primaryTitle).join(', ');
+      toast(
+        tx(
+          `Đã copy ${agProfiles.length} khối prompt tách riêng (${names}) — dán từng khối vào đúng cửa sổ AG tương ứng!`,
+          `Đã copy prompt tách riêng cho ${agProfiles.length} cửa sổ Antigravity độc lập (${names}).`
+        )
+      );
+    } else {
+      const onlyLabel = agProfiles[0] ? cockpitNickView(agProfiles[0]).primaryTitle : 'Antigravity #2';
+      toast(tx(`Đã copy phần prompt riêng cho cửa sổ độc lập ${onlyLabel}!`, `Đã copy prompt riêng cho ${onlyLabel}.`));
+    }
   } catch (e) {
-    toast(e.message || 'Không copy được prompt AG #2');
+    toast(e.message || 'Không copy được prompt AG phụ');
   }
 }
 
@@ -2085,7 +2156,7 @@ function renderCockpitReadyBanner(views) {
   const banner = $('#ck-ready-banner');
   if (!banner) return;
   const totalCount = views.length;
-  const readyViews = views.filter((v) => v.isReady);
+  const readyViews = views.filter((v) => v.isReady || v.cockpitReady);
   const verifyViews = views.filter((v) => v.readyState === 'needs_verification');
 
   banner.replaceChildren(
@@ -2104,25 +2175,42 @@ function renderCockpitReadyBanner(views) {
         'span',
         { class: 'ck-ready-strip-label' },
         readyViews.length
-          ? tx('Nick sẵn sàng giao việc ngay:', 'Tài khoản sẵn sàng:')
+          ? tx('Nick sẵn sàng:', 'Tài khoản sẵn sàng:')
           : tx('Chưa có nick sẵn sàng — bấm ▷ trên thẻ bên dưới để đăng nhập.', 'Chưa có tài khoản sẵn sàng.')
       ),
       ...readyViews.map((v) =>
-        h(
-          'button',
-          {
-            type: 'button',
-            class: 'ck-ready-chip',
-            title: tx(
-              `Bấm để mở bảng Việc mới với nick ${v.primaryTitle} đã chọn sẵn`,
-              `Giao việc ngay bằng tài khoản ${v.primaryTitle}`
-            ),
-            onclick: () => openTaskWithNick(v.nick.id),
-          },
-          h('span', { class: 'dot-ready' }),
-          h('span', { class: 'ck-ready-chip-email' }, v.primaryTitle),
-          v.planTier ? planBadgeEl(v.planTier) : null
-        )
+        v.isReady
+          ? h(
+              'button',
+              {
+                type: 'button',
+                class: 'ck-ready-chip',
+                title: tx(
+                  `Bấm để mở bảng Việc mới với nick ${v.primaryTitle} đã chọn sẵn`,
+                  `Giao việc ngay bằng tài khoản ${v.primaryTitle}`
+                ),
+                onclick: () => openTaskWithNick(v.nick.id),
+              },
+              h('span', { class: 'dot-ready' }),
+              h('span', { class: 'ck-ready-chip-email' }, v.primaryTitle),
+              v.planTier ? planBadgeEl(v.planTier) : null
+            )
+          : h(
+              'button',
+              {
+                type: 'button',
+                class: 'ck-ready-chip cockpit-only',
+                title: tx(
+                  `Sẵn sàng trong Cockpit — bấm để mở cửa sổ riêng lần đầu cho ${v.primaryTitle}`,
+                  `Mở cửa sổ độc lập lần đầu cho ${v.primaryTitle}`
+                ),
+                onclick: (e) => handleLoginNick(v.nick, e.currentTarget),
+              },
+              h('span', { class: 'dot-ready cockpit-only' }),
+              h('span', { class: 'ck-ready-chip-email' }, v.primaryTitle),
+              h('span', { class: 'ck-chip-note' }, '(Mở riêng)'),
+              v.planTier ? planBadgeEl(v.planTier) : null
+            )
       )
     )
   );
@@ -2184,7 +2272,16 @@ async function handleRefreshSingleNick(nick, btn) {
       const cat = await api.refreshNickQuota(nick.id);
       if (cat && Array.isArray(cat.nicks)) applyNickCatalog(cat);
       await refreshStatus();
-      toast(tx('Đã cập nhật hạn mức tài khoản.', 'Đã làm mới hạn mức tài khoản.'));
+      if (cat && cat.refreshError) {
+        toast(
+          tx(
+            `Không quét trực tiếp được (${cat.refreshError}) — đã tải dữ liệu cache cục bộ.`,
+            `Làm mới trực tiếp thất bại (${cat.refreshError}); đang hiển thị dữ liệu cache cục bộ.`
+          )
+        );
+      } else {
+        toast(tx('Đã cập nhật hạn mức tài khoản.', 'Đã làm mới hạn mức tài khoản.'));
+      }
     } else {
       await refreshModels();
     }
@@ -2198,15 +2295,18 @@ async function handleRefreshSingleNick(nick, btn) {
 function renderCockpitCard(v) {
   const n = v.nick;
   const colorKey = nickColorKey(n);
-  const offlineClass = !n.loggedIn && v.readyState !== 'needs_verification' ? 'is-offline' : '';
+  const offlineClass = !n.loggedIn && !v.needsIsolatedInit && v.readyState !== 'needs_verification' ? 'is-offline' : '';
   const currentClass = v.isCurrent ? 'is-current' : '';
-  const readyClass = v.isReady ? 'is-ready' : '';
+  const readyClass = v.isReady ? 'is-ready' : v.needsIsolatedInit ? 'is-cockpit-ready' : '';
 
   // Status badges in card header
   const headBadges = [];
   if (v.isCurrent) headBadges.push(h('span', { class: 'ck-pill current' }, 'Hiện tại'));
   if (v.isReady) headBadges.push(h('span', { class: 'ck-pill ready' }, 'Sẵn sàng'));
-  if (v.readyState === 'needs_verification') {
+  if (v.needsIsolatedInit) {
+    headBadges.push(h('span', { class: 'ck-pill ready' }, 'Sẵn sàng (Cockpit)'));
+    headBadges.push(h('span', { class: 'ck-pill init-once' }, 'Mở riêng 1 lần'));
+  } else if (v.readyState === 'needs_verification') {
     headBadges.push(h('span', { class: 'ck-pill verify' }, 'CẦN XÁC MINH WEB'));
   } else if (!n.loggedIn) {
     headBadges.push(h('span', { class: 'ck-pill offline' }, 'Chưa đăng nhập'));
@@ -2350,6 +2450,16 @@ function renderCockpitCard(v) {
             },
             'Giao việc bằng nick này'
           )
+        : v.needsIsolatedInit
+        ? h(
+            'button',
+            {
+              type: 'button',
+              class: 'ck-assign-btn init-win',
+              onclick: (e) => handleLoginNick(n, e.currentTarget),
+            },
+            'Mở & Ghim cửa sổ riêng'
+          )
         : null
     ),
     h('div', { class: 'ck-card-body' }, bodyContent),
@@ -2379,7 +2489,7 @@ function renderCockpitOverview() {
   const q = S.acctSearch.trim().toLowerCase();
   const filtered = allViews.filter((v) => {
     if (S.acctPlatform !== 'all' && v.platformKey !== S.acctPlatform) return false;
-    if (S.acctStateFilter === 'ready' && !v.isReady) return false;
+    if (S.acctStateFilter === 'ready' && !v.isReady && !v.cockpitReady) return false;
     if (S.acctStateFilter === 'current' && !v.isCurrent) return false;
     if (S.acctStateFilter === 'needs_verification' && v.readyState !== 'needs_verification') return false;
     if (q) {
@@ -2403,6 +2513,7 @@ function renderCockpitOverview() {
   filtered.sort((a, b) => {
     if (S.acctSort === 'ready') {
       if (a.isReady !== b.isReady) return a.isReady ? -1 : 1;
+      if (a.cockpitReady !== b.cockpitReady) return a.cockpitReady ? -1 : 1;
       if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
       if (b.totalQuotaScore !== a.totalQuotaScore) return b.totalQuotaScore - a.totalQuotaScore;
       return a.primaryTitle.localeCompare(b.primaryTitle);
@@ -3555,6 +3666,7 @@ async function refreshStatus() {
       } else {
         renderReadyNicksQuickBar();
       }
+      syncAg2CopyButton();
     }
   } catch {
     // ignore transient status errors
@@ -3672,7 +3784,7 @@ async function init() {
 
   $('#d-save').addEventListener('click', saveDraft);
   $('#d-copy').addEventListener('click', copyPrompt);
-  $('#d-copy-ag2').addEventListener('click', copySecondaryAgPrompt);
+  $('#d-copy-ag2').addEventListener('click', () => copySecondaryAgPrompt());
   $('#d-dispatch').addEventListener('click', dispatch);
   $('#d-status').addEventListener('click', toggleDone);
   $('#d-delete').addEventListener('click', deleteCurrent);
