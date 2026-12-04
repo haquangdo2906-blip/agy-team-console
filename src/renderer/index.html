@@ -61,14 +61,80 @@
       <section id="view-accounts" class="view">
         <div class="acct-head">
           <div>
-            <h1>Tài khoản</h1>
-            <p class="muted">Đăng nhập ở đây; model nào còn lượt sẽ hiện trong phần giao việc.</p>
+            <h1>Tài khoản &amp; Đa Nick</h1>
+            <p class="muted">Quản lý hồ sơ Đa Nick để gọi từng Agent bằng đúng Nick + Model riêng, và đăng nhập các bề mặt chung bên dưới.</p>
           </div>
           <div class="row">
             <span id="models-time" class="muted small"></span>
             <button id="btn-refresh-models" class="btn">Cập nhật lượt dùng</button>
           </div>
         </div>
+
+        <div id="nick-hub" class="nick-hub">
+          <div class="nick-hub-head">
+            <div>
+              <h2>Hồ sơ Đa Nick (Gọi Agent theo từng Nick)</h2>
+              <p class="muted small">Mỗi dòng Agent trong ngăn giao việc chọn trực tiếp cặp (Nick + Model). Chỉ các nick đã đăng nhập và cô lập được mới cho phép ghim.</p>
+            </div>
+            <div id="nick-hub-summary" class="row"></div>
+          </div>
+
+          <div class="nick-hub-body">
+            <div id="nick-list" class="nick-list"></div>
+
+            <div id="nick-form" class="nick-create">
+              <div class="nick-create-title">+ Thêm Nick mới</div>
+              <div id="nf-modes" class="nick-mode-tabs">
+                <button type="button" class="nick-mode-btn active" data-nick-mode="codex-home">Codex độc lập</button>
+                <button type="button" class="nick-mode-btn" data-nick-mode="byom-api">API Key riêng</button>
+                <button type="button" class="nick-mode-btn" data-nick-mode="ag-adc">Google ADC</button>
+                <button type="button" class="nick-mode-btn" data-nick-mode="byom-chatgpt">Pool ChatGPT</button>
+              </div>
+              <div id="nf-desc" class="muted small nick-mode-desc"></div>
+
+              <div id="nf-fields-codex" class="nick-fields">
+                <label class="field">Tên hiển thị
+                  <input id="nf-codex-label" placeholder="VD: Nick GPT B" autocomplete="off" />
+                </label>
+                <button type="button" id="nf-codex-btn" class="btn primary small">Tạo &amp; Đăng nhập</button>
+              </div>
+
+              <div id="nf-fields-api" class="nick-fields" hidden>
+                <label class="field">Tên hiển thị
+                  <input id="nf-api-label" placeholder="VD: Nick B · Gemini" autocomplete="off" />
+                </label>
+                <div class="form">
+                  <label class="field">Nhà cung cấp (Preset)
+                    <select id="nf-api-preset"></select>
+                  </label>
+                  <label class="field">Model mặc định
+                    <input id="nf-api-model" class="mono" placeholder="gemini-2.5-pro / claude-opus-5.5" autocomplete="off" />
+                  </label>
+                </div>
+                <label class="field">API Key (xoá trắng ngay sau khi gửi)
+                  <input id="nf-api-key" type="password" placeholder="Nhập API key" autocomplete="off" />
+                </label>
+                <button type="button" id="nf-api-btn" class="btn primary small">Lưu Nick API Key</button>
+              </div>
+
+              <div id="nf-fields-adc" class="nick-fields" hidden>
+                <label class="field">Tên hiển thị
+                  <input id="nf-adc-label" placeholder="VD: Nick Gemini B (ADC)" autocomplete="off" />
+                </label>
+                <label class="field">GCP Project ID
+                  <input id="nf-adc-project" class="mono" placeholder="VD: my-gcp-project-01" autocomplete="off" />
+                </label>
+                <button type="button" id="nf-adc-btn" class="btn primary small">Tạo &amp; Đăng nhập ADC</button>
+              </div>
+
+              <div id="nf-fields-pool" class="nick-fields" hidden>
+                <button type="button" id="nf-pool-btn" class="btn primary small">+ Thêm nick GPT vào pool agy-byom</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="acct-subhead">Bề mặt đăng nhập chung (IDE / Agent / CLI)</div>
         <div id="acct-grid" class="acct-grid"></div>
       </section>
     </main>
@@ -76,6 +142,7 @@
     <aside id="drawer" class="drawer" hidden>
       <div class="drawer-head">
         <input id="d-title" class="title-input" placeholder="Tên việc" />
+        <span id="d-dirty" class="dirty-pill" hidden>Chưa lưu</span>
         <button id="d-close" class="icon-btn" title="Đóng">×</button>
       </div>
       <div class="drawer-body">
@@ -111,8 +178,9 @@
       </div>
       <div class="drawer-foot">
         <button id="d-delete" class="btn ghost danger small">Xoá</button>
-        <div class="row">
+        <div class="row drawer-actions">
           <button id="d-status" class="btn small"></button>
+          <button id="d-save" class="btn">Lưu</button>
           <button id="d-copy" class="btn">Copy prompt</button>
           <button id="d-dispatch" class="btn primary">Giao việc</button>
         </div>
