@@ -917,6 +917,23 @@ main { flex: 1; min-width: 0; overflow: auto; }
   color: var(--text);
   font-weight: 500;
 }
+.agent-copy-win-btn {
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line-2));
+  border-radius: 4px;
+  color: var(--accent);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.agent-copy-win-btn:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+}
 .agent-mini-quota {
   display: inline-flex;
   align-items: center;
@@ -1172,6 +1189,23 @@ main { flex: 1; min-width: 0; overflow: auto; }
   background: color-mix(in srgb, var(--ok) 14%, var(--raised));
   transform: translateY(-1px);
 }
+.ck-ready-chip.cockpit-only {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--accent) 52%, var(--line-2));
+}
+.ck-ready-chip.cockpit-only:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 13%, var(--raised));
+}
+.dot-ready.cockpit-only {
+  background: var(--accent);
+}
+.ck-chip-note {
+  font-size: 11px;
+  color: var(--accent);
+  font-weight: 600;
+  white-space: nowrap;
+}
 .ck-ready-chip-email {
   font-weight: 600;
   max-width: 240px;
@@ -1276,6 +1310,10 @@ main { flex: 1; min-width: 0; overflow: auto; }
 .ck-card.is-offline {
   opacity: 0.78;
 }
+.ck-card.is-cockpit-ready {
+  border-color: color-mix(in srgb, var(--ok) 36%, var(--line-2));
+  border-left-color: var(--c, var(--accent));
+}
 
 .ck-card-head {
   display: flex;
@@ -1334,6 +1372,11 @@ main { flex: 1; min-width: 0; overflow: auto; }
   color: var(--ok);
   background: color-mix(in srgb, var(--ok) 14%, var(--raised));
   border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+}
+.ck-pill.init-once {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--raised));
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
 }
 .ck-pill.verify {
   color: #38bdf8;
@@ -1435,6 +1478,15 @@ main { flex: 1; min-width: 0; overflow: auto; }
 .ck-assign-btn:hover {
   background: color-mix(in srgb, var(--ok) 22%, var(--raised));
   border-color: var(--ok);
+}
+.ck-assign-btn.init-win {
+  background: color-mix(in srgb, var(--accent) 13%, var(--raised));
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent);
+}
+.ck-assign-btn.init-win:hover {
+  background: color-mix(in srgb, var(--accent) 22%, var(--raised));
+  border-color: var(--accent);
 }
 
 /* 2x2 Cockpit Quota Grid */
