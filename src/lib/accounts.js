@@ -218,22 +218,54 @@ function addApiProvider(opts = {}) {
   });
 }
 
+function verifyAncestorInsideRoot(realRoot, targetPath) {
+  let probe = path.resolve(targetPath);
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  if (fs.lstatSync(probe).isSymbolicLink()) {
+    throw new Error('Thư mục profile hoặc thư mục cha không được là symlink hoặc junction');
+  }
+  const realAncestor = fs.realpathSync(probe);
+  const ancRel = path.relative(realRoot, realAncestor);
+  if (ancRel.startsWith('..') || path.isAbsolute(ancRel)) {
+    throw new Error('Thư mục tổ tiên của profile thoát ra ngoài vùng dữ liệu an toàn');
+  }
+}
+
 function resolveProfileDir(nick) {
   const dataDir = process.env.AGY_TEAM_DATA || path.join(os.homedir(), '.agy-team');
+  fs.mkdirSync(dataDir, { recursive: true });
+  const realDataDir = fs.realpathSync(dataDir);
   const nicksRoot = path.join(dataDir, 'nicks');
-  fs.mkdirSync(nicksRoot, { recursive: true });
+  if (fs.existsSync(nicksRoot)) {
+    if (fs.lstatSync(nicksRoot).isSymbolicLink()) {
+      throw new Error('Thư mục nicks không được là symlink hoặc junction');
+    }
+    const rootRel = path.relative(realDataDir, fs.realpathSync(nicksRoot));
+    if (!rootRel || rootRel.startsWith('..') || path.isAbsolute(rootRel)) {
+      throw new Error('Thư mục nicks thoát ra ngoài vùng dữ liệu an toàn');
+    }
+  } else {
+    fs.mkdirSync(nicksRoot, { recursive: true });
+  }
   const realRoot = fs.realpathSync(nicksRoot);
 
   let candidate = null;
   if (nick.profileDir && typeof nick.profileDir === 'string' && !/[\x00\r\n]/.test(nick.profileDir)) {
-    candidate = nick.profileDir;
+    candidate = path.resolve(nick.profileDir);
   } else if (nick.id && typeof nick.id === 'string' && NICK_ID_RE.test(nick.id)) {
-    candidate = path.join(nicksRoot, nick.id);
+    candidate = path.resolve(nicksRoot, nick.id);
   }
   if (!candidate) throw new Error('Thư mục profile của nick không hợp lệ');
-  if (fs.existsSync(candidate) && fs.lstatSync(candidate).isSymbolicLink()) {
-    throw new Error('Thư mục profile không được là symlink hoặc junction');
+
+  const lexRel = path.relative(path.resolve(nicksRoot), candidate);
+  if (!lexRel || lexRel.startsWith('..') || path.isAbsolute(lexRel)) {
+    throw new Error('Thư mục profile thoát ra ngoài vùng dữ liệu an toàn');
   }
+  verifyAncestorInsideRoot(realRoot, candidate);
   fs.mkdirSync(candidate, { recursive: true });
   const realProfile = fs.realpathSync(candidate);
   const rel = path.relative(realRoot, realProfile);
@@ -248,7 +280,6 @@ async function loginNick(nick) {
   switch (nick.authMode) {
     case 'codex-home': {
       const profileDir = resolveProfileDir(nick);
-      fs.mkdirSync(profileDir, { recursive: true });
       const codexExe = status.resolveCodexBin();
       if (!codexExe) throw new Error('Không tìm thấy codex.exe');
       return {
@@ -258,7 +289,6 @@ async function loginNick(nick) {
     }
     case 'ag-adc': {
       const profileDir = resolveProfileDir(nick);
-      fs.mkdirSync(profileDir, { recursive: true });
       return {
         ...openConsole('Dang nhap Google Cloud ADC', 'gcloud', ['auth', 'application-default', 'login'], { CLOUDSDK_CONFIG: profileDir }),
         hint: 'Đăng nhập Google Cloud ADC trong cửa sổ vừa mở.',
