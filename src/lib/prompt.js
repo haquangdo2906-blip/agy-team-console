@@ -14,11 +14,18 @@ function findNick(nickCatalogOrMap, nickId) {
   return null;
 }
 
-function launchMechanismForAuthMode(authMode) {
+function launchMechanismForNick(nickOrMode) {
+  const isObj = Boolean(nickOrMode && typeof nickOrMode === 'object');
+  const authMode = isObj ? nickOrMode.authMode || 'ag-default' : String(nickOrMode || 'ag-default');
   if (authMode === 'codex-default') return 'codex_cli_default';
   if (authMode === 'codex-home') return 'codex_cli_isolated';
   if (authMode === 'ag-adc') return 'agy_adc_isolated';
-  if (authMode === 'ag-profile') return 'ag_isolated_instance';
+  if (authMode === 'ag-profile') {
+    if (isObj && (nickOrMode.isCurrent === true || (nickOrMode.canSwitchAndPin && !nickOrMode.loggedIn))) {
+      return 'swarm_worker';
+    }
+    return 'ag_isolated_instance';
+  }
   return 'swarm_worker';
 }
 
@@ -34,29 +41,23 @@ function formatNickLabelWithEmail(nick) {
 
 function buildNickExecLine(agent, nick) {
   const mode = nick.authMode || 'ag-default';
-  const mech = launchMechanismForAuthMode(mode);
+  const mech = launchMechanismForNick(nick);
   const display = formatNickLabelWithEmail(nick);
-  if (mode === 'byom-chatgpt') {
-    return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`byom-chatgpt\`): sau khi Pre-flight xác nhận chỉ-đọc rằng \`byomAccountId: "${nick.byomAccountId || nick.id}"\` đang \`active: true\` trong \`agy-byom chatgpt status --json\` (KHÔNG tự chạy \`agy-byom chatgpt use\`), gọi \`swarm add\` worker \`@${agent.name}\` pin \`model: "${agent.model}"\`.`;
-  }
-  if (mode === 'codex-default') {
+  if (mech === 'codex_cli_default') {
     const emailHint = nick.email ? ` · tài khoản \`${nick.email}\`` : '';
-    return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`codex-default\`): KHÔNG gọi \`swarm add\` bằng model của phiên chính; chạy \`codex exec -m "${agent.model}"\` (dùng phiên Codex CLI #1 mặc định \`~/.codex\`${emailHint}) trên worktree/nhánh riêng \`feat/${agent.name}\`.`;
+    return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`codex-default\`): KHÔNG gọi \`swarm add\` bằng model của phiên chính; chạy \`codex exec -m "${agent.model}"\` (dùng phiên GPT · Codex mặc định \`~/.codex\`${emailHint}) trên worktree/nhánh riêng \`feat/${agent.name}\`.`;
   }
-  if (mode === 'codex-home') {
+  if (mech === 'codex_cli_isolated') {
     const emailHint = nick.email ? ` · tài khoản \`${nick.email}\`` : '';
     return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`codex-home\`): KHÔNG gọi \`swarm add\` bằng model của phiên chính; chạy \`codex exec -m "${agent.model}"\` với biến môi trường cô lập \`CODEX_HOME="${nick.profileDir || ''}"\`${emailHint} trên worktree/nhánh riêng \`feat/${agent.name}\`.`;
   }
-  if (mode === 'ag-adc') {
+  if (mech === 'agy_adc_isolated') {
     return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`ag-adc\`): KHÔNG gọi \`swarm add\` bằng phiên OAuth chính; chạy \`agy -p\` với biến môi trường cô lập \`CLOUDSDK_CONFIG="${nick.profileDir || ''}"\`, \`AGY_ADC_AUTH="true"\`, \`GOOGLE_CLOUD_QUOTA_PROJECT="${nick.gcpProject || ''}"\` và \`--model "${agent.model}"\` trên worktree/nhánh riêng \`feat/${agent.name}\`.`;
   }
-  if (mode === 'ag-profile') {
+  if (mech === 'ag_isolated_instance') {
     return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`ag-profile\`): phần việc của cửa sổ Antigravity độc lập "${display}" (\`--user-data-dir "${nick.profileDir || ''}"\`) pin \`model: "${agent.model}"\` trên nhánh \`feat/${agent.name}\` (chạy song song ở cửa sổ Antigravity #2 rồi ghép nhánh vào \`integration\`, KHÔNG tự ý chuyển sang phiên OAuth của Acc #1).`;
   }
-  if (mode === 'byom-api') {
-    return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`byom-api\`): gọi \`swarm add\` worker \`@${agent.name}\` pin \`model: "${agent.model}"\` (route model riêng trên \`agy-byom\`).`;
-  }
-  const agEmailHint = nick.email ? ` (phiên Gmail hiện tại: \`${nick.email}\`)` : '';
+  const agEmailHint = nick.email ? ` (phiên tài khoản kích hoạt: \`${nick.email}\`)` : '';
   return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`${mode}\`): gọi \`swarm add\` worker \`@${agent.name}\` pin \`model: "${agent.model}"\`${agEmailHint}.`;
 }
 
@@ -71,11 +72,10 @@ function buildExecutionManifest(task, resolvedPairs) {
         name: a.name,
         nickId: (nick && nick.id) || a.nickId || null,
         ...(nick && nick.email ? { email: nick.email } : {}),
+        provider: (nick && nick.provider) || null,
         authMode,
-        launchMechanism: launchMechanismForAuthMode(authMode),
+        launchMechanism: nick ? launchMechanismForNick(nick) : launchMechanismForNick(authMode),
         profileDir: (nick && nick.profileDir) || null,
-        byomAccountId: (nick && nick.byomAccountId) || null,
-        byomProviderId: (nick && nick.byomProviderId) || null,
         gcpProject: (nick && nick.gcpProject) || null,
         model: a.model,
         branch: `feat/${a.name}`,
@@ -101,7 +101,7 @@ function buildTaskPrompt(task, modelsPath, nickCatalogOrMap = null) {
   resolvedPairs.forEach(({ agent: a, nick }) => {
     const missionText = a.mission || task.goal || 'Thực hiện phần việc được phân công';
     if (nick) {
-      const mech = launchMechanismForAuthMode(nick.authMode);
+      const mech = launchMechanismForNick(nick);
       lines.push(`- @${a.name} · [Nick: ${formatNickLabelWithEmail(nick)} (\`${nick.id}\`, ${nick.authMode}, ${mech})] · \`${a.model}\` — ${missionText}`);
     } else {
       lines.push(`- @${a.name} · \`${a.model}\` — ${missionText}`);
@@ -127,10 +127,9 @@ function buildTaskPrompt(task, modelsPath, nickCatalogOrMap = null) {
     'Kiểm tra Pre-flight bắt buộc (chỉ đọc, thực hiện TRƯỚC khi tạo worktree hoặc khởi chạy worker):',
     `- Xác minh thư mục project \`${task.project || ''}\` tồn tại thực tế và là thư mục hợp lệ.`,
     '- Đối chiếu từng agent trong `AGY_EXECUTION_MANIFEST`:',
-    '  - `ag-default` / `byom-api` (`launchMechanism: "swarm_worker"`): kiểm tra model khả dụng trong `swarm models` và phiên đăng nhập hợp lệ.',
-    '  - `byom-chatgpt` (`launchMechanism: "swarm_worker"`): kiểm tra chỉ-đọc `agy-byom chatgpt status --json` xác nhận đúng `byomAccountId` đang `status === "connected"` và `active === true`. Nếu chưa active, DỪNG NGAY LẬP TỨC (không tự đổi tài khoản pool) và báo người dùng bấm **Giao việc** hoặc **Kích hoạt** trong AGY Team Console.',
-    '  - `codex-default` (`launchMechanism: "codex_cli_default"`): kiểm tra chỉ-đọc `codex login status` trên phiên `~/.codex` mặc định xác nhận đã đăng nhập.',
-    '  - `codex-home` (`launchMechanism: "codex_cli_isolated"`): kiểm tra chỉ-đọc `codex login status` với `CODEX_HOME="<profileDir>"` xác nhận đã đăng nhập.',
+    '  - `ag-default` hoặc nick Antigravity được kích hoạt qua Cockpit Tools (`launchMechanism: "swarm_worker"`): kiểm tra model khả dụng trong `swarm models` và đúng phiên đăng nhập hợp lệ.',
+    '  - `codex-default` (`launchMechanism: "codex_cli_default"`, `provider: "gpt"`): kiểm tra chỉ-đọc `codex login status` trên phiên `~/.codex` mặc định xác nhận đã đăng nhập.',
+    '  - `codex-home` (`launchMechanism: "codex_cli_isolated"`, `provider: "gpt"`): kiểm tra chỉ-đọc `codex login status` với `CODEX_HOME="<profileDir>"` xác nhận đã đăng nhập.',
     '  - `ag-adc` (`launchMechanism: "agy_adc_isolated"`): xác nhận có `application_default_credentials.json` trong `profileDir` và đúng `gcpProject`.',
     '  - `ag-profile` (`launchMechanism: "ag_isolated_instance"`): phần việc thuộc cửa sổ Antigravity #2 độc lập — giữ nguyên nhánh `feat/<tên agent>` cho cửa sổ Antigravity #2 thực thi song song.',
     '- Nếu thư mục project không hợp lệ, hoặc BẤT KỲ nick/model nào lệch trạng thái đăng nhập/active hay hết lượt: DỪNG NGAY LẬP TỨC, tuyệt đối không đổi sang nick/model khác và báo lỗi rõ ràng trong chat này.',
@@ -155,6 +154,7 @@ function buildSingleAgWindowPrompt(task, modelsPath, nick, pairs) {
       id: 'ag-default',
       label: (nick && nick.label) || identity,
       email: (nick && nick.email) || null,
+      provider: 'antigravity',
       authMode: 'ag-default',
       profileDir: (nick && nick.profileDir) || null,
     },
@@ -173,7 +173,7 @@ function buildSecondaryAgPrompt(task, modelsPath, nickCatalogOrMap = null, targe
   const agents = Array.isArray(task && task.agents) ? task.agents : [];
   let slot2Pairs = agents
     .map((a) => ({ agent: a, nick: a && a.nickId ? findNick(nickCatalogOrMap, a.nickId) : null }))
-    .filter((p) => Boolean(p.nick && p.nick.authMode === 'ag-profile'));
+    .filter((p) => Boolean(p.nick && launchMechanismForNick(p.nick) === 'ag_isolated_instance'));
   if (targetNickId != null && String(targetNickId).trim() !== '') {
     const cleanTarget = String(targetNickId).trim();
     slot2Pairs = slot2Pairs.filter((p) => p.nick.id === cleanTarget);
@@ -217,4 +217,9 @@ function buildRefreshModelsPrompt(modelsPath) {
   ].join('\n');
 }
 
-module.exports = { buildTaskPrompt, buildSecondaryAgPrompt, buildRefreshModelsPrompt };
+module.exports = {
+  launchMechanismForNick,
+  buildTaskPrompt,
+  buildSecondaryAgPrompt,
+  buildRefreshModelsPrompt,
+};

@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFile, spawn } = require('node:child_process');
 const store = require('./store');
+const cockpit = require('./cockpit');
 
 const HOME = os.homedir();
 const LOCALAPPDATA = process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local');
@@ -31,7 +32,6 @@ const PATHS = {
   agyCliSettings: path.join(HOME, '.gemini', 'antigravity-cli', 'settings.json'),
   agyOauthToken: path.join(HOME, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
   nick2Root: findSecondaryUserRoot(),
-  agyByom: path.join(LOCALAPPDATA, 'agy-byom', 'bin', 'agy-byom.exe'),
   mcpConfig: path.join(HOME, '.gemini', 'config', 'mcp_config.json'),
   mcpSchemaDir: path.join(HOME, '.gemini', 'antigravity', 'mcp', 'codex'),
   codexBinRoot: path.join(LOCALAPPDATA, 'OpenAI', 'Codex', 'bin'),
@@ -47,7 +47,7 @@ function redactSecrets(text) {
   out = out.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1••••');
   out = out.replace(/(GH_TOKEN=)\S+/g, '$1••••');
   out = out.replace(/(password\s*[:=]\s*)\S+/gi, '$1••••');
-  out = out.replace(/((?:api[_-]?key|access[_-]?token|refresh[_-]?token|oauth[_-]?token|client[_-]?secret)\s*[:=]\s*)\S+/gi, '$1••••');
+  out = out.replace(/((?:api[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|oauth[_-]?token|client[_-]?secret)\s*[:=]\s*)\S+/gi, '$1••••');
   out = out.replace(/(key=)[^\s&#"']+/gi, '$1••••');
   return out;
 }
@@ -132,47 +132,6 @@ async function getAgyQuota(extraEnv = null, timeoutMs = 20000) {
   return parseAgyUsage(json);
 }
 
-function byomFallback(modelsFilePath) {
-  const byId = new Map();
-  if (modelsFilePath && fs.existsSync(modelsFilePath)) {
-    try {
-      for (const m of JSON.parse(fs.readFileSync(modelsFilePath, 'utf8')).models || []) {
-        if (m && String(m.id).startsWith('byom/')) {
-          byId.set(m.id, {
-            id: m.id,
-            displayName: m.displayName || m.id,
-            quotaRemaining: null,
-            quotaResets: null,
-            weeklyRemaining: null,
-            weeklyResets: null,
-          });
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-  if (fs.existsSync(PATHS.agyCliSettings)) {
-    try {
-      const cfg = JSON.parse(fs.readFileSync(PATHS.agyCliSettings, 'utf8'));
-      const custom = (cfg.customModelsConfig && cfg.customModelsConfig.customModels) || [];
-      for (const cm of custom) {
-        const slug = String(cm.modelName || '').split('/').pop();
-        if (!slug) continue;
-        for (const [eff, label] of [['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'Extra']]) {
-          const id = `byom/${slug}-${eff}`;
-          if (!byId.has(id)) {
-            byId.set(id, { id, displayName: `${cm.label || slug} (${label})`, quotaRemaining: null, quotaResets: null, weeklyRemaining: null, weeklyResets: null });
-          }
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-  return [...byId.values()];
-}
-
 function pickQuotaBuckets(quota, re) {
   const g = quota && quota.ok && Array.isArray(quota.groups) ? quota.groups.find((x) => re.test(x.name)) : null;
   if (!g) return null;
@@ -182,27 +141,26 @@ function pickQuotaBuckets(quota, re) {
 }
 
 /**
- * Live snapshot without asking an agent: `agy models` (ids) + `agy -p /usage` (local slash command, 0 tokens)
- * for Antigravity quota, keeping the 5h and weekly buckets. byom/* models route through agy-byom
- * (ChatGPT pool / API keys), which /usage does not cover, so their quota stays unknown (null).
+ * Live snapshot directly from native `agy models` + `agy -p /usage` (never routes through 127.0.0.1:24180 or BYOM).
  */
 async function refreshModelsLive(modelsFilePath) {
   const exe = resolveExe(PATHS.agy, 'agy');
-  const [gw, quota] = await Promise.all([getByomGateway(), getAgyQuota()]);
-  const endpoint = process.env.CLOUD_CODE_URL || (gw && gw.ok && gw.endpointBase ? gw.endpointBase : 'http://127.0.0.1:24180');
-  let modelsRes = await run(exe, ['models'], 20000, endpoint ? { CLOUD_CODE_URL: endpoint, GOOGLE_GEMINI_BASE_URL: endpoint } : null);
-  if (!modelsRes.ok && !process.env.CLOUD_CODE_URL) modelsRes = await run(exe, ['models'], 20000);
-  if (!modelsRes.ok) throw new Error(redactSecrets(modelsRes.error || modelsRes.stderr.trim() || 'agy models thất bại'));
+  const customEndpoint = process.env.CLOUD_CODE_URL ? String(process.env.CLOUD_CODE_URL).trim() : '';
+  const extraEnv = customEndpoint ? { CLOUD_CODE_URL: customEndpoint, GOOGLE_GEMINI_BASE_URL: customEndpoint } : null;
+  const [modelsRes, quota] = await Promise.all([run(exe, ['models'], 20000, extraEnv), getAgyQuota()]);
+  if (!modelsRes.ok) {
+    throw new Error(redactSecrets(modelsRes.error || modelsRes.stderr.trim() || 'agy models thất bại'));
+  }
   const gem = pickQuotaBuckets(quota, /gemini/i);
   const third = pickQuotaBuckets(quota, /claude|gpt/i);
-  const models = [];
+  const rawModels = [];
   for (const line of modelsRes.stdout.split(/\r?\n/)) {
     const parts = line.split('\t');
     if (parts.length < 2) continue;
     const id = parts[0].trim();
     if (!id || id.startsWith('Fetching')) continue;
-    const q = id.startsWith('byom/') ? null : /claude|opus|sonnet/i.test(id) ? third : /gemini/i.test(id) ? gem : null;
-    models.push({
+    const q = /claude|opus|sonnet/i.test(id) ? third : /gemini|orchestrator/i.test(id) ? gem : null;
+    rawModels.push({
       id,
       displayName: parts[1].trim(),
       quotaRemaining: q && q.b5 ? q.b5.pct : null,
@@ -211,12 +169,8 @@ async function refreshModelsLive(modelsFilePath) {
       weeklyResets: q && q.bw ? q.bw.resetTime : null,
     });
   }
+  const models = store.sanitizeModelsList(rawModels);
   const payload = { capturedAt: new Date().toISOString(), source: 'agy models + agy -p /usage', models, quota };
-  if (!models.some((m) => m.id.startsWith('byom/'))) {
-    const fallback = byomFallback(modelsFilePath);
-    models.push(...fallback);
-    if (fallback.length) payload.source += ' (+byom fallback)';
-  }
   if (modelsFilePath) {
     store.writeJson(modelsFilePath, payload);
   }
@@ -224,7 +178,7 @@ async function refreshModelsLive(modelsFilePath) {
 }
 
 function parseByomAccounts(json) {
-  if (!json || typeof json !== 'object') return { ok: false, error: 'Không đọc được JSON từ agy-byom' };
+  if (!json || typeof json !== 'object') return { ok: false, error: 'Không đọc được dữ liệu tài khoản' };
   const accounts = Array.isArray(json.accounts) ? json.accounts : [];
   const rawPool = json.pool && typeof json.pool === 'object' ? json.pool : null;
   return {
@@ -251,35 +205,19 @@ function parseByomAccounts(json) {
 }
 
 async function getByomAccounts() {
-  const exe = resolveExe(PATHS.agyByom, 'agy-byom');
-  const r = await run(exe, ['chatgpt', 'status', '--json']);
-  const json = tryParseJson(r.stdout);
-  if (!json) return { ok: false, error: redactSecrets(r.error || r.stderr.trim() || 'agy-byom không trả JSON') };
-  return parseByomAccounts(json);
+  return { ok: true, accounts: [], pool: null };
 }
 
 async function getByomGateway() {
-  const exe = resolveExe(PATHS.agyByom, 'agy-byom');
-  const r = await run(exe, ['status']);
-  const json = tryParseJson(r.stdout);
-  if (!json) {
-    return {
-      ok: false,
-      error: redactSecrets(r.error || 'agy-byom status không trả JSON'),
-      raw: redactSecrets((r.stdout || r.stderr).slice(0, 800)),
-    };
-  }
-  const ag = json.antigravity && typeof json.antigravity === 'object' ? json.antigravity : {};
-  const gwSource = json.gateway || json.server;
   return {
-    ok: true,
-    inSync: typeof ag.inSync === 'boolean' ? ag.inSync : null,
-    endpointBase: typeof ag.endpointBase === 'string' && ag.endpointBase ? redactSecrets(ag.endpointBase) : null,
-    gateway: gwSource ? { ok: Boolean(gwSource.ok ?? true) } : null,
-    ideInSync: ag.ide ? Boolean(ag.ide.installed && ag.ide.inSync) : false,
-    agentHook: ag.desktopHook ? Boolean(ag.desktopHook.installed) : false,
-    cliInSync: Boolean(ag.settingsExists && ag.inSync),
-    syncedCount: Array.isArray(ag.syncedKeys) ? ag.syncedKeys.length : 0,
+    ok: false,
+    inSync: false,
+    endpointBase: null,
+    gateway: null,
+    ideInSync: false,
+    agentHook: false,
+    cliInSync: false,
+    syncedCount: 0,
   };
 }
 
@@ -504,41 +442,100 @@ function codexDesktopInstalled() {
 /** Sign-in state per surface (IDE / Agent app / CLI) for each provider. */
 function buildSurfaces(opts = {}) {
   const { agy, byomAccounts, byomGateway, codex, gh, ideSignedIn, agentSignedIn } = opts;
-  const gptConnected = Boolean(byomAccounts && byomAccounts.ok && byomAccounts.accounts.some((a) => a.status === 'connected'));
+  const legacyByomConnected = Boolean(byomAccounts && byomAccounts.ok && Array.isArray(byomAccounts.accounts) && byomAccounts.accounts.some((a) => a.status === 'connected'));
+  const codexLogged = Boolean(codex && codex.loggedIn);
   const ide = ideSignedIn !== undefined ? Boolean(ideSignedIn) : fs.existsSync(vscdbPath('Antigravity IDE'));
   const agent = agentSignedIn !== undefined ? Boolean(agentSignedIn) : fs.existsSync(vscdbPath('Antigravity'));
   const cli = Boolean(agy && agy.nick1Logged);
   const g = byomGateway || {};
+  const codexIde = codexLogged && codexIdeExtension();
+  const codexAgent = codexLogged && codexDesktopInstalled();
   return {
     antigravity: { ide, agent, cli },
     claude: { ide, agent, cli },
-    chatgpt: { ide: gptConnected && Boolean(g.ideInSync), agent: gptConnected && Boolean(g.agentHook), cli: gptConnected && Boolean(g.cliInSync), connected: gptConnected },
-    codex: { ide: Boolean(codex && codex.loggedIn) && codexIdeExtension(), agent: Boolean(codex && codex.loggedIn) && codexDesktopInstalled(), cli: Boolean(codex && codex.loggedIn), ideInstalled: codexIdeExtension(), agentInstalled: codexDesktopInstalled() },
+    gpt: { ide: codexIde, agent: codexAgent, cli: codexLogged, connected: codexLogged, ideInstalled: codexIdeExtension(), agentInstalled: codexDesktopInstalled() },
+    chatgpt: {
+      ide: legacyByomConnected ? Boolean(g.ideInSync) : codexIde,
+      agent: legacyByomConnected ? Boolean(g.agentHook) : codexAgent,
+      cli: legacyByomConnected ? Boolean(g.cliInSync) : codexLogged,
+      connected: legacyByomConnected || codexLogged,
+    },
+    codex: { ide: codexIde, agent: codexAgent, cli: codexLogged, ideInstalled: codexIdeExtension(), agentInstalled: codexDesktopInstalled() },
     github: { ide: Boolean(gh && gh.gitCredential), agent: Boolean(gh && gh.loggedIn), cli: Boolean(gh && gh.loggedIn) },
   };
 }
 
-/* ---------- multi-nick catalog ---------- */
+/* ---------- multi-nick catalog & tier-accurate model sets ---------- */
 
-const DEFAULT_CODEX_MODELS = [
-  { id: 'gpt-6.2-sol', displayName: 'GPT-6.2-Sol' },
-  { id: 'gpt-6.2-astra', displayName: 'GPT-6.2-Astra' },
-  { id: 'gpt-6.1-terra', displayName: 'GPT-6.1 Terra' },
-  { id: 'gpt-6.1-sol', displayName: 'GPT-6.1-Sol' },
-  { id: 'gpt-6-sol', displayName: 'GPT-6-Sol' },
+const GPT_CODEX_MODELS_BY_TIER = {
+  PRO: [
+    { id: 'gpt-5.4', displayName: 'GPT-5.4', provider: 'gpt' },
+    { id: 'gpt-5.4-pro', displayName: 'GPT-5.4 Pro', provider: 'gpt' },
+    { id: 'gpt-5.3-codex', displayName: 'GPT-5.3 Codex', provider: 'gpt' },
+    { id: 'gpt-5.2-codex', displayName: 'GPT-5.2 Codex', provider: 'gpt' },
+    { id: 'o3-pro', displayName: 'o3-pro', provider: 'gpt' },
+    { id: 'codex-mini-latest', displayName: 'Codex Mini (Latest)', provider: 'gpt' },
+  ],
+  PLUS: [
+    { id: 'gpt-5.3-codex', displayName: 'GPT-5.3 Codex', provider: 'gpt' },
+    { id: 'gpt-5.2-codex', displayName: 'GPT-5.2 Codex', provider: 'gpt' },
+    { id: 'gpt-5.2', displayName: 'GPT-5.2', provider: 'gpt' },
+    { id: 'codex-mini-latest', displayName: 'Codex Mini (Latest)', provider: 'gpt' },
+  ],
+  FREE: [
+    { id: 'codex-mini-latest', displayName: 'Codex Mini (Latest)', provider: 'gpt' },
+  ],
+};
+
+const AG_ULTRA_MODELS = [
+  { id: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)', provider: 'gemini' },
+  { id: 'gemini-4-neon-xhigh', displayName: 'Gemini 4 Neon (XHigh)', provider: 'gemini' },
+  { id: 'gemini-4-neon-medium', displayName: 'Gemini 4 Neon (Medium)', provider: 'gemini' },
+  { id: 'gemini-4-neon-low', displayName: 'Gemini 4 Neon (Low)', provider: 'gemini' },
+  { id: 'gemini-4-carbon-high', displayName: 'Gemini 4 Carbon (High)', provider: 'gemini' },
+  { id: 'gemini-4-carbon-medium', displayName: 'Gemini 4 Carbon (Medium)', provider: 'gemini' },
+  { id: 'gemini-4-carbon-low', displayName: 'Gemini 4 Carbon (Low)', provider: 'gemini' },
+  { id: 'gemini-4-hydrogen-high', displayName: 'Gemini 4 Hydrogen (High)', provider: 'gemini' },
+  { id: 'gemini-4-hydrogen-xhigh', displayName: 'Gemini 4 Hydrogen (XHigh)', provider: 'gemini' },
+  { id: 'gemini-4-hydrogen-medium', displayName: 'Gemini 4 Hydrogen (Medium)', provider: 'gemini' },
+  { id: 'gemini-4-hydrogen-low', displayName: 'Gemini 4 Hydrogen (Low)', provider: 'gemini' },
+  { id: 'gemini-3-flash', displayName: 'Gemini 3 Flash', provider: 'gemini' },
+  { id: 'gemini-pro-orchestrator-neon', displayName: 'Orchestrator (Neon)', provider: 'gemini' },
+  { id: 'gemini-pro-orchestrator', displayName: 'Orchestrator (Carbon)', provider: 'gemini' },
+  { id: 'gemini-pro-orchestrator-argon', displayName: 'Orchestrator (Argon)', provider: 'gemini' },
+  { id: 'claude-opus-5-5-high', displayName: 'Claude Opus 5.5 (High)', provider: 'claude' },
+  { id: 'claude-opus-5-5-medium', displayName: 'Claude Opus 5.5 (Medium)', provider: 'claude' },
+  { id: 'claude-opus-5-5-low', displayName: 'Claude Opus 5.5 (Low)', provider: 'claude' },
+  { id: 'claude-sonnet-5-5-high', displayName: 'Claude Sonnet 5.5 (High)', provider: 'claude' },
+  { id: 'claude-sonnet-5-5-medium', displayName: 'Claude Sonnet 5.5 (Medium)', provider: 'claude' },
+  { id: 'claude-sonnet-5-5-low', displayName: 'Claude Sonnet 5.5 (Low)', provider: 'claude' },
+];
+
+const AG_PRO_MODELS = [
+  { id: 'gemini-4-carbon-high', displayName: 'Gemini 4 Carbon (High)', provider: 'gemini' },
+  { id: 'gemini-4-carbon-medium', displayName: 'Gemini 4 Carbon (Medium)', provider: 'gemini' },
+  { id: 'gemini-4-carbon-low', displayName: 'Gemini 4 Carbon (Low)', provider: 'gemini' },
+  { id: 'gemini-4-hydrogen-high', displayName: 'Gemini 4 Hydrogen (High)', provider: 'gemini' },
+  { id: 'gemini-4-hydrogen-medium', displayName: 'Gemini 4 Hydrogen (Medium)', provider: 'gemini' },
+  { id: 'gemini-4-hydrogen-low', displayName: 'Gemini 4 Hydrogen (Low)', provider: 'gemini' },
+  { id: 'gemini-3-flash', displayName: 'Gemini 3 Flash', provider: 'gemini' },
+  { id: 'claude-sonnet-5-5-high', displayName: 'Claude Sonnet 5.5 (High)', provider: 'claude' },
+  { id: 'claude-sonnet-5-5-medium', displayName: 'Claude Sonnet 5.5 (Medium)', provider: 'claude' },
+  { id: 'claude-sonnet-5-5-low', displayName: 'Claude Sonnet 5.5 (Low)', provider: 'claude' },
+];
+
+const AG_FREE_MODELS = [
+  { id: 'gemini-3-flash', displayName: 'Gemini 3 Flash', provider: 'gemini' },
+  { id: 'gemini-3.1-flash-lite', displayName: 'Gemini 3.1 Flash Lite', provider: 'gemini' },
+  { id: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', provider: 'gemini' },
+  { id: 'gemini-4-hydrogen-medium', displayName: 'Gemini 4 Hydrogen (Medium)', provider: 'gemini' },
+  { id: 'gemini-4-hydrogen-low', displayName: 'Gemini 4 Hydrogen (Low)', provider: 'gemini' },
 ];
 
 const DEFAULT_AG_MODELS = [
   { id: 'gemini-4-hydrogen-high', displayName: 'Gemini 4 Hydrogen (High)', provider: 'gemini' },
   { id: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)', provider: 'gemini' },
   { id: 'gemini-4-carbon-high', displayName: 'Gemini 4 Carbon (High)', provider: 'gemini' },
-];
-
-const DEFAULT_AG_COCKPIT_MODELS = [
-  ...DEFAULT_AG_MODELS,
-  { id: 'gemini-3-flash', displayName: 'Gemini 3 Flash', provider: 'gemini' },
-  { id: 'claude-opus-5-5-high', displayName: 'Claude Opus 5.5 (High)', provider: 'claude' },
-  { id: 'claude-sonnet-5-5-high', displayName: 'Claude Sonnet 5.5 (High)', provider: 'claude' },
 ];
 
 const VERIFY_GOOGLE_URL = 'https://accounts.google.com/AccountChooser';
@@ -557,40 +554,31 @@ function cockpitNickId(prefix, accountId) {
   return `${prefix}-${hash16}`;
 }
 
-/**
- * Read non-sensitive account email from Codex `auth.json` (either top-level email field
- * or OIDC `id_token` JWT payload claim). Strictly ignores and discards tokens/keys.
- */
-function readCodexAuthEmail(authFileOrDir) {
-  if (!authFileOrDir || typeof authFileOrDir !== 'string') return null;
+function readCodexAuthMeta(authFileOrDir) {
+  if (!authFileOrDir || typeof authFileOrDir !== 'string') return { email: null, planTier: null };
   let file = authFileOrDir;
   try {
     if (fs.existsSync(file) && fs.statSync(file).isDirectory()) {
       file = path.join(file, 'auth.json');
     }
-    if (!fs.existsSync(file)) return null;
+    if (!fs.existsSync(file)) return { email: null, planTier: null };
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (!raw || typeof raw !== 'object') return null;
-    const direct =
-      (typeof raw.email === 'string' && raw.email.trim()) ||
-      (raw.user && typeof raw.user.email === 'string' && raw.user.email.trim()) ||
-      (raw.account && typeof raw.account.email === 'string' && raw.account.email.trim()) ||
-      null;
-    if (direct) return direct;
-    const idToken = raw.tokens && typeof raw.tokens.id_token === 'string' ? raw.tokens.id_token : '';
-    if (idToken) {
-      const parts = idToken.split('.');
-      if (parts.length >= 2 && parts[1]) {
-        const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
-        if (claims && typeof claims.email === 'string' && claims.email.trim()) {
-          return claims.email.trim();
-        }
-      }
-    }
-    return null;
+    const meta = cockpit.extractCodexAuthSafeMeta(raw);
+    return {
+      email: meta.email || null,
+      planTier: meta.planTier ? normalizePlanTier(meta.planTier) : null,
+    };
   } catch {
-    return null;
+    return { email: null, planTier: null };
   }
+}
+
+/**
+ * Read non-sensitive account email from Codex `auth.json` (either top-level email field
+ * or OIDC `id_token` / `access_token` JWT payload claim). Strictly ignores and discards tokens/keys.
+ */
+function readCodexAuthEmail(authFileOrDir) {
+  return readCodexAuthMeta(authFileOrDir).email;
 }
 
 let cachedDatabaseSync = undefined;
@@ -658,13 +646,11 @@ function normalizePlanTier(raw, fallback = null) {
   if (raw == null) return fallback;
   const s = String(raw).trim();
   if (!s) return fallback;
-  if (/ultra/i.test(s)) return 'ULTRA';
+  if (/g1-ultra-tier|ultra/i.test(s)) return 'ULTRA';
   if (/plus/i.test(s)) return 'PLUS';
-  if (/enterprise/i.test(s)) return 'ENTERPRISE';
-  if (/team/i.test(s)) return 'TEAM';
-  if (/pro|standard-tier/i.test(s)) return 'PRO';
-  if (/free/i.test(s)) return 'FREE';
-  if (/^api$/i.test(s)) return 'API';
+  if (/g1-pro-tier|team|business|enterprise|standard-tier|pro/i.test(s)) return 'PRO';
+  if (/free-tier|free/i.test(s)) return 'FREE';
+  if (/^api$/i.test(s)) return 'PRO';
   return s.toUpperCase();
 }
 
@@ -701,14 +687,15 @@ function readVscdbAccountMeta(vscdbFile) {
 function canonicalizeCockpitModelMetric(metric) {
   const raw = String(metric || '').trim().toLowerCase();
   if (!raw || COCKPIT_BUCKET_METRICS.has(raw)) return '';
-  if (/-tiered\b/.test(raw)) return '';
+  if (/-tiered\b|-sonar\b|-image\b/.test(raw)) return '';
   return raw
+    .replace(/-\((low|medium|high|xhigh)\)/g, '-$1')
     .replace(/\((low|medium|high|xhigh)\)/g, '$1')
     .replace(/^claude-(opus|sonnet)-(\d+)\.(\d+)/, 'claude-$1-$2-$3');
 }
 
 function buildAgQuotaGridCells({ g5Pct, g5Iso, gwPct, gwIso, c5Pct, c5Iso, cwPct, cwIso }) {
-  const claudeBlocked = Boolean(cwPct !== null && cwPct <= 0 && !c5Iso);
+  const claudeBlocked = Boolean(cwPct !== null && cwPct <= 0);
   return [
     { key: 'gemini-5h', label: 'Gemini · 5h', pct: g5Pct, resetAt: g5Iso, blockedByWeekly: false, note: null },
     { key: 'gemini-weekly', label: 'Gemini · Weekly', pct: gwPct, resetAt: gwIso, blockedByWeekly: false, note: null },
@@ -716,7 +703,7 @@ function buildAgQuotaGridCells({ g5Pct, g5Iso, gwPct, gwIso, c5Pct, c5Iso, cwPct
       key: 'claude-5h',
       label: 'Claude · 5h',
       pct: claudeBlocked ? null : c5Pct,
-      resetAt: c5Iso,
+      resetAt: claudeBlocked ? null : c5Iso,
       blockedByWeekly: claudeBlocked,
       note: claudeBlocked ? 'Đã đạt giới hạn tuần' : null,
     },
@@ -724,11 +711,33 @@ function buildAgQuotaGridCells({ g5Pct, g5Iso, gwPct, gwIso, c5Pct, c5Iso, cwPct
   ];
 }
 
+function buildGptQuotaGridCells({ shortPct, shortResetAt = null, weeklyPct, weeklyResetAt = null }) {
+  const blockedByWeekly = Boolean(weeklyPct !== null && weeklyPct <= 0);
+  return [
+    {
+      key: 'codex-5h',
+      label: 'GPT · Codex · 5h',
+      pct: shortPct,
+      resetAt: shortResetAt,
+      blockedByWeekly,
+      note: blockedByWeekly ? 'Đã đạt giới hạn tuần' : null,
+    },
+    {
+      key: 'codex-weekly',
+      label: 'GPT · Codex · Weekly',
+      pct: weeklyPct,
+      resetAt: weeklyResetAt,
+      blockedByWeekly: false,
+      note: null,
+    },
+  ];
+}
+
 function buildAgQuotaGridFromModels(nativeAgModels) {
   if (!Array.isArray(nativeAgModels) || !nativeAgModels.length) return null;
   const gemModel =
-    nativeAgModels.find((m) => /gemini/i.test(m.id) && (m.quotaPercent !== null || m.weeklyPercent !== null)) ||
-    nativeAgModels.find((m) => /gemini/i.test(m.id)) ||
+    nativeAgModels.find((m) => /gemini|orchestrator/i.test(m.id) && (m.quotaPercent !== null || m.weeklyPercent !== null)) ||
+    nativeAgModels.find((m) => /gemini|orchestrator/i.test(m.id)) ||
     null;
   const claudeModel =
     nativeAgModels.find((m) => /claude|opus|sonnet/i.test(m.id) && (m.quotaPercent !== null || m.weeklyPercent !== null)) ||
@@ -781,6 +790,7 @@ function buildDemoCockpitOverview() {
           name: 'Team Alpha',
           planTier: 'ULTRA',
           isCurrent: true,
+          disabled: false,
           readyState: 'ready',
           lastSwitchedAt: isoAgoMin(25),
           lastRefreshedAt: isoAgoMin(2),
@@ -820,6 +830,7 @@ function buildDemoCockpitOverview() {
           name: 'Team Beta',
           planTier: 'ULTRA',
           isCurrent: false,
+          disabled: false,
           readyState: 'ready',
           lastSwitchedAt: isoAgoMin(180),
           lastRefreshedAt: isoAgoMin(2),
@@ -859,6 +870,7 @@ function buildDemoCockpitOverview() {
           name: 'Verify Free',
           planTier: 'FREE',
           isCurrent: false,
+          disabled: false,
           readyState: 'needs_verification',
           lastSwitchedAt: isoAgoMin(1440),
           lastRefreshedAt: null,
@@ -874,7 +886,7 @@ function buildDemoCockpitOverview() {
         {
           accountId: 'demo-cx-plus',
           email: 'codex.plus@example.com',
-          name: 'Codex Plus',
+          name: 'GPT · Codex Plus',
           planTier: 'PLUS',
           isCurrent: true,
           readyState: 'ready',
@@ -884,10 +896,12 @@ function buildDemoCockpitOverview() {
           shortResetAt: cxShortIso,
           weeklyPct: 72,
           weeklyResetAt: cxWeeklyIso,
-          quotaGrid: [
-            { key: 'codex-5h', label: 'Codex · 5h', pct: 64, resetAt: cxShortIso, blockedByWeekly: false, note: null },
-            { key: 'codex-weekly', label: 'Codex · Weekly', pct: 72, resetAt: cxWeeklyIso, blockedByWeekly: false, note: null },
-          ],
+          quotaGrid: buildGptQuotaGridCells({
+            shortPct: 64,
+            shortResetAt: cxShortIso,
+            weeklyPct: 72,
+            weeklyResetAt: cxWeeklyIso,
+          }),
         },
       ],
     },
@@ -937,7 +951,7 @@ function readAccountSummaries(db) {
 }
 
 /**
- * Read-only Cockpit Tools SQLite reader (`~/.cockpit_tools` or `options.cockpitDir` / `AGY_COCKPIT_DIR`).
+ * Read-only Cockpit Tools SQLite + optional live WebSocket metadata reader (`~/.cockpit_tools` or `options.cockpitDir` / `AGY_COCKPIT_DIR`).
  * Never touches `secure-account-storage.key` or `accounts/*.json`.
  */
 function readCockpitOverview(options = {}) {
@@ -945,13 +959,13 @@ function readCockpitOverview(options = {}) {
   if (!hasExplicitDir && process.env.AGY_SELFTEST_DEMO_ACCOUNTS === '1') {
     return buildDemoCockpitOverview();
   }
-  const cockpitDir = hasExplicitDir
-    ? options.cockpitDir
-    : process.env.AGY_COCKPIT_DIR !== undefined
-    ? process.env.AGY_COCKPIT_DIR
-    : path.join(os.homedir(), '.cockpit_tools');
+  const cockpitDir = cockpit.resolveCockpitDir(options);
+  const liveAccountsRes =
+    options && options.liveAccounts && typeof options.liveAccounts === 'object' ? options.liveAccounts : null;
+  const liveList = liveAccountsRes && Array.isArray(liveAccountsRes.accounts) ? liveAccountsRes.accounts : [];
+  const hasLiveWs = Boolean(liveAccountsRes && liveAccountsRes.source === 'ws' && liveList.length > 0);
 
-  if (!cockpitDir || typeof cockpitDir !== 'string' || !fs.existsSync(cockpitDir)) {
+  if ((!cockpitDir || typeof cockpitDir !== 'string' || !fs.existsSync(cockpitDir)) && !hasLiveWs) {
     return {
       installed: false,
       demo: false,
@@ -961,18 +975,60 @@ function readCockpitOverview(options = {}) {
     };
   }
 
-  const agDbPath = path.join(cockpitDir, 'antigravity_accounts.sqlite');
-  const agQuotaDbPath = path.join(cockpitDir, 'platform-quota-history-v1.sqlite');
-  const cxDbPath = path.join(cockpitDir, 'codex_accounts.sqlite');
-  const cxQuotaDbPath = path.join(cockpitDir, 'codex-quota-history-v1.sqlite');
+  const agDbPath = cockpitDir ? path.join(cockpitDir, 'antigravity_accounts.sqlite') : '';
+  const agQuotaDbPath = cockpitDir ? path.join(cockpitDir, 'platform-quota-history-v1.sqlite') : '';
+  const cxDbPath = cockpitDir ? path.join(cockpitDir, 'codex_accounts.sqlite') : '';
+  const cxQuotaDbPath = cockpitDir ? path.join(cockpitDir, 'codex-quota-history-v1.sqlite') : '';
 
-  const agBase = withReadOnlySqlite(agDbPath, (db) => ({
-    currentId: readIndexCurrentId(db),
-    summaries: readAccountSummaries(db),
-  }));
+  const agBase = agDbPath
+    ? withReadOnlySqlite(agDbPath, (db) => ({
+        currentId: readIndexCurrentId(db),
+        summaries: readAccountSummaries(db),
+      }))
+    : null;
+
+  const liveById = new Map();
+  for (const la of liveList) {
+    if (la && la.id) liveById.set(String(la.id).trim(), la);
+  }
+
+  const mergedAgSummaries = [];
+  const seenAgIds = new Set();
+  for (const row of (agBase && agBase.summaries) || []) {
+    seenAgIds.add(row.accountId);
+    const live = liveById.get(row.accountId) || null;
+    mergedAgSummaries.push({
+      accountId: row.accountId,
+      email: (live && live.email) || row.email || null,
+      name: (live && live.name) || row.name || null,
+      createdAt: row.createdAt,
+      lastUsed: (live && live.last_used) ?? row.lastUsed,
+      planType: (live && live.subscription_tier) || row.planType || null,
+      disabled: Boolean(live && live.disabled),
+      liveIsCurrent: live ? Boolean(live.is_current) : null,
+    });
+  }
+  for (const la of liveList) {
+    if (!la || !la.id || seenAgIds.has(la.id)) continue;
+    seenAgIds.add(la.id);
+    mergedAgSummaries.push({
+      accountId: la.id,
+      email: la.email || null,
+      name: la.name || null,
+      createdAt: null,
+      lastUsed: la.last_used ?? null,
+      planType: la.subscription_tier || null,
+      disabled: Boolean(la.disabled),
+      liveIsCurrent: Boolean(la.is_current),
+    });
+  }
+
+  const effectiveAgCurrentId = hasLiveWs
+    ? liveAccountsRes.currentAccountId || (agBase && agBase.currentId) || null
+    : (agBase && agBase.currentId) || null;
 
   const agObsByAccount = new Map();
-  if (agBase && agBase.summaries.length > 0) {
+  if (mergedAgSummaries.length > 0 && agQuotaDbPath) {
     withReadOnlySqlite(agQuotaDbPath, (db) => {
       const cols = new Set(
         db
@@ -994,126 +1050,181 @@ function readCockpitOverview(options = {}) {
          )
          WHERE rn = 1`
       );
-      for (const s of agBase.summaries) {
+      for (const s of mergedAgSummaries) {
         const rows = stmt.all(s.accountId);
         agObsByAccount.set(s.accountId, Array.isArray(rows) ? rows : []);
       }
     });
   }
 
+  const verifiedIds =
+    options && options.verifiedAccountIds instanceof Set
+      ? options.verifiedAccountIds
+      : Array.isArray(options && options.verifiedAccountIds)
+      ? new Set(options.verifiedAccountIds)
+      : new Set();
+
   const agAccounts = [];
-  if (agBase && agBase.summaries.length > 0) {
-    for (const row of agBase.summaries) {
-      const obsRows = agObsByAccount.get(row.accountId) || [];
-      const latestByMetric = new Map();
-      const modelQuotas = new Map();
-      let maxObservedAt = null;
+  for (const row of mergedAgSummaries) {
+    const obsRows = agObsByAccount.get(row.accountId) || [];
+    const latestByMetric = new Map();
+    const modelQuotas = new Map();
+    let maxObservedAt = null;
 
-      for (const obs of obsRows) {
-        if (!obs || !obs.metric) continue;
-        const rawMetric = String(obs.metric).trim();
-        const metricKey = rawMetric.toLowerCase();
-        latestByMetric.set(metricKey, obs);
-        if (obs.observed_at != null) {
-          const tsNum = typeof obs.observed_at === 'number' ? obs.observed_at : Date.parse(String(obs.observed_at));
-          if (Number.isFinite(tsNum) && (maxObservedAt === null || tsNum > maxObservedAt)) {
-            maxObservedAt = tsNum;
-          }
-        }
-        const canonicalModelId = canonicalizeCockpitModelMetric(metricKey);
-        if (canonicalModelId) {
-          const isExactCanonical = canonicalModelId === metricKey;
-          const existing = modelQuotas.get(canonicalModelId);
-          if (!existing || isExactCanonical) {
-            modelQuotas.set(canonicalModelId, {
-              id: canonicalModelId,
-              displayName: obs.label && String(obs.label).trim() ? String(obs.label).trim() : canonicalModelId,
-              pct: parsePctValue(obs.remaining),
-              resetAt: toIsoTimestamp(obs.reset_at),
-            });
+    for (const obs of obsRows) {
+      if (!obs || !obs.metric) continue;
+      const rawMetric = String(obs.metric).trim();
+      const metricKey = rawMetric.toLowerCase();
+      latestByMetric.set(metricKey, obs);
+      let tsNum = 0;
+      if (obs.observed_at != null) {
+        const parsedTs = typeof obs.observed_at === 'number' ? obs.observed_at : Date.parse(String(obs.observed_at));
+        if (Number.isFinite(parsedTs)) {
+          tsNum = parsedTs;
+          if (maxObservedAt === null || parsedTs > maxObservedAt) {
+            maxObservedAt = parsedTs;
           }
         }
       }
-
-      const g5 = latestByMetric.get('gemini-5h') || null;
-      const gw = latestByMetric.get('gemini-weekly') || null;
-      const c5 = latestByMetric.get('3p-5h') || latestByMetric.get('claude-5h') || null;
-      const cw = latestByMetric.get('3p-weekly') || latestByMetric.get('claude-weekly') || null;
-
-      const lastSwitchedAt = toIsoTimestamp(row.lastUsed || row.createdAt);
-      const lastRefreshedAt = maxObservedAt !== null ? toIsoTimestamp(maxObservedAt) : null;
-      const isCurrent = Boolean(agBase.currentId && row.accountId === agBase.currentId);
-
-      if (!g5 && !gw) {
-        agAccounts.push({
-          accountId: row.accountId,
-          email: row.email,
-          name: row.name,
-          planTier: normalizePlanTier(row.planType, 'FREE'),
-          isCurrent,
-          readyState: 'needs_verification',
-          lastSwitchedAt,
-          lastRefreshedAt,
-          buckets: null,
-          quotaGrid: null,
-          modelQuotas: new Map(),
-        });
-      } else {
-        const g5Pct = g5 ? parsePctValue(g5.remaining) : null;
-        const g5Iso = g5 ? toIsoTimestamp(g5.reset_at) : null;
-        const gwPct = gw ? parsePctValue(gw.remaining) : null;
-        const gwIso = gw ? toIsoTimestamp(gw.reset_at) : null;
-        const c5Pct = c5 ? parsePctValue(c5.remaining) : null;
-        const c5Iso = c5 ? toIsoTimestamp(c5.reset_at) : null;
-        const cwPct = cw ? parsePctValue(cw.remaining) : null;
-        const cwIso = cw ? toIsoTimestamp(cw.reset_at) : null;
-
-        const has3pWeeklyOrWeekly = Boolean(cw || gw);
-        const planTier = row.planType ? normalizePlanTier(row.planType) : has3pWeeklyOrWeekly ? 'ULTRA' : 'PRO';
-        const claudeBlocked = Boolean(cwPct !== null && cwPct <= 0 && !c5Iso);
-        const quotaGrid = buildAgQuotaGridCells({ g5Pct, g5Iso, gwPct, gwIso, c5Pct, c5Iso, cwPct, cwIso });
-
-        const geminiHasQuota = Boolean((g5 || gw) && (g5Pct === null || g5Pct > 0) && (gwPct === null || gwPct > 0));
-        const claudeHasQuota = Boolean(!claudeBlocked && (c5 || cw) && (c5Pct === null || c5Pct > 0) && (cwPct === null || cwPct > 0));
-        const readyState = geminiHasQuota || claudeHasQuota ? 'ready' : 'exhausted';
-
-        agAccounts.push({
-          accountId: row.accountId,
-          email: row.email,
-          name: row.name,
-          planTier,
-          isCurrent,
-          readyState,
-          lastSwitchedAt,
-          lastRefreshedAt,
-          buckets: {
-            g5Pct,
-            g5Iso,
-            gwPct,
-            gwIso,
-            c5Pct: claudeBlocked ? null : c5Pct,
-            c5Iso,
-            cwPct,
-            cwIso,
-            claudeBlocked,
-          },
-          quotaGrid,
-          modelQuotas,
-        });
+      const canonicalModelId = canonicalizeCockpitModelMetric(metricKey);
+      if (canonicalModelId) {
+        const isExactCanonical = canonicalModelId === metricKey;
+        const existing = modelQuotas.get(canonicalModelId);
+        if (
+          !existing ||
+          tsNum > existing.observedAt ||
+          (tsNum === existing.observedAt && isExactCanonical)
+        ) {
+          modelQuotas.set(canonicalModelId, {
+            id: canonicalModelId,
+            displayName: obs.label && String(obs.label).trim() ? String(obs.label).trim() : canonicalModelId,
+            pct: parsePctValue(obs.remaining),
+            resetAt: toIsoTimestamp(obs.reset_at),
+            observedAt: tsNum,
+          });
+        }
       }
+    }
+
+    const g5 = latestByMetric.get('gemini-5h') || null;
+    const gw = latestByMetric.get('gemini-weekly') || null;
+    const c5 = latestByMetric.get('3p-5h') || latestByMetric.get('claude-5h') || null;
+    const cw = latestByMetric.get('3p-weekly') || latestByMetric.get('claude-weekly') || null;
+
+    const lastSwitchedAt = toIsoTimestamp(row.lastUsed || row.createdAt);
+    const lastRefreshedAt = maxObservedAt !== null ? toIsoTimestamp(maxObservedAt) : null;
+    const isCurrent =
+      row.liveIsCurrent !== null
+        ? row.liveIsCurrent
+        : Boolean(effectiveAgCurrentId && row.accountId === effectiveAgCurrentId);
+
+    if (row.disabled) {
+      agAccounts.push({
+        accountId: row.accountId,
+        email: row.email,
+        name: row.name,
+        planTier: normalizePlanTier(row.planType, 'FREE'),
+        isCurrent: false,
+        disabled: true,
+        readyState: 'offline',
+        lastSwitchedAt,
+        lastRefreshedAt,
+        buckets: null,
+        quotaGrid: null,
+        modelQuotas: new Map(),
+      });
+    } else if (!g5 && !gw && !verifiedIds.has(row.accountId)) {
+      agAccounts.push({
+        accountId: row.accountId,
+        email: row.email,
+        name: row.name,
+        planTier: normalizePlanTier(row.planType, 'FREE'),
+        isCurrent,
+        disabled: false,
+        readyState: 'needs_verification',
+        lastSwitchedAt,
+        lastRefreshedAt,
+        buckets: null,
+        quotaGrid: null,
+        modelQuotas: new Map(),
+      });
+    } else {
+      const g5Pct = g5 ? parsePctValue(g5.remaining) : null;
+      const g5Iso = g5 ? toIsoTimestamp(g5.reset_at) : null;
+      const gwPct = gw ? parsePctValue(gw.remaining) : null;
+      const gwIso = gw ? toIsoTimestamp(gw.reset_at) : null;
+      const c5Pct = c5 ? parsePctValue(c5.remaining) : null;
+      const c5Iso = c5 ? toIsoTimestamp(c5.reset_at) : null;
+      const cwPct = cw ? parsePctValue(cw.remaining) : null;
+      const cwIso = cw ? toIsoTimestamp(cw.reset_at) : null;
+
+      const has3pWeeklyOrWeekly = Boolean(cw || gw);
+      const planTier = row.planType ? normalizePlanTier(row.planType) : has3pWeeklyOrWeekly ? 'ULTRA' : 'PRO';
+      const claudeBlocked = Boolean(cwPct !== null && cwPct <= 0);
+      const quotaGrid = buildAgQuotaGridCells({ g5Pct, g5Iso, gwPct, gwIso, c5Pct, c5Iso, cwPct, cwIso });
+
+      const geminiHasQuota = Boolean((g5 || gw || verifiedIds.has(row.accountId)) && (g5Pct === null || g5Pct > 0) && (gwPct === null || gwPct > 0));
+      const claudeHasQuota = Boolean(
+        planTier !== 'FREE' &&
+          !claudeBlocked &&
+          (c5 || cw) &&
+          (c5Pct === null || c5Pct > 0) &&
+          (cwPct === null || cwPct > 0)
+      );
+      const readyState = geminiHasQuota || claudeHasQuota ? 'ready' : 'exhausted';
+
+      agAccounts.push({
+        accountId: row.accountId,
+        email: row.email,
+        name: row.name,
+        planTier,
+        isCurrent,
+        disabled: false,
+        readyState,
+        lastSwitchedAt,
+        lastRefreshedAt,
+        buckets: {
+          g5Pct,
+          g5Iso,
+          gwPct,
+          gwIso,
+          c5Pct: claudeBlocked ? null : c5Pct,
+          c5Iso: claudeBlocked ? null : c5Iso,
+          cwPct,
+          cwIso,
+          claudeBlocked,
+        },
+        quotaGrid,
+        modelQuotas,
+      });
     }
   }
 
-  const cxBase = withReadOnlySqlite(cxDbPath, (db) => ({
-    currentId: readIndexCurrentId(db),
-    summaries: readAccountSummaries(db),
-  }));
+  const cxBase = cxDbPath
+    ? withReadOnlySqlite(cxDbPath, (db) => ({
+        currentId: readIndexCurrentId(db),
+        summaries: readAccountSummaries(db),
+      }))
+    : null;
 
   const cxSampleByAccount = new Map();
-  if (cxBase && cxBase.summaries.length > 0) {
+  if (cxBase && cxBase.summaries.length > 0 && cxQuotaDbPath) {
     withReadOnlySqlite(cxQuotaDbPath, (db) => {
+      const cols = new Set(
+        db
+          .prepare('PRAGMA table_info(quota_samples)')
+          .all()
+          .map((c) => c && c.name)
+      );
+      if (!cols.has('account_id')) return;
+      const selShortReset = cols.has('short_reset_at') ? 'short_reset_at' : 'NULL AS short_reset_at';
+      const selWeeklyReset = cols.has('weekly_reset_at') ? 'weekly_reset_at' : 'NULL AS weekly_reset_at';
       const stmt = db.prepare(
-        'SELECT short_remaining, weekly_remaining, observed_at FROM quota_samples WHERE account_id = ? ORDER BY observed_at DESC LIMIT 1'
+        `SELECT short_remaining, weekly_remaining, observed_at, ${selShortReset}, ${selWeeklyReset}
+         FROM quota_samples
+         WHERE account_id = ?
+         ORDER BY observed_at DESC
+         LIMIT 1`
       );
       for (const s of cxBase.summaries) {
         const sample = stmt.get(s.accountId);
@@ -1128,19 +1239,18 @@ function readCockpitOverview(options = {}) {
       const sample = cxSampleByAccount.get(row.accountId) || null;
       const shortPct = sample ? parsePctValue(sample.short_remaining) : null;
       const weeklyPct = sample ? parsePctValue(sample.weekly_remaining) : null;
+      const shortResetAt = sample ? toIsoTimestamp(sample.short_reset_at) : null;
+      const weeklyResetAt = sample ? toIsoTimestamp(sample.weekly_reset_at) : null;
       const lastSwitchedAt = toIsoTimestamp(row.lastUsed || row.createdAt);
       const lastRefreshedAt = sample ? toIsoTimestamp(sample.observed_at) : null;
       const isCurrent = Boolean(cxBase.currentId && row.accountId === cxBase.currentId);
       const planTier = normalizePlanTier(row.planType, 'PLUS');
       const hasGrid = shortPct !== null || weeklyPct !== null;
-      const quotaGrid = hasGrid
-        ? [
-            { key: 'codex-5h', label: 'Codex · 5h', pct: shortPct, resetAt: null, blockedByWeekly: false, note: null },
-            { key: 'codex-weekly', label: 'Codex · Weekly', pct: weeklyPct, resetAt: null, blockedByWeekly: false, note: null },
-          ]
-        : null;
-      const readyState =
-        hasGrid && (shortPct !== null && shortPct <= 0 || weeklyPct !== null && weeklyPct <= 0) ? 'exhausted' : 'ready';
+      const quotaGrid = hasGrid ? buildGptQuotaGridCells({ shortPct, shortResetAt, weeklyPct, weeklyResetAt }) : null;
+      const isExhausted = Boolean(
+        hasGrid && ((shortPct !== null && shortPct <= 0) || (weeklyPct !== null && weeklyPct <= 0))
+      );
+      const readyState = isExhausted ? 'exhausted' : 'ready';
 
       cxAccounts.push({
         accountId: row.accountId,
@@ -1152,21 +1262,27 @@ function readCockpitOverview(options = {}) {
         lastSwitchedAt,
         lastRefreshedAt,
         shortPct,
-        shortResetAt: null,
+        shortResetAt,
         weeklyPct,
-        weeklyResetAt: null,
+        weeklyResetAt,
         quotaGrid,
       });
     }
   }
 
-  const installed = Boolean((agBase && agBase.summaries.length > 0) || (cxBase && cxBase.summaries.length > 0) || fs.existsSync(agDbPath) || fs.existsSync(cxDbPath));
+  const installed = Boolean(
+    hasLiveWs ||
+      mergedAgSummaries.length > 0 ||
+      (cxBase && cxBase.summaries.length > 0) ||
+      (agDbPath && fs.existsSync(agDbPath)) ||
+      (cxDbPath && fs.existsSync(cxDbPath))
+  );
   return {
     installed,
     demo: false,
     cockpitDir,
     antigravity: {
-      currentId: (agBase && agBase.currentId) || null,
+      currentId: effectiveAgCurrentId,
       accounts: agAccounts,
     },
     codex: {
@@ -1176,39 +1292,108 @@ function readCockpitOverview(options = {}) {
   };
 }
 
+function isFreeTierAllowedAgModelId(idLower) {
+  if (!idLower) return false;
+  if (/claude|opus|sonnet|gemini-4-neon|gemini-4-carbon|orchestrator|-xhigh|gemini-4-hydrogen-high/i.test(idLower)) {
+    return false;
+  }
+  return /^gemini-(?:3|2\.5|4-hydrogen-(?:low|medium))/i.test(idLower);
+}
+
+function isProTierAllowedAgModelId(idLower, modelQuotas) {
+  if (!idLower) return false;
+  const obs = modelQuotas instanceof Map ? modelQuotas.get(idLower) : null;
+  const hasExplicitPositiveQuota = Boolean(obs && typeof obs.pct === 'number' && obs.pct > 0);
+  if (/-xhigh\b|claude-opus|gemini-4-neon|orchestrator/i.test(idLower)) {
+    return hasExplicitPositiveQuota;
+  }
+  return /gemini|claude-sonnet/i.test(idLower);
+}
+
+function filterSeedModelsByPlanTier(seeds, planTier, modelQuotas) {
+  const tier = normalizePlanTier(planTier, null);
+  if (!tier) return seeds;
+  if (tier === 'FREE') {
+    const hasModelQuotas = modelQuotas instanceof Map && modelQuotas.size > 0;
+    return seeds.filter((s) => {
+      const key = String(s.id || '').trim().toLowerCase();
+      if (!isFreeTierAllowedAgModelId(key)) return false;
+      if (hasModelQuotas && !modelQuotas.has(key)) return false;
+      return true;
+    });
+  }
+  if (tier === 'PRO') {
+    return seeds.filter((s) => isProTierAllowedAgModelId(String(s.id || '').trim().toLowerCase(), modelQuotas));
+  }
+  // ULTRA: full catalog allowed (excluding blocked/byom entries)
+  return seeds;
+}
+
 function buildCockpitAccountModels(cockpitAcc, baseNativeModels = []) {
-  if (!cockpitAcc || cockpitAcc.readyState === 'needs_verification') return [];
+  if (!cockpitAcc || cockpitAcc.disabled || cockpitAcc.readyState === 'needs_verification') return [];
+  const tier = normalizePlanTier(cockpitAcc.planTier, null);
   const buckets = cockpitAcc.buckets || {};
   const modelQuotas = cockpitAcc.modelQuotas instanceof Map ? cockpitAcc.modelQuotas : new Map();
 
   const mergedSeeds = [];
   const seenIds = new Set();
-  for (const m of Array.isArray(baseNativeModels) ? baseNativeModels : []) {
-    if (!m || !m.id) continue;
-    const key = String(m.id).toLowerCase();
-    if (seenIds.has(key)) continue;
+  const pushSeed = (id, displayName, provider) => {
+    if (!id) return;
+    const cleanList = store.sanitizeModelsList([{ id, displayName }]);
+    if (!cleanList.length) return;
+    const key = String(id).trim().toLowerCase();
+    if (!key || seenIds.has(key)) return;
     seenIds.add(key);
-    mergedSeeds.push({ id: m.id, displayName: m.displayName || m.id, provider: m.provider || store.providerOf(m.id) });
-  }
-  for (const [id, obs] of modelQuotas.entries()) {
-    if (seenIds.has(id)) continue;
-    seenIds.add(id);
-    mergedSeeds.push({ id: obs.id || id, displayName: obs.displayName || id, provider: store.providerOf(id) });
-  }
-  if (!mergedSeeds.length) {
-    for (const def of DEFAULT_AG_COCKPIT_MODELS) {
-      const key = def.id.toLowerCase();
-      if (seenIds.has(key)) continue;
-      seenIds.add(key);
-      mergedSeeds.push({ id: def.id, displayName: def.displayName, provider: def.provider });
+    mergedSeeds.push({
+      id: String(id).trim(),
+      displayName: displayName || id,
+      provider: provider || store.providerOf(id),
+    });
+  };
+
+  if (tier === 'FREE') {
+    if (modelQuotas.size > 0) {
+      for (const [id, obs] of modelQuotas.entries()) {
+        pushSeed(obs.id || id, obs.displayName || id, store.providerOf(id));
+      }
+    } else {
+      for (const def of AG_FREE_MODELS) pushSeed(def.id, def.displayName, def.provider);
+    }
+  } else if (tier === 'PRO') {
+    for (const m of Array.isArray(baseNativeModels) ? baseNativeModels : []) {
+      pushSeed(m.id, m.displayName || m.id, m.provider);
+    }
+    for (const def of AG_PRO_MODELS) pushSeed(def.id, def.displayName, def.provider);
+    for (const [id, obs] of modelQuotas.entries()) {
+      pushSeed(obs.id || id, obs.displayName || id, store.providerOf(id));
+    }
+  } else if (tier === 'ULTRA') {
+    for (const m of Array.isArray(baseNativeModels) ? baseNativeModels : []) {
+      pushSeed(m.id, m.displayName || m.id, m.provider);
+    }
+    for (const def of AG_ULTRA_MODELS) pushSeed(def.id, def.displayName, def.provider);
+    for (const [id, obs] of modelQuotas.entries()) {
+      pushSeed(obs.id || id, obs.displayName || id, store.providerOf(id));
+    }
+  } else {
+    for (const m of Array.isArray(baseNativeModels) ? baseNativeModels : []) {
+      pushSeed(m.id, m.displayName || m.id, m.provider);
+    }
+    for (const [id, obs] of modelQuotas.entries()) {
+      pushSeed(obs.id || id, obs.displayName || id, store.providerOf(id));
+    }
+    if (!mergedSeeds.length) {
+      for (const def of DEFAULT_AG_MODELS) pushSeed(def.id, def.displayName, def.provider);
     }
   }
 
-  return mergedSeeds.map((seed) => {
+  const planFiltered = filterSeedModelsByPlanTier(mergedSeeds, tier, modelQuotas);
+
+  return planFiltered.map((seed) => {
     const key = String(seed.id).toLowerCase();
     const obs = modelQuotas.get(key) || null;
     const isClaude = /claude|opus|sonnet/i.test(seed.id);
-    const isGemini = /gemini/i.test(seed.id);
+    const isGemini = /gemini|orchestrator/i.test(seed.id);
 
     let fiveHrPct = obs && obs.pct !== null ? obs.pct : null;
     let fiveHrReset = (obs && obs.resetAt) || null;
@@ -1216,14 +1401,16 @@ function buildCockpitAccountModels(cockpitAcc, baseNativeModels = []) {
     let weeklyReset = null;
 
     if (isClaude) {
-      if (buckets.claudeBlocked) {
+      const claudeWeeklyZero = Boolean(buckets.claudeBlocked || (buckets.cwPct !== null && buckets.cwPct !== undefined && buckets.cwPct <= 0));
+      if (claudeWeeklyZero) {
         fiveHrPct = 0;
         fiveHrReset = null;
+        weeklyPct = 0;
       } else {
         if (fiveHrPct === null && buckets.c5Pct != null) fiveHrPct = buckets.c5Pct;
         if (!fiveHrReset && buckets.c5Iso) fiveHrReset = buckets.c5Iso;
+        if (buckets.cwPct != null) weeklyPct = buckets.cwPct;
       }
-      if (buckets.cwPct != null) weeklyPct = buckets.cwPct;
       if (buckets.cwIso) weeklyReset = buckets.cwIso;
     } else if (isGemini) {
       if (fiveHrPct === null && buckets.g5Pct != null) fiveHrPct = buckets.g5Pct;
@@ -1244,17 +1431,160 @@ function buildCockpitAccountModels(cockpitAcc, baseNativeModels = []) {
   });
 }
 
-function finalizeCatalogNick(rawNick) {
-  const models = Array.isArray(rawNick.models) ? rawNick.models : [];
-  const availableModels = Array.isArray(rawNick.availableModels) ? rawNick.availableModels : [];
-  const canPin = Boolean(rawNick.canPin);
-  const loggedIn = Boolean(rawNick.loggedIn);
+function buildLocalAgModelsForPlan(baseNativeModels, planTier) {
+  const tier = normalizePlanTier(planTier, null);
+  const cleanBase = store.sanitizeModelsList(Array.isArray(baseNativeModels) ? baseNativeModels : []);
+  if (!tier) {
+    return cleanBase.length ? cleanBase : DEFAULT_AG_MODELS.map((m) => makeNullQuotaModel(m.id, m.displayName, m.provider));
+  }
+  const byId = new Map();
+  for (const m of cleanBase) {
+    byId.set(String(m.id).toLowerCase(), normalizeCatalogModel(m));
+  }
+  if (tier === 'FREE') {
+    const out = [];
+    for (const m of cleanBase) {
+      if (isFreeTierAllowedAgModelId(String(m.id).toLowerCase())) out.push(normalizeCatalogModel(m));
+    }
+    if (!out.length) {
+      for (const def of AG_FREE_MODELS) out.push(makeNullQuotaModel(def.id, def.displayName, def.provider));
+    }
+    return out;
+  }
+  const defaults = tier === 'PRO' ? AG_PRO_MODELS : AG_ULTRA_MODELS;
+  const gemSample = cleanBase.find((m) => /gemini|orchestrator/i.test(m.id) && (m.quotaRemaining != null || m.weeklyRemaining != null)) || null;
+  const claudeSample = cleanBase.find((m) => /claude|opus|sonnet/i.test(m.id) && (m.quotaRemaining != null || m.weeklyRemaining != null)) || null;
 
-  let readyState = rawNick.readyState || null;
+  for (const def of defaults) {
+    const key = def.id.toLowerCase();
+    if (!byId.has(key)) {
+      const sample = /claude|opus|sonnet/i.test(def.id) ? claudeSample : gemSample;
+      byId.set(
+        key,
+        normalizeCatalogModel({
+          id: def.id,
+          displayName: def.displayName,
+          provider: def.provider,
+          quotaRemaining: sample ? sample.quotaRemaining : null,
+          quotaResets: sample ? sample.quotaResets : null,
+          weeklyRemaining: sample ? sample.weeklyRemaining : null,
+          weeklyResets: sample ? sample.weeklyResets : null,
+        })
+      );
+    }
+  }
+  const merged = [...byId.values()];
+  return filterSeedModelsByPlanTier(merged, tier, null);
+}
+
+function buildGptCodexModelsForPlan({
+  planTier = 'PLUS',
+  shortPct = null,
+  shortResetAt = null,
+  weeklyPct = null,
+  weeklyResetAt = null,
+  customModels = null,
+} = {}) {
+  const tier = normalizePlanTier(planTier, 'PLUS') || 'PLUS';
+  const catalogForTier =
+    tier === 'PRO' || tier === 'ULTRA'
+      ? GPT_CODEX_MODELS_BY_TIER.PRO
+      : tier === 'FREE'
+      ? GPT_CODEX_MODELS_BY_TIER.FREE
+      : GPT_CODEX_MODELS_BY_TIER.PLUS;
+
+  const baseList =
+    Array.isArray(customModels) && customModels.length > 0
+      ? store.sanitizeModelsList(customModels).map((m) =>
+          typeof m === 'string'
+            ? { id: m, displayName: m, provider: 'gpt' }
+            : { id: m.id, displayName: m.displayName || m.id, provider: 'gpt' }
+        )
+      : catalogForTier;
+
+  const hasShort = shortPct !== null && shortPct !== undefined;
+  const hasWeekly = weeklyPct !== null && weeklyPct !== undefined;
+
+  return baseList.map((m) =>
+    normalizeCatalogModel({
+      id: m.id,
+      displayName: m.displayName || m.id,
+      provider: 'gpt',
+      quotaRemaining: hasShort ? `${shortPct}%` : null,
+      quotaResets: shortResetAt || null,
+      weeklyRemaining: hasWeekly ? `${weeklyPct}%` : null,
+      weeklyResets: weeklyResetAt || null,
+    })
+  );
+}
+
+function computeReadyQuotaPct({ readyState, disabled, isReady, canSwitchAndPin, quotaGrid, availableModels, models }) {
+  if (
+    disabled ||
+    readyState === 'exhausted' ||
+    readyState === 'offline' ||
+    readyState === 'needs_verification' ||
+    (!isReady && !canSwitchAndPin)
+  ) {
+    return 0;
+  }
+
+  const fiveHourPcts = [];
+  let sawAnyMeasuredQuota = false;
+
+  if (Array.isArray(quotaGrid)) {
+    const byKey = new Map(quotaGrid.filter((c) => c && c.key).map((c) => [c.key, c]));
+    for (const [fiveKey, weekKey] of [
+      ['gemini-5h', 'gemini-weekly'],
+      ['claude-5h', 'claude-weekly'],
+      ['codex-5h', 'codex-weekly'],
+    ]) {
+      const c5 = byKey.get(fiveKey);
+      const cw = byKey.get(weekKey);
+      if (c5 && typeof c5.pct === 'number' && Number.isFinite(c5.pct)) sawAnyMeasuredQuota = true;
+      if (cw && typeof cw.pct === 'number' && Number.isFinite(cw.pct)) sawAnyMeasuredQuota = true;
+      if (!c5 || c5.blockedByWeekly) continue;
+      if (cw && typeof cw.pct === 'number' && cw.pct <= 0) continue;
+      if (typeof c5.pct === 'number' && Number.isFinite(c5.pct) && c5.pct > 0) {
+        fiveHourPcts.push(Math.max(0, Math.min(100, Math.round(c5.pct))));
+      }
+    }
+  }
+
+  for (const m of Array.isArray(models) ? models : []) {
+    if (m && typeof m.quotaPercent === 'number' && Number.isFinite(m.quotaPercent)) {
+      sawAnyMeasuredQuota = true;
+    }
+  }
+  for (const m of Array.isArray(availableModels) ? availableModels : []) {
+    if (!m) continue;
+    if (m.weeklyPercent != null && m.weeklyPercent <= 0) continue;
+    if (typeof m.quotaPercent === 'number' && Number.isFinite(m.quotaPercent) && m.quotaPercent > 0) {
+      fiveHourPcts.push(Math.max(0, Math.min(100, Math.round(m.quotaPercent))));
+    }
+  }
+
+  if (fiveHourPcts.length > 0) {
+    return Math.max(...fiveHourPcts);
+  }
+  return sawAnyMeasuredQuota ? 0 : 100;
+}
+
+function finalizeCatalogNick(rawNick) {
+  const disabled = Boolean(rawNick.disabled);
+  const isNeedsVerify = rawNick.readyState === 'needs_verification';
+  const models = disabled || isNeedsVerify ? [] : Array.isArray(rawNick.models) ? rawNick.models : [];
+  const rawAvail = disabled || isNeedsVerify ? [] : Array.isArray(rawNick.availableModels) ? rawNick.availableModels : [];
+  const canPin = disabled || isNeedsVerify ? false : Boolean(rawNick.canPin);
+  const loggedIn = disabled || isNeedsVerify ? false : Boolean(rawNick.loggedIn);
+  const authMode = rawNick.authMode || 'ag-default';
+  const provider = store.normalizeProvider(rawNick.provider) || (authMode.startsWith('codex-') ? 'gpt' : 'antigravity');
+
+  let readyState = disabled ? 'offline' : rawNick.readyState || null;
   if (!readyState) {
     if (!loggedIn) {
       readyState = 'offline';
-    } else if (models.length > 0 && availableModels.length === 0 && canPin) {
+    } else if (models.length > 0 && rawAvail.length === 0 && canPin) {
       readyState = 'exhausted';
     } else if (canPin) {
       readyState = 'ready';
@@ -1263,13 +1593,63 @@ function finalizeCatalogNick(rawNick) {
     }
   }
 
-  const isReady = Boolean(readyState === 'ready' && canPin && loggedIn);
   const cockpitReady =
-    rawNick.cockpitReady !== undefined
+    disabled || readyState !== 'ready'
+      ? false
+      : rawNick.cockpitReady !== undefined
       ? Boolean(rawNick.cockpitReady)
       : Boolean((rawNick.source === 'cockpit' || rawNick.cockpitAccountId) && readyState === 'ready');
+
+  const canSwitchAndPin =
+    rawNick.canSwitchAndPin !== undefined
+      ? Boolean(rawNick.canSwitchAndPin && !disabled && readyState === 'ready')
+      : Boolean(
+          !disabled &&
+            readyState === 'ready' &&
+            provider === 'antigravity' &&
+            cockpitReady &&
+            !rawNick.emailMismatch
+        );
+
+  const availableModels =
+    readyState === 'ready' && (canPin || canSwitchAndPin)
+      ? rawAvail.length > 0
+        ? rawAvail
+        : filterNickAvailableModels(models)
+      : [];
+
+  if (readyState === 'ready' && models.length > 0 && availableModels.length === 0 && (canPin || canSwitchAndPin)) {
+    readyState = 'exhausted';
+  }
+
+  const effectiveCanSwitch = readyState === 'ready' ? canSwitchAndPin : false;
+  const isReady = Boolean(!disabled && readyState === 'ready' && ((canPin && loggedIn) || effectiveCanSwitch));
+  const canActivate =
+    rawNick.canActivate !== undefined
+      ? Boolean(rawNick.canActivate)
+      : Boolean(
+          !disabled &&
+            (rawNick.cockpitAccountId ||
+              authMode === 'codex-home' ||
+              authMode === 'ag-default' ||
+              authMode === 'codex-default')
+        );
+
   const verifyUrl = readyState === 'needs_verification' ? VERIFY_GOOGLE_URL : null;
   const quotaGrid = Array.isArray(rawNick.quotaGrid) ? rawNick.quotaGrid : null;
+
+  const readyQuotaPct =
+    typeof rawNick.readyQuotaPct === 'number' && Number.isFinite(rawNick.readyQuotaPct)
+      ? Math.max(0, Math.min(100, Math.round(rawNick.readyQuotaPct)))
+      : computeReadyQuotaPct({
+          readyState,
+          disabled,
+          isReady,
+          canSwitchAndPin: effectiveCanSwitch,
+          quotaGrid,
+          availableModels,
+          models,
+        });
 
   let totalQuotaScore = -1;
   if (isReady || cockpitReady) {
@@ -1283,38 +1663,38 @@ function finalizeCatalogNick(rawNick) {
 
   const source =
     rawNick.source ||
-    (rawNick.cockpitAccountId
-      ? 'cockpit'
-      : rawNick.authMode === 'byom-chatgpt' || (rawNick.authMode === 'byom-api' && rawNick.builtIn)
-      ? 'byom'
-      : rawNick.builtIn
-      ? 'local'
-      : 'saved');
+    (rawNick.cockpitAccountId ? 'cockpit' : rawNick.builtIn ? 'local' : 'saved');
 
-  return {
+  const cleanedOut = {
     ...rawNick,
+    provider,
+    authMode,
     email: rawNick.email || null,
     accountName: rawNick.accountName || null,
     source,
     cockpitAccountId: rawNick.cockpitAccountId || null,
     planTier: rawNick.planTier ? normalizePlanTier(rawNick.planTier) : null,
-    isCurrent: Boolean(rawNick.isCurrent),
+    isCurrent: Boolean(!disabled && rawNick.isCurrent),
+    disabled,
     readyState,
-    cockpitReady,
+    cockpitReady: readyState === 'ready' ? cockpitReady : false,
     isReady,
+    canActivate,
+    canSwitchAndPin: effectiveCanSwitch,
+    readyQuotaPct,
     verifyUrl,
     quotaGrid,
     totalQuotaScore,
     lastSwitchedAt: rawNick.lastSwitchedAt || null,
     lastRefreshedAt: rawNick.lastRefreshedAt || rawNick.capturedAt || null,
     loggedIn,
-    canPin,
+    canPin: readyState === 'ready' ? canPin : false,
     models,
-    availableModels,
+    availableModels: readyState === 'ready' ? availableModels : [],
   };
+  delete cleanedOut.emailMismatch;
+  return cleanedOut;
 }
-
-const EFFORT_SUFFIXES = ['low', 'medium', 'high', 'xhigh'];
 
 function normalizeCatalogModel(m) {
   const quotaRemaining = m.quotaRemaining ?? null;
@@ -1346,64 +1726,9 @@ function makeNullQuotaModel(id, displayName, provider) {
   };
 }
 
-function parseCodexDebugModels(stdout) {
-  if (!stdout || typeof stdout !== 'string') return null;
-  let parsed = null;
-  try {
-    parsed = JSON.parse(stdout);
-  } catch {
-    const arrStart = stdout.indexOf('[');
-    const arrEnd = stdout.lastIndexOf(']');
-    const objStart = stdout.indexOf('{');
-    const objEnd = stdout.lastIndexOf('}');
-    if (arrStart >= 0 && arrEnd > arrStart && (objStart < 0 || arrStart < objStart)) {
-      try {
-        parsed = JSON.parse(stdout.slice(arrStart, arrEnd + 1));
-      } catch {
-        parsed = null;
-      }
-    } else if (objStart >= 0 && objEnd > objStart) {
-      try {
-        parsed = JSON.parse(stdout.slice(objStart, objEnd + 1));
-      } catch {
-        parsed = null;
-      }
-    }
-  }
-  if (!parsed) return null;
-  const list = Array.isArray(parsed)
-    ? parsed
-    : Array.isArray(parsed.models)
-    ? parsed.models
-    : Array.isArray(parsed.data)
-    ? parsed.data
-    : null;
-  if (!list || !list.length) return null;
-  const out = [];
-  const seen = new Set();
-  for (const item of list) {
-    if (item && typeof item === 'object' && item.visibility === 'hide') continue;
-    const id =
-      typeof item === 'string'
-        ? item.trim()
-        : item && typeof item === 'object'
-        ? String(item.id || item.slug || item.model || item.name || '').trim()
-        : '';
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-    const displayName =
-      item && typeof item === 'object'
-        ? String(item.displayName || item.display_name || item.title || item.label || id).trim()
-        : id;
-    const prov = store.providerOf(id);
-    out.push(makeNullQuotaModel(id, displayName, prov === 'other' ? 'gpt' : prov));
-  }
-  return out.length ? out : null;
-}
-
 function filterNickAvailableModels(models) {
-  return models.filter((m) => {
-    if (m.quotaPercent !== null && m.quotaPercent <= 0) return false;
+  return store.sanitizeModelsList(models).filter((m) => {
+    if (m.quotaPercent !== null && m.quotaPercent !== undefined && m.quotaPercent <= 0) return false;
     if (m.weeklyPercent != null && m.weeklyPercent <= 0) return false;
     return true;
   });
@@ -1417,7 +1742,7 @@ function applyQuotaToNativeModels(baseModels, quota, clearWhenMissing = false) {
   const gem = pickQuotaBuckets(quota, /gemini/i);
   const third = pickQuotaBuckets(quota, /claude|gpt/i);
   return baseModels.map((m) => {
-    const q = /claude|opus|sonnet/i.test(m.id) ? third : /gemini/i.test(m.id) ? gem : null;
+    const q = /claude|opus|sonnet/i.test(m.id) ? third : /gemini|orchestrator/i.test(m.id) ? gem : null;
     return normalizeCatalogModel({
       id: m.id,
       displayName: m.displayName,
@@ -1455,122 +1780,22 @@ function inspectNickProfileDir(nick) {
   }
 }
 
-function getDeclaredByomRoutes(nick) {
-  if (!Array.isArray(nick.modelIds)) return [];
-  const routes = [];
-  const seen = new Set();
-  for (const raw of nick.modelIds) {
-    const trimmed = String(raw || '').trim().toLowerCase();
-    if (!trimmed) continue;
-    const canonical = trimmed.startsWith('byom/') ? trimmed : `byom/${trimmed}`;
-    if (!seen.has(canonical)) {
-      seen.add(canonical);
-      routes.push(canonical);
-    }
-  }
-  return routes;
-}
-
-/**
- * Expand exact BYOM route IDs and standard effort variants (`-low|-medium|-high|-xhigh`) only.
- * Arbitrary prefixes/slugs (e.g. `byom/foo-other`) are strictly excluded.
- */
-function expandByomRouteSet(declaredRoutes) {
-  const allowed = new Set();
-  for (const declared of declaredRoutes) {
-    allowed.add(declared);
-    for (const eff of EFFORT_SUFFIXES) {
-      allowed.add(`${declared}-${eff}`);
-    }
-  }
-  return allowed;
-}
-
-function stripEffortSuffix(routeIdLower) {
-  return String(routeIdLower || '')
-    .trim()
-    .toLowerCase()
-    .replace(/^byom\//, '')
-    .replace(/-(?:low|medium|high|xhigh)$/, '');
-}
-
-/**
- * Inspect safe model route metadata from agy-byom's config.json (never reading API keys/headers)
- * to distinguish `chatgpt-sub` pool routes from custom BYOM API provider routes.
- */
-function readByomGatewayRouteConfig(modelsPayload, options = {}) {
-  let cfg = null;
-  if (options.byomConfig && typeof options.byomConfig === 'object') {
-    cfg = options.byomConfig;
-  } else {
-    const defaultRoaming = path.join(HOME, 'AppData', 'Roaming');
-    const currentAppData = process.env.APPDATA || defaultRoaming;
-    const customAppData = path.resolve(currentAppData).toLowerCase() !== path.resolve(defaultRoaming).toLowerCase();
-    const shouldReadDisk =
-      options.byomConfigPath !== undefined ||
-      modelsPayload === null ||
-      modelsPayload === undefined ||
-      customAppData;
-    if (shouldReadDisk) {
-      const cfgPath = options.byomConfigPath || path.join(currentAppData, 'agy-byom', 'config.json');
-      if (cfgPath && fs.existsSync(cfgPath)) {
-        try {
-          cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-        } catch {
-          cfg = null;
-        }
-      }
-    }
-  }
-
-  if (!cfg || !Array.isArray(cfg.providers)) {
-    return { hasConfig: false, chatgptSubRoutes: new Set(), customApiRoutes: new Set(), slugMeta: new Map() };
-  }
-
-  const chatgptSubRoutes = new Set();
-  const customApiRoutes = new Set();
-  const slugMeta = new Map();
-
-  for (const pr of cfg.providers) {
-    if (!pr || typeof pr !== 'object') continue;
-    const pid = String(pr.id || '').trim();
-    const plabel = String(pr.label || pr.name || pid).trim();
-    const models = Array.isArray(pr.models) ? pr.models : [];
-    for (const m of models) {
-      if (!m || typeof m !== 'object') continue;
-      const rawAlias = String(m.alias || m.id || '').trim().toLowerCase().replace(/^byom\//, '');
-      if (!rawAlias) continue;
-      const baseRoute = `byom/${rawAlias}`;
-      const expanded = expandByomRouteSet([baseRoute]);
-      if (pid === 'chatgpt-sub') {
-        for (const r of expanded) chatgptSubRoutes.add(r);
-      } else {
-        for (const r of expanded) customApiRoutes.add(r);
-        slugMeta.set(rawAlias, { providerId: pid || null, label: plabel || rawAlias });
-      }
-    }
-  }
-
-  return { hasConfig: true, chatgptSubRoutes, customApiRoutes, slugMeta };
-}
-
-function inferNickProviderFromModels(models) {
-  const joined = models.map((m) => String(m.id || '').toLowerCase()).join(' ');
-  if (/claude|opus|sonnet/.test(joined)) return 'claude';
-  if (/gpt|openai/.test(joined)) return 'chatgpt';
-  return 'antigravity';
-}
-
 async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options = {}) {
   const hasExplicitCockpitDir = Object.prototype.hasOwnProperty.call(options, 'cockpitDir') && options.cockpitDir !== undefined;
   const isSelftestDemo = !hasExplicitCockpitDir && process.env.AGY_SELFTEST_DEMO_ACCOUNTS === '1';
   const shouldReadCockpit = isSelftestDemo || hasExplicitCockpitDir || modelsPayload === null || modelsPayload === undefined;
-  const cockpit = shouldReadCockpit ? readCockpitOverview(options) : null;
+
+  let liveAccounts = options.liveAccounts || null;
+  if (shouldReadCockpit && !isSelftestDemo && !liveAccounts) {
+    liveAccounts = await cockpit.getLiveCockpitAccounts(options);
+  }
+  const cockpitData = shouldReadCockpit ? readCockpitOverview({ ...options, liveAccounts }) : null;
 
   const rawSavedList = savedNicks === null ? store.loadNicks() : Array.isArray(savedNicks) ? savedNicks : [];
+  const sanitizedSaved = store.sanitizeNicksList(rawSavedList);
   const savedList = isSelftestDemo
-    ? rawSavedList.filter((n) => !n || !n.email || /@example\.(?:com|org)$/i.test(String(n.email)))
-    : rawSavedList;
+    ? sanitizedSaved.filter((n) => !n || !n.email || /@example\.(?:com|org)$/i.test(String(n.email)))
+    : sanitizedSaved;
   const savedById = new Map(savedList.filter((n) => n && n.id).map((n) => [n.id, n]));
 
   let capturedAt = null;
@@ -1578,66 +1803,23 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
   if (modelsPayload !== null && modelsPayload !== undefined) {
     const rawArr = Array.isArray(modelsPayload) ? modelsPayload : Array.isArray(modelsPayload.models) ? modelsPayload.models : [];
     capturedAt = !Array.isArray(modelsPayload) && modelsPayload.capturedAt ? modelsPayload.capturedAt : null;
-    allModels = rawArr.map(normalizeCatalogModel);
+    allModels = store.sanitizeModelsList(rawArr).map(normalizeCatalogModel);
   } else {
     const loaded = store.loadModels();
     capturedAt = loaded.capturedAt || null;
     allModels = loaded.models.map(normalizeCatalogModel);
-    if (!allModels.some((m) => String(m.id).startsWith('byom/'))) {
-      const fb = byomFallback(store.FILES.models).map(normalizeCatalogModel);
-      allModels.push(...fb);
-    }
   }
 
-  const nativeAgModels = allModels.filter((m) => !String(m.id).startsWith('byom/'));
-  const allByomModels = allModels.filter((m) => String(m.id).startsWith('byom/'));
-  const gwRouteCfg = readByomGatewayRouteConfig(modelsPayload, options);
-
-  // Collect all routes claimed by saved `byom-api` nicks + non-`chatgpt-sub` gateway providers
-  const claimedBySavedApiRoutes = new Set();
-  const claimedByApiRoutes = new Set(gwRouteCfg.customApiRoutes);
-
-  for (const sn of savedList) {
-    if (!sn || (sn.authMode || 'codex-home') !== 'byom-api') continue;
-    const expanded = expandByomRouteSet(getDeclaredByomRoutes(sn));
-    for (const r of expanded) {
-      claimedBySavedApiRoutes.add(r);
-      claimedByApiRoutes.add(r);
-    }
-  }
-
-  if (gwRouteCfg.hasConfig && gwRouteCfg.chatgptSubRoutes.size > 0) {
-    for (const m of allByomModels) {
-      const mid = String(m.id || '').trim().toLowerCase();
-      if (!gwRouteCfg.chatgptSubRoutes.has(mid)) {
-        claimedByApiRoutes.add(mid);
-      }
-    }
-  }
-
-  // ChatGPT pool (`byom-chatgpt`) strictly excludes all `claimedByApiRoutes` and sets null quotas.
-  const gptByomModels = allByomModels
-    .filter((m) => {
-      const mid = String(m.id || '').trim().toLowerCase();
-      if (claimedByApiRoutes.has(mid)) return false;
-      if (gwRouteCfg.hasConfig && gwRouteCfg.chatgptSubRoutes.size > 0) {
-        return gwRouteCfg.chatgptSubRoutes.has(mid);
-      }
-      return /^byom\/gpt-/i.test(mid);
-    })
-    .map((m) => makeNullQuotaModel(m.id, m.displayName, 'gpt'));
-
-  const gptPoolRouteIds = new Set(gptByomModels.map((m) => String(m.id || '').trim().toLowerCase()));
-
+  const nativeAgModels = allModels.filter((m) => /gemini|orchestrator|claude|opus|sonnet/i.test(m.id));
   const demoProfileSignedIn = Boolean(isSelftestDemo);
 
-  const agCockpitAccounts = cockpit && cockpit.antigravity && Array.isArray(cockpit.antigravity.accounts) ? cockpit.antigravity.accounts : [];
-  const agCockpitCurrentId = cockpit && cockpit.antigravity ? cockpit.antigravity.currentId : null;
+  const agCockpitAccounts = cockpitData && cockpitData.antigravity && Array.isArray(cockpitData.antigravity.accounts) ? cockpitData.antigravity.accounts : [];
+  const agCockpitCurrentId = cockpitData && cockpitData.antigravity ? cockpitData.antigravity.currentId : null;
 
-  const cxCockpitAccounts = cockpit && cockpit.codex && Array.isArray(cockpit.codex.accounts) ? cockpit.codex.accounts : [];
-  const cxCockpitCurrentId = cockpit && cockpit.codex ? cockpit.codex.currentId : null;
+  const cxCockpitAccounts = cockpitData && cockpitData.codex && Array.isArray(cockpitData.codex.accounts) ? cockpitData.codex.accounts : [];
+  const cxCockpitCurrentId = cockpitData && cockpitData.codex ? cockpitData.codex.currentId : null;
 
-  const [ideSigned, agentSigned, customAgDefaultSigned, byom] = await Promise.all([
+  const [ideSigned, agentSigned, customAgDefaultSigned] = await Promise.all([
     typeof options.agDefaultLoggedIn === 'boolean'
       ? Promise.resolve(options.agDefaultLoggedIn)
       : isSelftestDemo
@@ -1653,11 +1835,6 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
       ? Promise.resolve(false)
       : appSignedIn('Antigravity'),
     options.agDefaultVscdb ? appSignedIn(options.agDefaultVscdb) : Promise.resolve(false),
-    options.byomAccounts
-      ? Promise.resolve(options.byomAccounts)
-      : isSelftestDemo
-      ? Promise.resolve({ ok: true, accounts: [] })
-      : getByomAccounts(),
   ]);
 
   const agLoggedInBase =
@@ -1668,7 +1845,7 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
       : options.agDefaultVscdb !== undefined
       ? Boolean(customAgDefaultSigned)
       : hasExplicitCockpitDir
-      ? false
+      ? Boolean(agCockpitCurrentId && agCockpitAccounts.some((a) => a.accountId === agCockpitCurrentId && !a.disabled))
       : Boolean(fs.existsSync(PATHS.agyOauthToken) || ideSigned || agentSigned);
 
   let localAgMeta = null;
@@ -1678,13 +1855,41 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
     localAgMeta = readVscdbAccountMeta('Antigravity') || readVscdbAccountMeta('Antigravity IDE');
   }
 
+  const hasLiveCockpitWs = Boolean(liveAccounts && liveAccounts.source === 'ws');
+  let cockpitCurrentJsonEmail = null;
+  if (options.agDefaultVscdb === undefined && cockpitData && cockpitData.cockpitDir) {
+    try {
+      const curFile = path.join(cockpitData.cockpitDir, 'current_account.json');
+      if (fs.existsSync(curFile)) {
+        const curObj = JSON.parse(fs.readFileSync(curFile, 'utf8'));
+        if (curObj && typeof curObj.email === 'string' && curObj.email.trim()) {
+          cockpitCurrentJsonEmail = curObj.email.trim().toLowerCase();
+        }
+      }
+    } catch {
+      cockpitCurrentJsonEmail = null;
+    }
+  }
+
   let agCurrentCockpit = null;
   if (agCockpitAccounts.length > 0 && agLoggedInBase) {
-    if (localAgMeta && localAgMeta.email) {
+    if (options.agDefaultVscdb !== undefined && localAgMeta && localAgMeta.email) {
       const targetEmail = localAgMeta.email.trim().toLowerCase();
-      agCurrentCockpit = agCockpitAccounts.find((a) => a.email && a.email.trim().toLowerCase() === targetEmail) || null;
+      agCurrentCockpit = agCockpitAccounts.find((a) => !a.disabled && a.email && a.email.trim().toLowerCase() === targetEmail) || null;
+    } else if (hasLiveCockpitWs && agCockpitCurrentId) {
+      agCurrentCockpit =
+        agCockpitAccounts.find((a) => !a.disabled && a.isCurrent) ||
+        agCockpitAccounts.find((a) => !a.disabled && a.accountId === agCockpitCurrentId) ||
+        null;
+    } else if (cockpitCurrentJsonEmail) {
+      agCurrentCockpit =
+        agCockpitAccounts.find((a) => !a.disabled && a.email && a.email.trim().toLowerCase() === cockpitCurrentJsonEmail) ||
+        null;
+    } else if (localAgMeta && localAgMeta.email) {
+      const targetEmail = localAgMeta.email.trim().toLowerCase();
+      agCurrentCockpit = agCockpitAccounts.find((a) => !a.disabled && a.email && a.email.trim().toLowerCase() === targetEmail) || null;
     } else if (agCockpitCurrentId) {
-      agCurrentCockpit = agCockpitAccounts.find((a) => a.accountId === agCockpitCurrentId) || null;
+      agCurrentCockpit = agCockpitAccounts.find((a) => !a.disabled && a.accountId === agCockpitCurrentId) || null;
     }
   }
   const otherAgCockpit = agCockpitAccounts.filter((a) => a !== agCurrentCockpit);
@@ -1701,10 +1906,17 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
 
   if (agCurrentCockpit) {
     const isNeedsVerify = agCurrentCockpit.readyState === 'needs_verification';
-    const agDefaultModels = isNeedsVerify ? [] : buildCockpitAccountModels(agCurrentCockpit, nativeAgModels);
-    const agLoggedIn = isNeedsVerify ? false : agLoggedInBase;
+    const isDisabled = Boolean(agCurrentCockpit.disabled);
+    const resolvedPlan = agCurrentCockpit.planTier || (localAgMeta && localAgMeta.planTier) || null;
+    const agDefaultModels =
+      isNeedsVerify || isDisabled
+        ? []
+        : buildCockpitAccountModels({ ...agCurrentCockpit, planTier: resolvedPlan }, nativeAgModels);
+    const agLoggedIn = isNeedsVerify || isDisabled ? false : agLoggedInBase;
     const avail = agLoggedIn ? filterNickAvailableModels(agDefaultModels) : [];
-    const readyState = isNeedsVerify
+    const readyState = isDisabled
+      ? 'offline'
+      : isNeedsVerify
       ? 'needs_verification'
       : !agLoggedIn
       ? 'offline'
@@ -1720,15 +1932,14 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
       authMode: 'ag-default',
       builtIn: true,
       profileDir: null,
-      byomAccountId: null,
-      byomProviderId: null,
       gcpProject: null,
       email: agCurrentCockpit.email || (localAgMeta && localAgMeta.email) || (savedAgDefault && savedAgDefault.email) || null,
       accountName: agCurrentCockpit.name || (localAgMeta && localAgMeta.name) || null,
       source: 'cockpit',
       cockpitAccountId: agCurrentCockpit.accountId,
-      planTier: agCurrentCockpit.planTier || (localAgMeta && localAgMeta.planTier) || null,
+      planTier: resolvedPlan,
       isCurrent: true,
+      disabled: isDisabled,
       readyState,
       cockpitReady: readyState === 'ready',
       quotaGrid: agCurrentCockpit.quotaGrid,
@@ -1750,7 +1961,8 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
         : fallbackAgGrid
         ? 'PRO'
         : null);
-    const avail = agLoggedInBase ? filterNickAvailableModels(nativeAgModels) : [];
+    const localModels = buildLocalAgModelsForPlan(nativeAgModels, inferredPlan);
+    const avail = agLoggedInBase ? filterNickAvailableModels(localModels) : [];
 
     catalog.push({
       id: 'ag-default',
@@ -1759,8 +1971,6 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
       authMode: 'ag-default',
       builtIn: true,
       profileDir: null,
-      byomAccountId: null,
-      byomProviderId: null,
       gcpProject: null,
       email: (localAgMeta && localAgMeta.email) || (savedAgDefault && savedAgDefault.email) || null,
       accountName: (localAgMeta && localAgMeta.name) || null,
@@ -1776,12 +1986,12 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
       canPin: agLoggedInBase,
       pinReason: 'Phiên Antigravity mặc định (Acc #1)',
       capturedAt,
-      models: nativeAgModels,
+      models: localModels,
       availableModels: avail,
     });
   }
 
-  // 1b. Default Codex CLI profile (Slot #1: ~/.codex)
+  // 2. Default GPT · Codex profile (Slot #1: ~/.codex)
   const codexExe = options.codexExe !== undefined ? options.codexExe : isSelftestDemo || hasExplicitCockpitDir ? null : resolveCodexBin();
   const legacyCodexDefault = savedList.find((n) => n && n.id !== 'codex-default' && n.authMode === 'codex-default');
   if (legacyCodexDefault) seenIds.add(legacyCodexDefault.id);
@@ -1800,12 +2010,13 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
     cxDefaultLogged = fs.existsSync(path.join(HOME, '.codex', 'auth.json'));
   }
 
-  let localCxEmail = null;
+  let localCxMeta = { email: null, planTier: null };
   if (options.codexDefaultAuthFile !== undefined) {
-    localCxEmail = options.codexDefaultAuthFile ? readCodexAuthEmail(options.codexDefaultAuthFile) : null;
+    localCxMeta = options.codexDefaultAuthFile ? readCodexAuthMeta(options.codexDefaultAuthFile) : { email: null, planTier: null };
   } else if (shouldReadCockpit && !isSelftestDemo && !hasExplicitCockpitDir) {
-    localCxEmail = readCodexAuthEmail(path.join(HOME, '.codex', 'auth.json'));
+    localCxMeta = readCodexAuthMeta(path.join(HOME, '.codex', 'auth.json'));
   }
+  const localCxEmail = localCxMeta.email;
 
   let cxCurrentCockpit = null;
   if (cxCockpitAccounts.length > 0 && cxDefaultLogged) {
@@ -1832,62 +2043,58 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
   if (shouldIncludeCodexDefault) {
     seenIds.add('codex-default');
     const savedCxDefault = savedById.get('codex-default') || legacyCodexDefault;
-    let cxDefaultModels = null;
-
+    let customCodexList = null;
     if (typeof options.checkCodexModels === 'function') {
-      const customList = await options.checkCodexModels(null, { id: 'codex-default', authMode: 'codex-default' });
-      if (Array.isArray(customList) && customList.length) {
-        cxDefaultModels = customList.map((m) =>
-          typeof m === 'string' ? makeNullQuotaModel(m, m, 'gpt') : makeNullQuotaModel(m.id, m.displayName || m.id, 'gpt')
-        );
-      }
-    } else if (!isSelftestDemo && !hasExplicitCockpitDir && cxDefaultLogged && codexExe && (modelsPayload === null || modelsPayload === undefined)) {
-      const mr = await run(codexExe, ['debug', 'models'], 8000);
-      if (mr.ok) cxDefaultModels = parseCodexDebugModels(mr.stdout);
-    }
-    if (!cxDefaultModels || !cxDefaultModels.length) {
-      cxDefaultModels = DEFAULT_CODEX_MODELS.map((m) => makeNullQuotaModel(m.id, m.displayName, 'gpt'));
+      const customRes = await options.checkCodexModels(null, { id: 'codex-default', authMode: 'codex-default' });
+      if (Array.isArray(customRes) && customRes.length) customCodexList = customRes;
     }
 
-    if (cxCurrentCockpit && (cxCurrentCockpit.shortPct !== null || cxCurrentCockpit.weeklyPct !== null)) {
-      cxDefaultModels = cxDefaultModels.map((m) =>
-        normalizeCatalogModel({
-          id: m.id,
-          displayName: m.displayName,
-          provider: m.provider || 'gpt',
-          quotaRemaining: cxCurrentCockpit.shortPct !== null ? `${cxCurrentCockpit.shortPct}%` : null,
-          quotaResets: cxCurrentCockpit.shortResetAt || null,
-          weeklyRemaining: cxCurrentCockpit.weeklyPct !== null ? `${cxCurrentCockpit.weeklyPct}%` : null,
-          weeklyResets: cxCurrentCockpit.weeklyResetAt || null,
-        })
-      );
-    }
+    const cxPlanTier =
+      (cxCurrentCockpit && cxCurrentCockpit.planTier) ||
+      localCxMeta.planTier ||
+      (cxDefaultLogged ? 'PLUS' : null);
 
-    const cxAvail = cxDefaultLogged ? filterNickAvailableModels(cxDefaultModels) : [];
+    const shortPct = cxCurrentCockpit ? cxCurrentCockpit.shortPct : null;
+    const weeklyPct = cxCurrentCockpit ? cxCurrentCockpit.weeklyPct : null;
+    const shortResetAt = cxCurrentCockpit ? cxCurrentCockpit.shortResetAt : null;
+    const weeklyResetAt = cxCurrentCockpit ? cxCurrentCockpit.weeklyResetAt : null;
+
+    const cxDefaultModels = buildGptCodexModelsForPlan({
+      planTier: cxPlanTier || 'PLUS',
+      shortPct,
+      shortResetAt,
+      weeklyPct,
+      weeklyResetAt,
+      customModels: customCodexList,
+    });
+
+    const isCxQuotaExhausted = Boolean(
+      (shortPct !== null && shortPct <= 0) ||
+        (weeklyPct !== null && weeklyPct <= 0) ||
+        (cxCurrentCockpit && cxCurrentCockpit.readyState === 'exhausted')
+    );
+
+    const cxAvail = cxDefaultLogged && !isCxQuotaExhausted ? filterNickAvailableModels(cxDefaultModels) : [];
     const cxReadyState = !cxDefaultLogged
       ? 'offline'
-      : cxCurrentCockpit && cxCurrentCockpit.readyState === 'exhausted'
-      ? 'exhausted'
-      : cxDefaultModels.length > 0 && cxAvail.length === 0
+      : isCxQuotaExhausted || (cxDefaultModels.length > 0 && cxAvail.length === 0)
       ? 'exhausted'
       : 'ready';
     const cxCanPin = cxDefaultLogged && cxReadyState === 'ready';
 
     catalog.push({
       id: 'codex-default',
-      label: (savedCxDefault && savedCxDefault.label) || 'Codex #1 (Chính)',
-      provider: 'codex',
+      label: (savedCxDefault && savedCxDefault.label) || 'GPT · Codex #1 (Chính)',
+      provider: 'gpt',
       authMode: 'codex-default',
       builtIn: true,
       profileDir: null,
-      byomAccountId: null,
-      byomProviderId: null,
       gcpProject: null,
       email: (cxCurrentCockpit && cxCurrentCockpit.email) || localCxEmail || (savedCxDefault && savedCxDefault.email) || null,
       accountName: (cxCurrentCockpit && cxCurrentCockpit.name) || null,
       source: cxCurrentCockpit ? 'cockpit' : 'local',
       cockpitAccountId: (cxCurrentCockpit && cxCurrentCockpit.accountId) || null,
-      planTier: (cxCurrentCockpit && cxCurrentCockpit.planTier) || (cxDefaultLogged ? 'PLUS' : null),
+      planTier: cxPlanTier,
       isCurrent: Boolean(cxDefaultLogged),
       readyState: cxReadyState,
       cockpitReady: cxCurrentCockpit ? cxReadyState === 'ready' : false,
@@ -1896,58 +2103,23 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
       lastRefreshedAt: (cxCurrentCockpit && cxCurrentCockpit.lastRefreshedAt) || capturedAt,
       loggedIn: cxDefaultLogged,
       canPin: cxCanPin,
-      pinReason: cxDefaultLogged ? 'Phiên Codex CLI mặc định (~/.codex · Acc #1)' : 'Chưa đăng nhập Codex #1',
+      pinReason: !cxDefaultLogged
+        ? 'Chưa đăng nhập GPT · Codex #1'
+        : cxReadyState === 'exhausted'
+        ? 'Tài khoản GPT · Codex đã hết hạn mức khả dụng'
+        : 'Phiên GPT · Codex mặc định (~/.codex · Acc #1)',
       capturedAt,
       models: cxDefaultModels,
       availableModels: cxCanPin ? cxAvail : [],
     });
   }
 
-  // 2. Auto-discovered ChatGPT pool accounts from agy-byom
-  const byomAccounts = byom && byom.ok && Array.isArray(byom.accounts) ? byom.accounts : [];
-  for (const acc of byomAccounts) {
-    if (!acc || !acc.id) continue;
-    const nickId = `gpt-${acc.id}`;
-    seenIds.add(nickId);
-    const savedMatch = savedById.get(nickId);
-    const customLabel = savedMatch && savedMatch.label ? savedMatch.label : null;
-    const loggedIn = acc.status === 'connected';
-    const canPin = loggedIn;
-    catalog.push({
-      id: nickId,
-      label: customLabel || `${acc.name || acc.email || acc.id} (${acc.planType || 'GPT'})`,
-      provider: 'chatgpt',
-      authMode: 'byom-chatgpt',
-      builtIn: true,
-      profileDir: null,
-      byomAccountId: acc.id,
-      byomProviderId: null,
-      gcpProject: null,
-      email: acc.email || null,
-      accountName: acc.name || null,
-      source: 'byom',
-      planTier: normalizePlanTier(acc.planType, 'PLUS'),
-      isCurrent: Boolean(loggedIn && acc.active),
-      lastSwitchedAt: acc.updatedAt || null,
-      lastRefreshedAt: acc.updatedAt || capturedAt,
-      loggedIn,
-      canPin,
-      pinReason: acc.active ? 'Đang active trong pool agy-byom' : 'Tự chuyển active qua agy-byom chatgpt use khi giao việc',
-      capturedAt,
-      models: gptByomModels,
-      availableModels: loggedIn && canPin ? filterNickAvailableModels(gptByomModels) : [],
-    });
-  }
-
-  // 3. Saved custom multi-nick profiles
+  // 3. Saved custom multi-nick profiles (`ag-profile`, `codex-home`, `ag-adc`)
   const agyExe = options.agyExe !== undefined ? options.agyExe : resolveExe(PATHS.agy, 'agy');
   const remainingSaved = savedList.filter((n) => n && n.id && !seenIds.has(n.id));
 
-  // Pre-inspect profile directories, duplicate realProfileDir, matched/declared byom-api routes, and shared gcpProject
   const profileCheckById = new Map();
   const realProfileOwners = new Map();
-  const byomMatchedById = new Map();
-  const byomRouteOwners = new Map();
   const adcGcpOwners = new Map();
 
   for (const nick of remainingSaved) {
@@ -1958,20 +2130,6 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
       if (check.ok && check.realKey) {
         if (!realProfileOwners.has(check.realKey)) realProfileOwners.set(check.realKey, new Set());
         realProfileOwners.get(check.realKey).add(nick.id);
-      }
-    }
-    if (mode === 'byom-api') {
-      const declared = getDeclaredByomRoutes(nick);
-      const allowedSet = expandByomRouteSet(declared);
-      const matched = allByomModels.filter((m) => allowedSet.has(String(m.id || '').trim().toLowerCase()));
-      byomMatchedById.set(nick.id, { declared, allowedSet, matched });
-      // Track ownership on matched routes (and declared base routes when unmatched) to detect route collisions
-      const keysToClaim = matched.length
-        ? matched.map((m) => String(m.id || '').trim().toLowerCase())
-        : declared;
-      for (const routeId of keysToClaim) {
-        if (!byomRouteOwners.has(routeId)) byomRouteOwners.set(routeId, new Set());
-        byomRouteOwners.get(routeId).add(nick.id);
       }
     }
     if (mode === 'ag-adc' && nick.gcpProject && String(nick.gcpProject).trim()) {
@@ -1990,7 +2148,7 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
         const pCheck = profileCheckById.get(nick.id) || inspectNickProfileDir(nick);
         const dupProfile = Boolean(pCheck.ok && pCheck.realKey && (realProfileOwners.get(pCheck.realKey) || new Set()).size > 1);
         let loggedIn = false;
-        let codexModels = null;
+        let customCodexList = null;
 
         if (pCheck.ok) {
           if (typeof options.checkCodexLogin === 'function') {
@@ -2003,58 +2161,51 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
           }
 
           if (typeof options.checkCodexModels === 'function') {
-            const customList = await options.checkCodexModels(pCheck.profileDir, nick);
-            if (Array.isArray(customList) && customList.length) {
-              codexModels = customList.map((m) =>
-                typeof m === 'string' ? makeNullQuotaModel(m, m, 'gpt') : makeNullQuotaModel(m.id, m.displayName || m.id, 'gpt')
-              );
-            }
-          } else if (codexExe) {
-            const mr = await run(codexExe, ['debug', 'models'], 8000, { CODEX_HOME: pCheck.profileDir });
-            if (mr.ok) {
-              codexModels = parseCodexDebugModels(mr.stdout);
-            }
+            const customRes = await options.checkCodexModels(pCheck.profileDir, nick);
+            if (Array.isArray(customRes) && customRes.length) customCodexList = customRes;
           }
         }
 
-        if (!codexModels || !codexModels.length) {
-          codexModels = DEFAULT_CODEX_MODELS.map((m) => makeNullQuotaModel(m.id, m.displayName, 'gpt'));
-        }
-
-        const localCxHomeEmail = pCheck.ok ? readCodexAuthEmail(pCheck.profileDir) : null;
+        const localCxHomeMeta = pCheck.ok ? readCodexAuthMeta(pCheck.profileDir) : { email: null, planTier: null };
+        const localCxHomeEmail = localCxHomeMeta.email;
         const candidateEmail = String(nick.email || localCxHomeEmail || '').trim().toLowerCase();
         const ckCxMatch = candidateEmail
           ? otherCxCockpit.find((a) => !matchedCockpitCxIds.has(a.accountId) && String(a.email || '').trim().toLowerCase() === candidateEmail)
           : null;
         if (ckCxMatch) {
           matchedCockpitCxIds.add(ckCxMatch.accountId);
-          if (ckCxMatch.shortPct !== null || ckCxMatch.weeklyPct !== null) {
-            codexModels = codexModels.map((m) =>
-              normalizeCatalogModel({
-                id: m.id,
-                displayName: m.displayName,
-                provider: m.provider || 'gpt',
-                quotaRemaining: ckCxMatch.shortPct !== null ? `${ckCxMatch.shortPct}%` : null,
-                quotaResets: ckCxMatch.shortResetAt || null,
-                weeklyRemaining: ckCxMatch.weeklyPct !== null ? `${ckCxMatch.weeklyPct}%` : null,
-                weeklyResets: ckCxMatch.weeklyResetAt || null,
-              })
-            );
-          }
           if (demoProfileSignedIn && typeof options.checkCodexLogin !== 'function') {
             loggedIn = ckCxMatch.readyState !== 'needs_verification';
           }
         }
 
+        const resolvedPlan =
+          (ckCxMatch && ckCxMatch.planTier) ||
+          localCxHomeMeta.planTier ||
+          (loggedIn ? 'PLUS' : null);
+        const shortPct = ckCxMatch ? ckCxMatch.shortPct : null;
+        const weeklyPct = ckCxMatch ? ckCxMatch.weeklyPct : null;
+
+        const codexModels = buildGptCodexModelsForPlan({
+          planTier: resolvedPlan || 'PLUS',
+          shortPct,
+          shortResetAt: ckCxMatch ? ckCxMatch.shortResetAt : null,
+          weeklyPct,
+          weeklyResetAt: ckCxMatch ? ckCxMatch.weeklyResetAt : null,
+          customModels: customCodexList,
+        });
+
         const expectedEmail = (ckCxMatch && ckCxMatch.email) || nick.email || null;
         const cxEmailMismatch = Boolean(
           localCxHomeEmail && expectedEmail && localCxHomeEmail.trim().toLowerCase() !== expectedEmail.trim().toLowerCase()
         );
-        const avail = filterNickAvailableModels(codexModels);
-        const cockpitQuotaState =
-          ckCxMatch && (ckCxMatch.readyState === 'exhausted' || (codexModels.length > 0 && avail.length === 0))
-            ? 'exhausted'
-            : 'ready';
+        const isQuotaExhausted = Boolean(
+          (shortPct !== null && shortPct <= 0) ||
+            (weeklyPct !== null && weeklyPct <= 0) ||
+            (ckCxMatch && ckCxMatch.readyState === 'exhausted')
+        );
+        const avail = isQuotaExhausted ? [] : filterNickAvailableModels(codexModels);
+        const cockpitQuotaState = isQuotaExhausted || (codexModels.length > 0 && avail.length === 0) ? 'exhausted' : 'ready';
         const cockpitReady = Boolean(ckCxMatch && cockpitQuotaState === 'ready');
         const readyState = !pCheck.ok || dupProfile
           ? 'offline'
@@ -2075,30 +2226,29 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
           ? `CODEX_HOME riêng đang đăng nhập email khác (${localCxHomeEmail})`
           : !effectiveLogged
           ? cockpitReady
-            ? 'Sẵn sàng trong Cockpit — bấm ▷ đăng nhập CODEX_HOME riêng 1 lần để ghim song song'
+            ? 'Sẵn sàng trong Cockpit — mở cửa sổ đăng nhập CODEX_HOME riêng 1 lần để ghim song song'
             : 'Chưa đăng nhập CODEX_HOME này'
           : readyState === 'exhausted'
-          ? 'Tài khoản Codex đã hết hạn mức khả dụng'
+          ? 'Tài khoản GPT · Codex đã hết hạn mức khả dụng'
           : 'Cô lập qua CODEX_HOME riêng';
 
         return {
           id: nick.id,
           label: nick.label || nick.id,
-          provider: nick.provider || 'codex',
+          provider: 'gpt',
           authMode: 'codex-home',
           builtIn: false,
           profileDir: pCheck.profileDir,
-          byomAccountId: null,
-          byomProviderId: null,
           gcpProject: null,
           email: expectedEmail || localCxHomeEmail || null,
           accountName: (ckCxMatch && ckCxMatch.name) || null,
           source: ckCxMatch ? 'cockpit' : 'saved',
           cockpitAccountId: (ckCxMatch && ckCxMatch.accountId) || null,
-          planTier: (ckCxMatch && ckCxMatch.planTier) || (effectiveLogged ? 'PLUS' : null),
+          planTier: resolvedPlan,
           isCurrent: false,
           readyState,
           cockpitReady,
+          emailMismatch: cxEmailMismatch,
           quotaGrid: (ckCxMatch && ckCxMatch.quotaGrid) || null,
           lastSwitchedAt: (ckCxMatch && ckCxMatch.lastSwitchedAt) || null,
           lastRefreshedAt: (ckCxMatch && ckCxMatch.lastRefreshedAt) || capturedAt,
@@ -2111,41 +2261,6 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
         };
       }
 
-      if (authMode === 'byom-api') {
-        const info = byomMatchedById.get(nick.id) || { declared: [], matched: [] };
-        const matchedIds = info.matched.map((m) => String(m.id || '').trim().toLowerCase());
-        const checkKeys = matchedIds.length ? matchedIds : info.declared;
-        const duplicateRoutes = checkKeys.filter((r) => (byomRouteOwners.get(r) || new Set()).size > 1);
-        const loggedIn = info.declared.length > 0 && info.matched.length > 0;
-        const canPin = loggedIn && duplicateRoutes.length === 0;
-        const pinReason =
-          duplicateRoutes.length > 0
-            ? `Trùng model route (${duplicateRoutes.join(', ')}) với nick byom-api khác; mỗi nick phải có alias riêng`
-            : !info.declared.length
-            ? 'Chưa khai báo modelIds route riêng cho nick byom-api'
-            : loggedIn
-            ? 'Ghim qua route model riêng trên agy-byom'
-            : 'Chưa thấy route model riêng trên agy-byom (hãy thêm API key hoặc bấm Cập nhật lượt dùng)';
-        return {
-          id: nick.id,
-          label: nick.label || nick.id,
-          provider: nick.provider || inferNickProviderFromModels(info.matched),
-          authMode: 'byom-api',
-          builtIn: false,
-          profileDir: null,
-          byomAccountId: null,
-          byomProviderId: nick.byomProviderId || null,
-          gcpProject: null,
-          email: nick.email || null,
-          loggedIn,
-          canPin,
-          pinReason,
-          capturedAt,
-          models: info.matched,
-          availableModels: canPin ? filterNickAvailableModels(info.matched) : [],
-        };
-      }
-
       if (authMode === 'ag-adc') {
         const pCheck = profileCheckById.get(nick.id) || inspectNickProfileDir(nick);
         const dupProfile = Boolean(pCheck.ok && pCheck.realKey && (realProfileOwners.get(pCheck.realKey) || new Set()).size > 1);
@@ -2155,7 +2270,7 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
         const loggedIn = Boolean(pCheck.ok && adcFile && fs.existsSync(adcFile));
         const canPin = Boolean(pCheck.ok && !dupProfile && loggedIn && gcpProject);
 
-        let adcModels = nativeAgModels;
+        let adcModels = nativeAgModels.length ? nativeAgModels : DEFAULT_AG_MODELS.map((m) => makeNullQuotaModel(m.id, m.displayName, m.provider));
         if (canPin) {
           let adcQuota = null;
           if (typeof options.checkAdcQuota === 'function') {
@@ -2169,7 +2284,7 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
             const json = tryParseJson(r.stdout);
             adcQuota = json ? parseAgyUsage(json) : null;
           }
-          adcModels = applyQuotaToNativeModels(nativeAgModels, adcQuota, modelsPayload === null);
+          adcModels = applyQuotaToNativeModels(adcModels, adcQuota, modelsPayload === null);
         }
 
         const pinReason = !pCheck.ok
@@ -2187,14 +2302,13 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
         return {
           id: nick.id,
           label: nick.label || nick.id,
-          provider: nick.provider || 'antigravity',
+          provider: 'antigravity',
           authMode: 'ag-adc',
           builtIn: false,
           profileDir: pCheck.profileDir,
-          byomAccountId: null,
-          byomProviderId: null,
           gcpProject,
           email: nick.email || null,
+          planTier: 'PRO',
           loggedIn,
           canPin,
           pinReason,
@@ -2227,13 +2341,18 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
         if (ckMatch) {
           matchedCockpitAgIds.add(ckMatch.accountId);
           const isNeedsVerify = ckMatch.readyState === 'needs_verification';
-          const ckModels = isNeedsVerify ? [] : buildCockpitAccountModels(ckMatch, nativeAgModels);
-          const ckAvail = isNeedsVerify ? [] : filterNickAvailableModels(ckModels);
+          const isDisabled = Boolean(ckMatch.disabled);
+          const resolvedPlan = ckMatch.planTier || (vscdbMeta && vscdbMeta.planTier) || null;
+          const ckModels =
+            isNeedsVerify || isDisabled
+              ? []
+              : buildCockpitAccountModels({ ...ckMatch, planTier: resolvedPlan }, nativeAgModels);
+          const ckAvail = isNeedsVerify || isDisabled ? [] : filterNickAvailableModels(ckModels);
           const profileSignedIn =
             typeof options.checkAgProfileLogin === 'function'
               ? loggedIn
               : demoProfileSignedIn
-              ? !isNeedsVerify
+              ? !isNeedsVerify && !isDisabled
               : loggedIn;
           const emailMismatch = Boolean(
             vscdbMeta &&
@@ -2241,25 +2360,30 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
               ckMatch.email &&
               vscdbMeta.email.trim().toLowerCase() !== ckMatch.email.trim().toLowerCase()
           );
-          const cockpitQuotaState = isNeedsVerify
+          const cockpitQuotaState = isDisabled
+            ? 'offline'
+            : isNeedsVerify
             ? 'needs_verification'
             : ckMatch.readyState === 'exhausted' || (ckModels.length > 0 && ckAvail.length === 0)
             ? 'exhausted'
             : 'ready';
           const readyState = !pCheck.ok || dupProfile ? 'offline' : cockpitQuotaState;
           const cockpitReady = Boolean(readyState === 'ready');
-          const ckLoggedIn = isNeedsVerify ? false : Boolean(pCheck.ok && profileSignedIn);
-          const canPin = Boolean(pCheck.ok && !dupProfile && !isNeedsVerify && ckLoggedIn && !emailMismatch && readyState === 'ready');
+          const ckLoggedIn = isNeedsVerify || isDisabled ? false : Boolean(pCheck.ok && profileSignedIn);
+          const canPin = Boolean(pCheck.ok && !dupProfile && !isNeedsVerify && !isDisabled && ckLoggedIn && !emailMismatch && readyState === 'ready');
+          const canSwitchAndPin = Boolean(pCheck.ok && !dupProfile && cockpitReady && !emailMismatch);
           const pinReason = !pCheck.ok
             ? pCheck.reason
             : dupProfile
             ? 'Trùng thư mục profileDir thực tế với một nick khác'
+            : isDisabled
+            ? 'Tài khoản đang bị vô hiệu hoá trong Cockpit Tools'
             : isNeedsVerify
             ? 'Cần xác minh web trước khi dùng'
             : emailMismatch
             ? `Cửa sổ riêng đang đăng nhập email khác (${vscdbMeta.email})`
             : !ckLoggedIn
-            ? 'Sẵn sàng trong Cockpit — bấm ▷ mở cửa sổ riêng 1 lần để ghim song song'
+            ? 'Sẵn sàng trong Cockpit — có thể kích hoạt trực tiếp hoặc mở cửa sổ riêng để chạy song song'
             : readyState === 'exhausted'
             ? 'Tài khoản đã hết hạn mức khả dụng'
             : 'Cửa sổ Antigravity độc lập (--user-data-dir riêng · gộp hạn mức từ Cockpit Tools)';
@@ -2271,17 +2395,18 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
             authMode: 'ag-profile',
             builtIn: false,
             profileDir: pCheck.profileDir,
-            byomAccountId: null,
-            byomProviderId: null,
             gcpProject: null,
             email: ckMatch.email || nick.email || (vscdbMeta && vscdbMeta.email) || null,
             accountName: ckMatch.name || (vscdbMeta && vscdbMeta.name) || null,
             source: 'cockpit',
             cockpitAccountId: ckMatch.accountId,
-            planTier: ckMatch.planTier || (vscdbMeta && vscdbMeta.planTier) || null,
+            planTier: resolvedPlan,
             isCurrent: false,
+            disabled: isDisabled,
             readyState,
             cockpitReady,
+            canSwitchAndPin,
+            emailMismatch,
             quotaGrid: ckMatch.quotaGrid,
             lastSwitchedAt: ckMatch.lastSwitchedAt,
             lastRefreshedAt: ckMatch.lastRefreshedAt || capturedAt,
@@ -2290,7 +2415,7 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
             pinReason,
             capturedAt,
             models: ckModels,
-            availableModels: canPin ? ckAvail : [],
+            availableModels: canPin || canSwitchAndPin ? ckAvail : [],
           };
         }
 
@@ -2301,7 +2426,8 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
             vscdbMeta.email.trim().toLowerCase() !== nick.email.trim().toLowerCase()
         );
         const canPin = Boolean(pCheck.ok && !dupProfile && loggedIn && !savedEmailMismatch);
-        const basePool = nativeAgModels.length ? nativeAgModels : DEFAULT_AG_MODELS;
+        const localPlan = (vscdbMeta && vscdbMeta.planTier) || null;
+        const basePool = buildLocalAgModelsForPlan(nativeAgModels, localPlan);
         const profileModels = basePool.map((m) => makeNullQuotaModel(m.id, m.displayName, m.provider));
         const pinReason = !pCheck.ok
           ? pCheck.reason
@@ -2311,7 +2437,7 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
           ? `Cửa sổ riêng đang đăng nhập email khác (${vscdbMeta.email})`
           : loggedIn
           ? 'Cửa sổ Antigravity độc lập (--user-data-dir riêng · chạy song song Acc #2)'
-          : 'Chưa login Google trong cửa sổ Antigravity #2 (bấm Mở & Login)';
+          : 'Chưa login Google trong cửa sổ Antigravity #2 (bấm Mở cửa sổ để đăng nhập)';
 
         return {
           id: nick.id,
@@ -2320,12 +2446,11 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
           authMode: 'ag-profile',
           builtIn: false,
           profileDir: pCheck.profileDir,
-          byomAccountId: null,
-          byomProviderId: null,
           gcpProject: null,
           email: nick.email || (vscdbMeta && vscdbMeta.email) || null,
           accountName: (vscdbMeta && vscdbMeta.name) || null,
-          planTier: (vscdbMeta && vscdbMeta.planTier) || null,
+          planTier: localPlan,
+          emailMismatch: savedEmailMismatch,
           loggedIn,
           canPin,
           pinReason,
@@ -2335,51 +2460,21 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
         };
       }
 
-      if (authMode === 'byom-chatgpt') {
-        const acc = nick.byomAccountId ? byomAccounts.find((x) => x.id === nick.byomAccountId) : null;
-        const loggedIn = Boolean(acc && acc.status === 'connected');
-        const canPin = loggedIn;
-        return {
-          id: nick.id,
-          label: nick.label || nick.id,
-          provider: 'chatgpt',
-          authMode: 'byom-chatgpt',
-          builtIn: false,
-          profileDir: null,
-          byomAccountId: nick.byomAccountId || null,
-          byomProviderId: null,
-          gcpProject: null,
-          email: (acc && acc.email) || nick.email || null,
-          loggedIn,
-          canPin,
-          pinReason: loggedIn
-            ? acc.active
-              ? 'Đang active trong pool agy-byom'
-              : 'Tự chuyển active qua agy-byom chatgpt use khi giao việc'
-            : 'Chưa kết nối trong pool agy-byom',
-          capturedAt,
-          models: gptByomModels,
-          availableModels: loggedIn && canPin ? filterNickAvailableModels(gptByomModels) : [],
-        };
-      }
-
       // ag-windows-user or any un-isolated profile
       const winRoot = nick.profileDir || PATHS.nick2Root || '';
       const loggedIn = Boolean(winRoot && fs.existsSync(path.join(winRoot, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')));
       return {
         id: nick.id,
         label: nick.label || nick.id,
-        provider: nick.provider || 'antigravity',
+        provider: 'antigravity',
         authMode: authMode === 'ag-windows-user' ? 'ag-windows-user' : authMode,
         builtIn: false,
         profileDir: nick.profileDir || null,
-        byomAccountId: null,
-        byomProviderId: null,
         gcpProject: null,
         email: nick.email || null,
         loggedIn,
         canPin: false,
-        pinReason: 'Windows dùng chung keyring gemini:antigravity cho cùng OS user; cần dùng ADC hoặc API key riêng để ghim độc lập',
+        pinReason: 'Windows dùng chung keyring gemini:antigravity cho cùng OS user; cần dùng cửa sổ riêng hoặc ADC để cô lập',
         capturedAt,
         models: nativeAgModels,
         availableModels: [],
@@ -2387,7 +2482,7 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
     })
   );
 
-  // 3b. Auto-discover remaining Cockpit Antigravity accounts as isolated `ag-ck-*` nicks (placed right after ag-default)
+  // 3b. Auto-discover remaining Cockpit Antigravity accounts as `ag-ck-*` nicks (placed right after ag-default)
   const unclaimedAgCockpit = otherAgCockpit.filter((acc) => Boolean(acc && !matchedCockpitAgIds.has(acc.accountId)));
   const autoCkAgNicks = (
     await Promise.all(
@@ -2403,8 +2498,9 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
         const vscdbMeta = vscdb ? readVscdbAccountMeta(vscdb) : null;
 
         const isNeedsVerify = acc.readyState === 'needs_verification';
+        const isDisabled = Boolean(acc.disabled);
         let profileSignedIn = false;
-        if (pCheck.ok && !isNeedsVerify) {
+        if (pCheck.ok && !isNeedsVerify && !isDisabled) {
           if (typeof options.checkAgProfileLogin === 'function') {
             profileSignedIn = Boolean(await options.checkAgProfileLogin(ckProfileDir, { id: ckId, email: acc.email, authMode: 'ag-profile' }));
           } else if (demoProfileSignedIn) {
@@ -2420,9 +2516,15 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
             acc.email &&
             vscdbMeta.email.trim().toLowerCase() !== acc.email.trim().toLowerCase()
         );
-        const accModels = isNeedsVerify ? [] : buildCockpitAccountModels(acc, nativeAgModels);
-        const avail = isNeedsVerify ? [] : filterNickAvailableModels(accModels);
-        const readyState = isNeedsVerify
+        const resolvedPlan = acc.planTier || (vscdbMeta && vscdbMeta.planTier) || null;
+        const accModels =
+          isNeedsVerify || isDisabled
+            ? []
+            : buildCockpitAccountModels({ ...acc, planTier: resolvedPlan }, nativeAgModels);
+        const avail = isNeedsVerify || isDisabled ? [] : filterNickAvailableModels(accModels);
+        const readyState = isDisabled
+          ? 'offline'
+          : isNeedsVerify
           ? 'needs_verification'
           : !pCheck.ok || dupProfile
           ? 'offline'
@@ -2430,18 +2532,21 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
           ? 'exhausted'
           : 'ready';
         const cockpitReady = Boolean(readyState === 'ready');
-        const loggedIn = isNeedsVerify ? false : Boolean(pCheck.ok && profileSignedIn);
-        const canPin = Boolean(pCheck.ok && !dupProfile && !isNeedsVerify && loggedIn && !emailMismatch && readyState === 'ready');
+        const loggedIn = isNeedsVerify || isDisabled ? false : Boolean(pCheck.ok && profileSignedIn);
+        const canPin = Boolean(pCheck.ok && !dupProfile && !isNeedsVerify && !isDisabled && loggedIn && !emailMismatch && readyState === 'ready');
+        const canSwitchAndPin = Boolean(pCheck.ok && !dupProfile && cockpitReady && !emailMismatch);
         const pinReason = !pCheck.ok
           ? pCheck.reason
           : dupProfile
           ? 'Trùng thư mục profileDir thực tế với một nick khác'
+          : isDisabled
+          ? 'Tài khoản đang bị vô hiệu hoá trong Cockpit Tools'
           : isNeedsVerify
           ? 'Cần xác minh web trước khi dùng'
           : emailMismatch
           ? `Cửa sổ riêng đang đăng nhập email khác (${vscdbMeta.email})`
           : !loggedIn
-          ? 'Sẵn sàng trong Cockpit — bấm ▷ mở cửa sổ riêng 1 lần để ghim song song'
+          ? 'Sẵn sàng trong Cockpit — có thể kích hoạt trực tiếp hoặc mở cửa sổ riêng để chạy song song'
           : readyState === 'exhausted'
           ? 'Tài khoản đã hết hạn mức khả dụng'
           : 'Cửa sổ Antigravity độc lập (--user-data-dir riêng · chạy song song)';
@@ -2453,17 +2558,18 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
           authMode: 'ag-profile',
           builtIn: true,
           profileDir: ckProfileDir,
-          byomAccountId: null,
-          byomProviderId: null,
           gcpProject: null,
           email: acc.email || null,
           accountName: acc.name || (vscdbMeta && vscdbMeta.name) || null,
           source: 'cockpit',
           cockpitAccountId: acc.accountId,
-          planTier: acc.planTier || (vscdbMeta && vscdbMeta.planTier) || null,
+          planTier: resolvedPlan,
           isCurrent: false,
+          disabled: isDisabled,
           readyState,
           cockpitReady,
+          canSwitchAndPin,
+          emailMismatch,
           quotaGrid: acc.quotaGrid,
           lastSwitchedAt: acc.lastSwitchedAt,
           lastRefreshedAt: acc.lastRefreshedAt || capturedAt,
@@ -2472,7 +2578,7 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
           pinReason,
           capturedAt,
           models: accModels,
-          availableModels: canPin ? avail : [],
+          availableModels: canPin || canSwitchAndPin ? avail : [],
         };
       })
     )
@@ -2481,7 +2587,7 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
     catalog.splice(1, 0, ...autoCkAgNicks);
   }
 
-  // 3c. Auto-discover remaining Cockpit Codex accounts as isolated `cx-ck-*` nicks
+  // 3c. Auto-discover remaining Cockpit GPT · Codex accounts as `cx-ck-*` nicks
   const unclaimedCxCockpit = otherCxCockpit.filter((acc) => Boolean(acc && !matchedCockpitCxIds.has(acc.accountId)));
   const autoCkCxNicks = (
     await Promise.all(
@@ -2493,7 +2599,8 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
         const pCheck = inspectNickProfileDir({ id: cxId, authMode: 'codex-home' });
         const cxProfileDir = pCheck.profileDir || path.join(store.DATA_DIR, 'nicks', cxId);
         const dupProfile = Boolean(pCheck.ok && pCheck.realKey && (realProfileOwners.get(pCheck.realKey) || new Set()).size > 0);
-        const localCxHomeEmail = pCheck.ok ? readCodexAuthEmail(cxProfileDir) : null;
+        const localCxHomeMeta = pCheck.ok ? readCodexAuthMeta(cxProfileDir) : { email: null, planTier: null };
+        const localCxHomeEmail = localCxHomeMeta.email;
 
         let profileSignedIn = false;
         if (pCheck.ok) {
@@ -2514,21 +2621,23 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
             acc.email &&
             localCxHomeEmail.trim().toLowerCase() !== acc.email.trim().toLowerCase()
         );
-        const cxModels = DEFAULT_CODEX_MODELS.map((m) =>
-          normalizeCatalogModel({
-            id: m.id,
-            displayName: m.displayName,
-            provider: 'gpt',
-            quotaRemaining: acc.shortPct !== null ? `${acc.shortPct}%` : null,
-            quotaResets: acc.shortResetAt || null,
-            weeklyRemaining: acc.weeklyPct !== null ? `${acc.weeklyPct}%` : null,
-            weeklyResets: acc.weeklyResetAt || null,
-          })
+        const resolvedPlan = acc.planTier || localCxHomeMeta.planTier || 'PLUS';
+        const cxModels = buildGptCodexModelsForPlan({
+          planTier: resolvedPlan,
+          shortPct: acc.shortPct,
+          shortResetAt: acc.shortResetAt,
+          weeklyPct: acc.weeklyPct,
+          weeklyResetAt: acc.weeklyResetAt,
+        });
+        const isExhausted = Boolean(
+          acc.readyState === 'exhausted' ||
+            (acc.shortPct !== null && acc.shortPct <= 0) ||
+            (acc.weeklyPct !== null && acc.weeklyPct <= 0)
         );
-        const avail = filterNickAvailableModels(cxModels);
+        const avail = isExhausted ? [] : filterNickAvailableModels(cxModels);
         const readyState = !pCheck.ok || dupProfile
           ? 'offline'
-          : acc.readyState === 'exhausted' || (cxModels.length > 0 && avail.length === 0)
+          : isExhausted || (cxModels.length > 0 && avail.length === 0)
           ? 'exhausted'
           : 'ready';
         const cockpitReady = Boolean(readyState === 'ready');
@@ -2541,29 +2650,28 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
           : emailMismatch
           ? `CODEX_HOME riêng đang đăng nhập email khác (${localCxHomeEmail})`
           : !loggedIn
-          ? 'Sẵn sàng trong Cockpit — bấm ▷ đăng nhập CODEX_HOME riêng 1 lần để ghim song song'
+          ? 'Sẵn sàng trong Cockpit — mở cửa sổ đăng nhập CODEX_HOME riêng 1 lần để ghim song song'
           : readyState === 'exhausted'
-          ? 'Tài khoản Codex đã hết hạn mức khả dụng'
+          ? 'Tài khoản GPT · Codex đã hết hạn mức khả dụng'
           : 'Cô lập qua CODEX_HOME riêng';
 
         return {
           id: cxId,
           label: acc.email || cxId,
-          provider: 'codex',
+          provider: 'gpt',
           authMode: 'codex-home',
           builtIn: true,
           profileDir: cxProfileDir,
-          byomAccountId: null,
-          byomProviderId: null,
           gcpProject: null,
           email: acc.email || null,
           accountName: acc.name || null,
           source: 'cockpit',
           cockpitAccountId: acc.accountId,
-          planTier: acc.planTier,
+          planTier: resolvedPlan,
           isCurrent: false,
           readyState,
           cockpitReady,
+          emailMismatch,
           quotaGrid: acc.quotaGrid,
           lastSwitchedAt: acc.lastSwitchedAt,
           lastRefreshedAt: acc.lastRefreshedAt || capturedAt,
@@ -2578,72 +2686,22 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
     )
   ).filter(Boolean);
   catalog.push(...autoCkCxNicks);
-
   catalog.push(...resolvedCustom);
 
-  // 4. Auto-discover unclaimed non-`chatgpt-sub` BYOM routes so pre-existing BYOM API providers remain selectable
-  const unclaimedBySlug = new Map();
-  for (const m of allByomModels) {
-    const mid = String(m.id || '').trim().toLowerCase();
-    if (gptPoolRouteIds.has(mid)) continue;
-    if (claimedBySavedApiRoutes.has(mid)) continue;
-    if (gwRouteCfg.hasConfig && gwRouteCfg.chatgptSubRoutes.has(mid)) continue;
-    const rawSlug = stripEffortSuffix(mid);
-    const safeSlug = rawSlug.replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 34) || 'custom';
-    if (!unclaimedBySlug.has(safeSlug)) {
-      unclaimedBySlug.set(safeSlug, { rawSlug, models: [] });
-    }
-    unclaimedBySlug.get(safeSlug).models.push(makeNullQuotaModel(m.id, m.displayName, m.provider));
-  }
-
-  for (const [safeSlug, group] of unclaimedBySlug.entries()) {
-    let autoId = `byom-${safeSlug}`;
-    if (seenIds.has(autoId)) continue;
-    seenIds.add(autoId);
-    const meta = gwRouteCfg.slugMeta.get(group.rawSlug) || null;
-    const baseDisplay = String(group.models[0].displayName || group.rawSlug).replace(/\s*\((?:Low|Medium|High|Extra)\)\s*$/i, '').trim();
-    const savedOverride = savedById.get(autoId);
-    catalog.push({
-      id: autoId,
-      label: (savedOverride && savedOverride.label) || (meta && meta.label ? `${meta.label} (BYOM)` : `${baseDisplay} (BYOM)`),
-      provider: inferNickProviderFromModels(group.models),
-      authMode: 'byom-api',
-      builtIn: true,
-      profileDir: null,
-      byomAccountId: null,
-      byomProviderId: (meta && meta.providerId) || null,
-      gcpProject: null,
-      email: null,
-      planTier: 'API',
-      loggedIn: true,
-      canPin: true,
-      pinReason: 'Ghim qua route model riêng sẵn có trên agy-byom',
-      capturedAt,
-      models: group.models,
-      availableModels: filterNickAvailableModels(group.models),
-    });
-  }
-
-  return catalog.map((n) => {
-    if (!n.planTier) {
-      if (n.authMode === 'byom-api' || n.authMode === 'ag-adc') n.planTier = 'API';
-      else if (n.authMode === 'byom-chatgpt' && n.loggedIn) n.planTier = 'PLUS';
-    }
-    return finalizeCatalogNick(n);
-  });
+  return catalog.map((n) => finalizeCatalogNick(n));
 }
 
 async function getAllStatus() {
-  const [agy, agyQuota, byomAccounts, byomGateway, codex, gh, ideSignedIn, agentSignedIn] = await Promise.all([
+  const [agy, agyQuota, codex, gh, ideSignedIn, agentSignedIn] = await Promise.all([
     getAgyVersion(),
     getAgyQuota(),
-    getByomAccounts(),
-    getByomGateway(),
     getCodexStatus(),
     getGhStatus(),
     appSignedIn('Antigravity IDE'),
     appSignedIn('Antigravity'),
   ]);
+  const byomAccounts = { ok: true, accounts: [], pool: null };
+  const byomGateway = await getByomGateway();
   const surfaces = buildSurfaces({ agy, byomAccounts, byomGateway, codex, gh, ideSignedIn, agentSignedIn });
   return { checkedAt: new Date().toISOString(), agy, agyQuota, byomAccounts, byomGateway, codex, gh, surfaces, codexMcp: getCodexMcpStatus() };
 }
@@ -2665,9 +2723,14 @@ module.exports = {
   getCodexMcpStatus,
   appSignedIn,
   cockpitNickId,
+  normalizePlanTier,
+  canonicalizeCockpitModelMetric,
+  readCodexAuthMeta,
   readCodexAuthEmail,
   readVscdbAccountMeta,
   readCockpitOverview,
+  buildCockpitAccountModels,
+  buildGptCodexModelsForPlan,
   buildAgQuotaGridFromModels,
   resolveNickCatalog,
   getAllStatus,

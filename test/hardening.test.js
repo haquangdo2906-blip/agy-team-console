@@ -40,12 +40,14 @@ test('store.normalizeTask handles defaults, invalid status, and collision names'
   assert.ok(t.agents[1].name.length <= 24);
 });
 
-test('store.availableModels filters zero 5h or weekly buckets while preserving unknown/null quota', () => {
+test('store.availableModels filters zero 5h or weekly buckets, strips byom/bddevlab, and preserves unknown/null quota', () => {
   const models = [
     { id: 'gemini-4-neon-high', quotaRemaining: '100%', weeklyRemaining: '50%' },
     { id: 'gemini-4-carbon-high', quotaRemaining: '0%', weeklyRemaining: '90%' },
     { id: 'claude-opus-5-5-high', quotaRemaining: '40%', weeklyRemaining: '0%' },
+    { id: 'gpt-5.3-codex', quotaRemaining: null, weeklyRemaining: null },
     { id: 'byom/gpt-6.2-sol-high', quotaRemaining: null, weeklyRemaining: null },
+    { id: 'bddevlab-custom', displayName: 'BDDevLab Custom', quotaRemaining: '100%', weeklyRemaining: '100%' },
   ];
   const parsed = models.map((m) => ({
     ...m,
@@ -54,7 +56,7 @@ test('store.availableModels filters zero 5h or weekly buckets while preserving u
     weeklyPercent: store.parsePercent(m.weeklyRemaining),
   }));
   const availWithGpt = store.availableModels(parsed, { gptConnected: true }).map((m) => m.id);
-  assert.deepStrictEqual(availWithGpt, ['gemini-4-neon-high', 'byom/gpt-6.2-sol-high']);
+  assert.deepStrictEqual(availWithGpt, ['gemini-4-neon-high', 'gpt-5.3-codex']);
   const availNoGpt = store.availableModels(parsed, { gptConnected: false }).map((m) => m.id);
   assert.deepStrictEqual(availNoGpt, ['gemini-4-neon-high']);
 });
