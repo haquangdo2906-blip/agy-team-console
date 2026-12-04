@@ -1221,8 +1221,10 @@ function renderTopbarState() {
   if (tabOffice) {
     const officeUp = Boolean(S.office && S.office.running);
     tabOffice.replaceChildren(
-      h('span', {}, 'Văn phòng'),
-      officeUp ? h('span', { class: 'tab-badge ok' }, '3D') : null
+      ...[
+        h('span', {}, 'Văn phòng'),
+        officeUp ? h('span', { class: 'tab-badge ok' }, '3D') : null,
+      ].filter(Boolean)
     );
   }
 
@@ -1253,12 +1255,14 @@ function renderTopbarState() {
       activePill.classList.toggle('is-live', isLive);
       const pctCls = activeAg.readyQuotaPct < 25 ? 'low' : '';
       activePill.replaceChildren(
-        h('span', { class: 'top-nick-dot', 'aria-hidden': 'true' }),
-        h('span', { id: 'top-nick-email', class: 'top-nick-email' }, activeAg.primaryTitle),
-        activeAg.planTier ? planBadgeEl(activeAg.planTier) : null,
-        activeAg.readyState === 'ready' || activeAg.readyState === 'exhausted'
-          ? h('span', { class: `top-nick-pct ${pctCls}`.trim() }, `${activeAg.readyQuotaPct}%`)
-          : null
+        ...[
+          h('span', { class: 'top-nick-dot', 'aria-hidden': 'true' }),
+          h('span', { id: 'top-nick-email', class: 'top-nick-email' }, activeAg.primaryTitle),
+          activeAg.planTier ? planBadgeEl(activeAg.planTier) : null,
+          activeAg.readyState === 'ready' || activeAg.readyState === 'exhausted'
+            ? h('span', { class: `top-nick-pct ${pctCls}`.trim() }, `${activeAg.readyQuotaPct}%`)
+            : null,
+        ].filter(Boolean)
       );
       activePill.title = tx(
         `Đang bật: ${activeAg.primaryTitle} (${activeAg.planTier || activeAg.platformLabel}) — bấm để đổi hoặc kích hoạt nick khác`,
@@ -3631,9 +3635,11 @@ function updateCockpitReadyBannerChips(views) {
   const verifyViews = views.filter((v) => v.readyState === 'needs_verification');
 
   countsHost.replaceChildren(
-    h('span', { class: 'ck-stat' }, `Tất cả: ${totalCount}`),
-    h('span', { class: 'ck-stat ready' }, `Sẵn sàng (>=${S.readyMinPct}%): ${filteredReady.length}`),
-    verifyViews.length > 0 ? h('span', { class: 'ck-stat verify' }, `Cần xác minh: ${verifyViews.length}`) : null
+    ...[
+      h('span', { class: 'ck-stat' }, `Tất cả: ${totalCount}`),
+      h('span', { class: 'ck-stat ready' }, `Sẵn sàng (>=${S.readyMinPct}%): ${filteredReady.length}`),
+      verifyViews.length > 0 ? h('span', { class: 'ck-stat verify' }, `Cần xác minh: ${verifyViews.length}`) : null,
+    ].filter(Boolean)
   );
 
   stripHost.replaceChildren(
