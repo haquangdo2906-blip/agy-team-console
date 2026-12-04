@@ -10,12 +10,14 @@ const LOCALAPPDATA = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppDat
 const INSTALL_DIR = path.join(LOCALAPPDATA, 'agent-office');
 const PORT = 4600;
 const URL = `http://localhost:${PORT}`;
+const DEFAULT_LOW_LAG = true;
 const DEMO_FLOOR = path.join(os.homedir(), '.gemini', 'antigravity', 'scratch', 'multiagent-codex-demo', 'repo');
 const DEFAULT_FLOOR = fs.existsSync(DEMO_FLOOR) ? DEMO_FLOOR : os.homedir();
 
 let child = null;
 let activeFloor = null;
 let logTail = [];
+let lastUpAt = 0;
 
 function normalizeFloorPath(p) {
   const resolved = path.resolve(String(p));
@@ -37,8 +39,8 @@ function redactSecrets(text) {
   return String(text)
     .replace(/GH_TOKEN=\S+/gi, 'GH_TOKEN=••••')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer ••••')
-    .replace(/(["']password["']\s*[:=]\s*)(["'])[^"']*\2/gi, '$1$2••••$2')
-    .replace(/(password\s*[:=]\s*)\S+/gi, '$1••••')
+    .replace(/(["'](?:password|csrfToken|auth_token)["']\s*[:=]\s*)(["'])[^"']*\2/gi, '$1$2••••$2')
+    .replace(/((?:password|csrfToken|auth_token|x-antigravity-csrf-token)\s*[:=]\s*)\S+/gi, '$1••••')
     .replace(/(key=)[^\s&#]+/gi, '$1••••')
     .replace(/github_pat_[A-Za-z0-9_]{20,}/g, '••••')
     .replace(/gh[pousr]_[A-Za-z0-9]{20,}/g, '••••')
@@ -57,21 +59,33 @@ function entryPath() {
 }
 
 async function isUp() {
+  if (lastUpAt > 0 && Date.now() - lastUpAt < 1000 && (!child || child.exitCode === null)) {
+    return true;
+  }
   try {
     const r = await fetch(`${URL}/api/login`, {
       method: 'GET',
       redirect: 'error',
       signal: AbortSignal.timeout(1500),
     });
-    if (r.status !== 200) return false;
+    if (r.status !== 200) {
+      lastUpAt = 0;
+      return false;
+    }
     const ct =
       r.headers && typeof r.headers.get === 'function'
         ? r.headers.get('content-type')
         : r.headers && (r.headers['content-type'] || r.headers['Content-Type']);
-    if (!ct || !String(ct).toLowerCase().includes('application/json')) return false;
+    if (!ct || !String(ct).toLowerCase().includes('application/json')) {
+      lastUpAt = 0;
+      return false;
+    }
     const body = await r.json();
-    return Boolean(body && typeof body === 'object' && typeof body.accounts === 'boolean' && typeof body.shared === 'boolean');
+    const up = Boolean(body && typeof body === 'object' && typeof body.accounts === 'boolean' && typeof body.shared === 'boolean');
+    lastUpAt = up ? Date.now() : 0;
+    return up;
   } catch {
+    lastUpAt = 0;
     return false;
   }
 }
@@ -108,6 +122,7 @@ async function status(floor) {
     activeFloor: startedByApp ? activeFloor : null,
     url: URL,
     floor,
+    lowLagDefault: DEFAULT_LOW_LAG,
     hasPassword: Boolean(readPassword(floor)),
     log: logTail.slice(-12).map(redactSecrets),
   };
@@ -124,6 +139,7 @@ async function start(floor, agent = 'codex') {
   const safeAgent = typeof agent === 'string' && /^[a-z0-9_-]{1,32}$/i.test(agent) ? agent : 'codex';
   excludeFromGit(resolvedFloor);
   logTail = [];
+  lastUpAt = 0;
   const childEnv = { ...process.env, AGENT_OFFICE_NO_OPEN: '1' };
   if (!childEnv.GH_TOKEN) {
     const gitCred = await sysStatus.readGitCredentialGithub();
@@ -149,6 +165,7 @@ async function start(floor, agent = 'codex') {
   spawned.on('error', (err) => logTail.push(redactSecrets(`(agent-office lỗi: ${err.message})`)));
   spawned.on('exit', (code) => {
     if (child === spawned) activeFloor = null;
+    lastUpAt = 0;
     logTail.push(redactSecrets(`(agent-office thoát, mã ${code})`));
   });
   for (let i = 0; i < 40; i++) {
@@ -170,6 +187,7 @@ async function start(floor, agent = 'codex') {
 }
 
 function stop() {
+  lastUpAt = 0;
   if (child && child.exitCode === null) {
     const proc = child;
     child = null;
@@ -198,4 +216,17 @@ function stop() {
   return { ok: false, error: 'Office không do app khởi động; tắt nó ở cửa sổ đã mở nó.' };
 }
 
-module.exports = { PORT, URL, DEFAULT_FLOOR, entryPath, isUp, readPassword, redactSecrets, canAutoLoginFloor, status, start, stop };
+module.exports = {
+  PORT,
+  URL,
+  DEFAULT_LOW_LAG,
+  DEFAULT_FLOOR,
+  entryPath,
+  isUp,
+  readPassword,
+  redactSecrets,
+  canAutoLoginFloor,
+  status,
+  start,
+  stop,
+};

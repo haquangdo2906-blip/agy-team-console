@@ -4,7 +4,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const invoke = (channel) => (...args) => ipcRenderer.invoke(channel, ...args);
 
-contextBridge.exposeInMainWorld('api', {
+const bridgeApi = {
   statusAll: invoke('status:all'),
   loadModels: invoke('models:load'),
   refreshModelsPrompt: invoke('models:refreshPrompt'),
@@ -14,6 +14,8 @@ contextBridge.exposeInMainWorld('api', {
   saveNick: invoke('nicks:save'),
   deleteNick: invoke('nicks:delete'),
   loginNick: invoke('nicks:login'),
+  activateNick: invoke('nicks:activate'),
+  openNick: invoke('nicks:open'),
   listTasks: invoke('tasks:list'),
   saveTask: invoke('tasks:save'),
   deleteTask: invoke('tasks:delete'),
@@ -27,6 +29,7 @@ contextBridge.exposeInMainWorld('api', {
   agInfo: invoke('ag:info'),
   agConversations: invoke('ag:conversations'),
   agCreate: invoke('ag:create'),
+  agDispatchChat: invoke('ag:dispatchChat'),
   agRunState: invoke('ag:runState'),
   swarmBoard: invoke('swarm:board'),
   swarmTranscript: invoke('swarm:transcript'),
@@ -45,6 +48,7 @@ contextBridge.exposeInMainWorld('api', {
   surfaceLogin: invoke('acct:surfaceLogin'),
   officeStatus: invoke('office:status'),
   officeSetMouseMode: invoke('office:setMouseMode'),
+  officeSetLowLag: invoke('office:setLowLag'),
   officeStart: invoke('office:start'),
   officeStop: invoke('office:stop'),
   officeShow: invoke('office:show'),
@@ -60,4 +64,7 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.on('overlay:changed', handler);
     return () => ipcRenderer.removeListener('overlay:changed', handler);
   },
-});
+};
+
+contextBridge.exposeInMainWorld('api', bridgeApi);
+contextBridge.exposeInMainWorld('agy', bridgeApi);

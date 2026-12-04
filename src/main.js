@@ -64,7 +64,7 @@ if (SELFTEST) {
               agents: [
                 { name: 'cockpit-backend', nickId: 'ag-default', model: 'gemini-4-hydrogen-high', mission: 'Đọc SQLite chỉ-đọc và dựng lưới quota 2x2 chuẩn Cockpit.' },
                 { name: 'cockpit-ui', nickId: betaId, model: 'gemini-4-carbon-high', mission: 'Thiết kế thẻ Gmail ULTRA/PRO/FREE và bảng Việc mới kéo giãn.' },
-                { name: 'ipc-qa', nickId: 'codex-default', model: 'gpt-6.2-sol', mission: 'Kiểm thử cô lập profile và review diff tự động.' },
+                { name: 'ipc-qa', nickId: 'codex-default', model: 'gpt-5.3-codex', mission: 'Kiểm thử cô lập profile và review diff tự động.' },
               ],
             },
             {
@@ -118,6 +118,13 @@ const office = require('./lib/office');
 const officePreload = require('./office-preload');
 const { createOverlayController } = require('./lib/overlay');
 
+let cockpit = null;
+try {
+  cockpit = require('./lib/cockpit');
+} catch {
+  cockpit = null;
+}
+
 let mainWin = null;
 let officeView = null;
 let autoLoginInFlight = false;
@@ -146,6 +153,81 @@ function withPoolLock(fn) {
   const next = poolMutexChain.then(run, run);
   poolMutexChain = next.catch(() => {});
   return next;
+}
+
+const LEGACY_NICK_PURGE_RE = /^(?:bddevlab|bdvdevlab|gpt-5812f5|chatgpt1|nick chatgpt 1|nick api \(byom\))$/i;
+const LEGACY_SUBSTR_PURGE_RE = /bddevlab|bdvdevlab|gpt-5812f5/i;
+
+function purgeLegacyByomDataOnDisk() {
+  try {
+    if (store.FILES && store.FILES.nicks && fs.existsSync(store.FILES.nicks)) {
+      const rawNicksJson = JSON.parse(fs.readFileSync(store.FILES.nicks, 'utf8'));
+      const rawList = Array.isArray(rawNicksJson)
+        ? rawNicksJson
+        : Array.isArray(rawNicksJson && rawNicksJson.nicks)
+        ? rawNicksJson.nicks
+        : null;
+      if (rawList) {
+        let dirtyNicks = false;
+        const cleanedNicks = [];
+        for (const item of rawList) {
+          if (!item || typeof item !== 'object') {
+            dirtyNicks = true;
+            continue;
+          }
+          const idStr = String(item.id || '').trim();
+          const labelStr = String(item.label || '').trim();
+          const authMode = String(item.authMode || '').trim();
+          if (
+            authMode === 'byom-api' ||
+            authMode === 'byom-chatgpt' ||
+            LEGACY_NICK_PURGE_RE.test(idStr) ||
+            LEGACY_NICK_PURGE_RE.test(labelStr) ||
+            LEGACY_SUBSTR_PURGE_RE.test(idStr) ||
+            LEGACY_SUBSTR_PURGE_RE.test(labelStr)
+          ) {
+            dirtyNicks = true;
+            continue;
+          }
+          if (Array.isArray(item.modelIds)) {
+            const nextModels = item.modelIds.filter((m) => !String(m || '').toLowerCase().startsWith('byom/'));
+            if (nextModels.length !== item.modelIds.length) {
+              dirtyNicks = true;
+              cleanedNicks.push({ ...item, modelIds: nextModels });
+              continue;
+            }
+          }
+          cleanedNicks.push(item);
+        }
+        if (dirtyNicks) {
+          store.writeJson(store.FILES.nicks, { version: 1, nicks: cleanedNicks });
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed nicks.json on startup cleanup
+  }
+
+  try {
+    if (store.FILES && store.FILES.models && fs.existsSync(store.FILES.models)) {
+      const rawModelsJson = JSON.parse(fs.readFileSync(store.FILES.models, 'utf8'));
+      if (rawModelsJson && Array.isArray(rawModelsJson.models)) {
+        const cleanedModels = rawModelsJson.models.filter((m) => {
+          if (!m || typeof m !== 'object') return false;
+          const id = String(m.id || '');
+          const name = String(m.displayName || '');
+          if (id.toLowerCase().startsWith('byom/')) return false;
+          if (/bddevlab|bdvdevlab/i.test(id) || /bddevlab|bdvdevlab/i.test(name)) return false;
+          return true;
+        });
+        if (cleanedModels.length !== rawModelsJson.models.length) {
+          store.writeJson(store.FILES.models, { ...rawModelsJson, models: cleanedModels });
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed models.json on startup cleanup
+  }
 }
 
 const RENDERER_INDEX_PATH = path.join(__dirname, 'renderer', 'index.html');
@@ -191,6 +273,10 @@ function officeFloor() {
 function officeMouseMode() {
   return loadSettings().officeMouseMode === 'fps' ? 'fps' : 'drag';
 }
+function officeLowLag() {
+  const s = loadSettings();
+  return s.officeLowLag !== undefined ? Boolean(s.officeLowLag) : true;
+}
 function defaultAgConversationsDir() {
   if (fs.existsSync(swarm.DEFAULT_CONVERSATIONS_ROOT)) return swarm.DEFAULT_CONVERSATIONS_ROOT;
   const parent = path.dirname(swarm.DEFAULT_CONVERSATIONS_ROOT);
@@ -230,17 +316,22 @@ function resetOfficeViewInput(exitLock = true, clearKeys = true) {
 function ensureOfficeView() {
   if (officeView) return officeView;
   const mouseMode = officeMouseMode();
+  const lowLag = officeLowLag();
   officeView = new WebContentsView({
     webPreferences: {
       partition: 'persist:agent-office',
       preload: path.join(__dirname, 'office-preload.js'),
-      additionalArguments: [`--agy-office-mouse=${mouseMode}`],
+      additionalArguments: [`--agy-office-mouse=${mouseMode}`, `--agy-office-lowlag=${lowLag ? '1' : '0'}`],
+      backgroundThrottling: true,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
     },
   });
   officeView.setBackgroundColor('#0e0f12');
+  if (officeView.webContents && typeof officeView.webContents.setBackgroundThrottling === 'function') {
+    officeView.webContents.setBackgroundThrottling(true);
+  }
   officeView.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//.test(url)) shell.openExternal(url);
     return { action: 'deny' };
@@ -253,7 +344,12 @@ function ensureOfficeView() {
   });
   officeView.webContents.on('dom-ready', () => {
     if (!officeView || !officeView.webContents || !isOfficeOrigin(officeView.webContents.getURL())) return;
-    const script = officePreload.buildOfficeInputBootstrapScript({ mouseMode: officeMouseMode() });
+    const isAttached = Boolean(mainWin && !mainWin.isDestroyed() && mainWin.contentView.children.includes(officeView));
+    const script = officePreload.buildOfficeInputBootstrapScript({
+      mouseMode: officeMouseMode(),
+      lowLag: officeLowLag(),
+      paused: !isAttached,
+    });
     officeView.webContents.executeJavaScript(script).catch(() => {});
   });
   officeView.webContents.on('did-finish-load', () => autoLogin());
@@ -366,12 +462,30 @@ function showOffice(bounds) {
   v.setBounds({ x, y, width, height });
   if (!wasAttached) resetOfficeViewInput(false, false);
   const cur = v.webContents.getURL();
-  if (!cur || !isOfficeOrigin(cur)) v.webContents.loadURL(office.URL);
+  if (!cur || !isOfficeOrigin(cur)) {
+    v.webContents.loadURL(office.URL);
+  } else if (!(typeof v.webContents.isDestroyed === 'function' && v.webContents.isDestroyed())) {
+    v.webContents
+      .executeJavaScript(
+        `window.__agySetOfficeLowLag && window.__agySetOfficeLowLag(${JSON.stringify(officeLowLag())}); window.__agySetOfficePaused && window.__agySetOfficePaused(false);`
+      )
+      .catch(() => {});
+  }
   return true;
 }
 
 function hideOffice() {
   resetOfficeViewInput(true);
+  if (
+    officeView &&
+    officeView.webContents &&
+    !(typeof officeView.webContents.isDestroyed === 'function' && officeView.webContents.isDestroyed()) &&
+    isOfficeOrigin(officeView.webContents.getURL())
+  ) {
+    officeView.webContents
+      .executeJavaScript('window.__agySetOfficePaused && window.__agySetOfficePaused(true)')
+      .catch(() => {});
+  }
   if (officeView && mainWin && !mainWin.isDestroyed() && mainWin.contentView.children.includes(officeView)) {
     mainWin.contentView.removeChildView(officeView);
   }
@@ -385,7 +499,28 @@ function selftestOutDir() {
 }
 
 function gptConnected(byom) {
-  return Boolean(byom && byom.ok && byom.accounts.some((a) => a.status === 'connected' && a.active !== false));
+  return Boolean(byom && byom.ok && Array.isArray(byom.accounts) && byom.accounts.some((a) => a.status === 'connected' && a.active !== false));
+}
+
+async function resolveGptConnectedFlag(explicitByom = null) {
+  if (explicitByom && gptConnected(explicitByom)) return true;
+  if (typeof status.getCodexStatus === 'function') {
+    try {
+      const cx = await status.getCodexStatus();
+      if (cx && cx.loggedIn) return true;
+    } catch {
+      // ignore
+    }
+  }
+  if (!explicitByom && typeof status.getByomAccounts === 'function') {
+    try {
+      const byom = await status.getByomAccounts();
+      if (gptConnected(byom)) return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
 }
 
 function isTrustedIpcEvent(event, win = mainWin) {
@@ -517,14 +652,84 @@ async function buildNickCatalogResponse() {
   return { nicks, availableNickModels };
 }
 
+async function resolveNickRecord(idOrObj) {
+  const rawId =
+    typeof idOrObj === 'string'
+      ? idOrObj
+      : idOrObj && typeof idOrObj === 'object' && typeof idOrObj.id === 'string'
+      ? idOrObj.id
+      : '';
+  const nickId = rawId.trim();
+  if (!nickId || !/^[A-Za-z0-9._:-]{1,80}$/.test(nickId)) {
+    throw new Error('Nick ID không hợp lệ');
+  }
+  const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
+  const catalog = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : [];
+  let nick = catalog.find((n) => n && n.id === nickId) || saved.find((n) => n && n.id === nickId) || null;
+  if (!nick && nickId === 'ag-default') nick = { id: 'ag-default', provider: 'antigravity', authMode: 'ag-default', isCurrent: true };
+  if (!nick && nickId === 'codex-default') nick = { id: 'codex-default', provider: 'gpt', authMode: 'codex-default', isCurrent: true };
+  if (!nick && /^ag-ck-[a-z0-9_-]{1,34}$/i.test(nickId)) {
+    nick = { id: nickId, label: nickId, provider: 'antigravity', authMode: 'ag-profile', builtIn: true };
+  }
+  if (!nick && /^cx-ck-[a-z0-9_-]{1,34}$/i.test(nickId)) {
+    nick = { id: nickId, label: nickId, provider: 'gpt', authMode: 'codex-home', builtIn: true };
+  }
+  if (!nick) throw new Error('Không tìm thấy hồ sơ nick.');
+  return { nick, catalog, saved };
+}
+
+async function autoSwitchCockpitNickForTask(normalized, nicks, forceDirectSwitch = null) {
+  if (!cockpit || typeof cockpit.switchCockpitAccount !== 'function') return { switched: false, nicks };
+  if (!Array.isArray(nicks) || !Array.isArray(normalized.agents) || normalized.agents.length === 0) {
+    return { switched: false, nicks };
+  }
+  const nickMap = new Map(nicks.filter((n) => n && n.id).map((n) => [n.id, n]));
+  const agNicksInTask = [];
+  for (const agent of normalized.agents) {
+    const n = agent && agent.nickId ? nickMap.get(agent.nickId) : null;
+    if (n && n.provider === 'antigravity' && !agNicksInTask.some((x) => x.id === n.id)) {
+      agNicksInTask.push(n);
+    }
+  }
+  if (agNicksInTask.length === 0) return { switched: false, nicks };
+
+  // Auto-switch when user chose a single Cockpit Antigravity account that is not yet active (and not forced into secondary isolated window),
+  // OR when nick has `canSwitchAndPin && !nick.loggedIn`.
+  const hasCurrentAgInTask = agNicksInTask.some((n) => Boolean(n.isCurrent));
+  const candidate = agNicksInTask.find((n) => {
+    if (!n.cockpitAccountId || n.isCurrent) return false;
+    if (n.canSwitchAndPin && !n.loggedIn) return true;
+    if (forceDirectSwitch === false) return false;
+    if ((n.cockpitReady === true || n.canSwitchAndPin) && !hasCurrentAgInTask && agNicksInTask.length === 1) {
+      return n.authMode !== 'ag-profile' || Boolean(n.builtIn) || /^ag-ck-/i.test(String(n.id || '')) || forceDirectSwitch === true;
+    }
+    return false;
+  });
+
+  if (!candidate) return { switched: false, nicks };
+
+  await cockpit.switchCockpitAccount(candidate.cockpitAccountId);
+  if (typeof ag.invalidateDaemonCache === 'function') ag.invalidateDaemonCache();
+  if (typeof status.refreshModelsLive === 'function') {
+    await status.refreshModelsLive(store.FILES.models).catch(() => {});
+  }
+  const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
+  const refreshedNicks = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : nicks;
+  return {
+    switched: true,
+    switchedTo: candidate.email || candidate.label || candidate.id,
+    nicks: refreshedNicks,
+  };
+}
+
 function registerIpc() {
   handleIpc('status:all', () => status.getAllStatus());
 
   handleIpc('models:load', async (_e, opts = {}) => {
     const safeOpts = opts && typeof opts === 'object' ? opts : {};
     const m = store.loadModels();
-    const byom = safeOpts.byom || (await status.getByomAccounts());
-    const available = store.availableModels(m.models, { gptConnected: gptConnected(byom) });
+    const isGptConn = await resolveGptConnectedFlag(safeOpts.byom || null);
+    const available = store.availableModels(m.models, { gptConnected: isGptConn });
     return { ...m, available };
   });
   handleIpc('models:refreshPrompt', () => prompt.buildRefreshModelsPrompt(store.FILES.models));
@@ -563,10 +768,10 @@ function registerIpc() {
         if (qRes && qRes.ok === false) {
           throw new Error(qRes.error || 'Không lấy được hạn mức Google Cloud ADC');
         }
-      } else if (nick && (nick.authMode === 'codex-default' || nick.authMode === 'codex-home')) {
+      } else if (nick && (nick.authMode === 'codex-default' || nick.authMode === 'codex-home' || nick.provider === 'gpt')) {
         const cxRes = await status.getCodexStatus();
         if (cxRes && cxRes.ok === false) {
-          throw new Error(cxRes.error || cxRes.login || 'Không kiểm tra được trạng thái Codex');
+          throw new Error(cxRes.error || cxRes.login || 'Không kiểm tra được trạng thái GPT · Codex');
         }
       } else if (typeof status.refreshModelsLive === 'function') {
         await status.refreshModelsLive(store.FILES.models);
@@ -585,50 +790,14 @@ function registerIpc() {
   });
   handleIpc('nicks:save', async (_e, nickInput) => {
     if (!nickInput || typeof nickInput !== 'object') throw new Error('Dữ liệu nick không hợp lệ');
+    if (nickInput.authMode === 'byom-api' || nickInput.authMode === 'byom-chatgpt') {
+      throw new Error('Chế độ BYOM đã được gỡ bỏ; hãy dùng hồ sơ Antigravity hoặc GPT · Codex chính thức.');
+    }
     const id = ensureSafeNickId(nickInput);
-    const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
-    const existing = saved.find((n) => n.id === id) || null;
     const payload = { ...nickInput, id };
     delete payload.profileDir;
     if (payload.authMode === 'codex-home' || payload.authMode === 'ag-adc' || payload.authMode === 'ag-profile') {
       payload.profileDir = createIsolatedNickProfileDir(id);
-    }
-    if (payload.authMode === 'byom-api') {
-      if (payload.apiKey) {
-        if (!payload.defaultModel || typeof payload.defaultModel !== 'string' || !payload.defaultModel.trim()) {
-          throw new Error('Model ID không hợp lệ');
-        }
-        const providerId = payload.byomProviderId || id;
-        const slug = String(payload.defaultModel)
-          .split('/')
-          .pop()
-          .replace(/[^a-z0-9._-]/gi, '-')
-          .replace(/^-+|-+$/g, '')
-          .toLowerCase();
-        if (!slug) throw new Error('Model ID không hợp lệ');
-        const alias = `${id}-${slug}`.slice(0, 60).replace(/-+$/, '');
-        const res = await accounts.addApiProvider({
-          id: providerId,
-          alias,
-          preset: payload.preset || 'gemini',
-          model: payload.defaultModel,
-          apiKey: payload.apiKey,
-        });
-        if (!res.ok) throw new Error(res.output || 'Không thêm được API provider vào agy-byom');
-        payload.byomProviderId = providerId;
-        payload.modelIds = [
-          `byom/${alias}`,
-          `byom/${alias}-low`,
-          `byom/${alias}-medium`,
-          `byom/${alias}-high`,
-          `byom/${alias}-xhigh`,
-        ];
-      } else if (existing) {
-        payload.byomProviderId = existing.byomProviderId;
-        payload.modelIds = existing.modelIds;
-      } else {
-        throw new Error('API key trống');
-      }
     }
     delete payload.apiKey;
     delete payload.token;
@@ -645,21 +814,7 @@ function registerIpc() {
   });
   handleIpc('nicks:login', (_e, idOrObj) =>
     withPoolLock(async () => {
-      const rawId = typeof idOrObj === 'string' ? idOrObj : idOrObj && typeof idOrObj.id === 'string' ? idOrObj.id : '';
-      const nickId = rawId.trim();
-      if (!nickId) throw new Error('Nick ID không hợp lệ');
-      const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
-      const catalog = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : [];
-      let nick = catalog.find((n) => n.id === nickId) || saved.find((n) => n.id === nickId) || null;
-      if (!nick && nickId === 'ag-default') nick = { id: 'ag-default', authMode: 'ag-default' };
-      if (!nick && nickId === 'codex-default') nick = { id: 'codex-default', authMode: 'codex-default' };
-      if (!nick && /^ag-ck-[a-z0-9_-]{1,34}$/.test(nickId)) {
-        nick = { id: nickId, label: nickId, provider: 'antigravity', authMode: 'ag-profile', builtIn: true };
-      }
-      if (!nick && /^cx-ck-[a-z0-9_-]{1,34}$/.test(nickId)) {
-        nick = { id: nickId, label: nickId, provider: 'codex', authMode: 'codex-home', builtIn: true };
-      }
-      if (!nick) throw new Error('Không tìm thấy hồ sơ nick.');
+      let { nick, catalog } = await resolveNickRecord(idOrObj);
       if (nick.authMode === 'ag-profile' || nick.authMode === 'codex-home') {
         const safeId = ensureSafeNickId(nick);
         nick = { ...nick, id: safeId, profileDir: createIsolatedNickProfileDir(safeId) };
@@ -672,26 +827,95 @@ function registerIpc() {
       return { ok: Boolean(r && r.ok), hint: (r && r.hint) || '' };
     })
   );
+  handleIpc('nicks:activate', (_e, idOrObj) =>
+    withPoolLock(async () => {
+      let { nick } = await resolveNickRecord(idOrObj);
+
+      if (nick.cockpitAccountId && nick.provider === 'antigravity' && !nick.isCurrent && cockpit && typeof cockpit.switchCockpitAccount === 'function') {
+        await cockpit.switchCockpitAccount(nick.cockpitAccountId);
+        if (typeof ag.invalidateDaemonCache === 'function') ag.invalidateDaemonCache();
+        if (typeof status.refreshModelsLive === 'function') {
+          await status.refreshModelsLive(store.FILES.models).catch(() => {});
+        }
+        return {
+          ok: true,
+          switchedTo: nick.email || nick.label || nick.id,
+          hint: 'Đã kích hoạt tài khoản trên Antigravity qua Cockpit Tools!',
+          ...(await buildNickCatalogResponse()),
+        };
+      }
+
+      if (
+        (nick.authMode === 'codex-home' || nick.provider === 'gpt' || nick.provider === 'codex') &&
+        !nick.isCurrent &&
+        cockpit &&
+        typeof cockpit.switchCodexAuthFromProfile === 'function'
+      ) {
+        const safeId = ensureSafeNickId(nick);
+        const safeProfileDir = createIsolatedNickProfileDir(safeId);
+        if (fs.existsSync(path.join(safeProfileDir, 'auth.json'))) {
+          await cockpit.switchCodexAuthFromProfile(safeProfileDir);
+          return {
+            ok: true,
+            switchedTo: nick.email || nick.label || nick.id,
+            hint: 'Đã kích hoạt tài khoản GPT · Codex sang phiên mặc định (~/.codex)!',
+            ...(await buildNickCatalogResponse()),
+          };
+        }
+      }
+
+      if (nick.isCurrent) {
+        try {
+          accounts.openNickWindow(nick);
+        } catch {
+          // ignore if app binary is absent
+        }
+        return {
+          ok: true,
+          alreadyCurrent: true,
+          switchedTo: nick.email || nick.label || nick.id,
+          hint: `Tài khoản ${nick.email || nick.label || nick.id} đang kích hoạt sẵn.`,
+          ...(await buildNickCatalogResponse()),
+        };
+      }
+
+      if (nick.authMode === 'ag-profile' || nick.authMode === 'codex-home' || /^ag-ck-[a-z0-9_-]{1,34}$/i.test(nick.id)) {
+        const safeId = ensureSafeNickId(nick);
+        nick = { ...nick, id: safeId, profileDir: createIsolatedNickProfileDir(safeId) };
+      }
+      const openRes = accounts.openNickWindow(nick);
+      return {
+        ok: Boolean(openRes && openRes.ok !== false),
+        switchedTo: nick.email || nick.label || nick.id,
+        hint: (openRes && openRes.hint) || 'Đã mở cửa sổ ứng dụng cho tài khoản.',
+        ...(await buildNickCatalogResponse()),
+      };
+    })
+  );
+  handleIpc('nicks:open', (_e, idOrObj) =>
+    withPoolLock(async () => {
+      let { nick } = await resolveNickRecord(idOrObj);
+      if (
+        nick.authMode === 'ag-profile' ||
+        nick.authMode === 'codex-home' ||
+        (!nick.isCurrent && /^ag-ck-[a-z0-9_-]{1,34}$/i.test(String(nick.id || '')))
+      ) {
+        const safeId = ensureSafeNickId(nick);
+        nick = { ...nick, id: safeId, profileDir: createIsolatedNickProfileDir(safeId) };
+      }
+      const r = accounts.openNickWindow(nick);
+      return {
+        ok: Boolean(r && r.ok !== false),
+        mode: (r && r.mode) || null,
+        hint: (r && r.hint) || 'Đã mở cửa sổ ứng dụng.',
+      };
+    })
+  );
 
   handleIpc('tasks:list', () => store.loadTasks().map((t) => healTaskConversationPath(t)));
   handleIpc('tasks:save', (_e, rawT) =>
     withPoolLock(async () => {
       const t = healTaskConversationPath(rawT);
-      if (t && t.id && !activePoolLocks.has(t.id)) {
-        const prev = store.loadTasks().find((x) => x && x.id === t.id);
-        if (prev && prev.status === 'running' && (!t.status || t.status === 'running')) {
-          const savedNicks = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
-          const catalog = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(savedNicks) : [];
-          const nickById = new Map((Array.isArray(catalog) ? catalog : []).map((n) => [n.id, n]));
-          for (const a of Array.isArray(prev.agents) ? prev.agents : []) {
-            const n = a && a.nickId ? nickById.get(a.nickId) : null;
-            if (n && n.authMode === 'byom-chatgpt' && n.byomAccountId) {
-              activePoolLocks.set(prev.id, { byomAccountId: n.byomAccountId, title: prev.title, lockedAt: Date.now() });
-              break;
-            }
-          }
-        }
-      }
       const saved = store.upsertTask(t);
       if (saved && saved.status !== 'running') {
         activePoolLocks.delete(saved.id);
@@ -708,8 +932,8 @@ function registerIpc() {
   handleIpc('tasks:validate', async (_e, rawT) => {
     const t = healTaskConversationPath(rawT);
     const m = store.loadModels();
-    const byom = await status.getByomAccounts();
-    const ids = new Set(store.availableModels(m.models, { gptConnected: gptConnected(byom) }).map((x) => x.id));
+    const isGptConn = await resolveGptConnectedFlag();
+    const ids = new Set(store.availableModels(m.models, { gptConnected: isGptConn }).map((x) => x.id));
     const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
     const nicks = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : null;
     return store.validateTask(store.normalizeTask(t), ids, nicks);
@@ -754,66 +978,116 @@ function registerIpc() {
   handleIpc('tasks:prepareDispatch', (_e, rawT) =>
     withPoolLock(async () => {
       const normalized = store.normalizeTask(healTaskConversationPath(rawT || {}));
+      if (!normalized.project) normalized.project = defaultAgConversationsDir();
       const savedNicksSync = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
-      // Reserve/check existing lock synchronously BEFORE the first await inside withPoolLock
       pruneStalePoolLocks(store.loadTasks());
       const m = store.loadModels();
-      const byom = await status.getByomAccounts();
-      const ids = new Set(store.availableModels(m.models, { gptConnected: gptConnected(byom) }).map((x) => x.id));
-      const nicks = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(savedNicksSync) : null;
+      const isGptConn = await resolveGptConnectedFlag();
+      const ids = new Set(store.availableModels(m.models, { gptConnected: isGptConn }).map((x) => x.id));
+      let nicks = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(savedNicksSync) : null;
+      if (nicks) {
+        const sw = await autoSwitchCockpitNickForTask(normalized, nicks);
+        nicks = sw.nicks;
+      }
       const v = store.validateTask(normalized, ids, nicks);
       if (!v.ok) throw new Error(v.errors.join(' '));
-
-      if (Array.isArray(nicks) && Array.isArray(normalized.agents)) {
-        let poolNick = null;
-        for (const a of normalized.agents) {
-          if (!a || !a.nickId) continue;
-          const found = nicks.find((n) => n.id === a.nickId);
-          if (found && found.authMode === 'byom-chatgpt' && found.byomAccountId) {
-            if (poolNick && poolNick.byomAccountId !== found.byomAccountId) {
-              throw new Error('Không thể dùng 2 nick ChatGPT pool khác nhau trong cùng một lượt giao việc.');
-            }
-            poolNick = found;
-          }
-        }
-        if (poolNick) {
-          const conflict = findRunningByomPoolConflict(poolNick.byomAccountId, normalized.id, nicks);
-          if (conflict) throw new Error(conflict);
-          const prevLock = activePoolLocks.get(normalized.id) || null;
-          activePoolLocks.set(normalized.id, {
-            byomAccountId: poolNick.byomAccountId,
-            title: normalized.title,
-            lockedAt: Date.now(),
-          });
-          try {
-            const useRes = await accounts.chatgptAction('use', poolNick.byomAccountId);
-            if (!useRes || !useRes.ok) {
-              throw new Error(`Không chuyển được nick ChatGPT "${poolNick.label || poolNick.id}": ${(useRes && useRes.output) || 'lỗi agy-byom'}`);
-            }
-            const verifyByom = await status.getByomAccounts();
-            const confirmed =
-              verifyByom &&
-              verifyByom.ok &&
-              Array.isArray(verifyByom.accounts) &&
-              verifyByom.accounts.some(
-                (acc) => acc.id === poolNick.byomAccountId && acc.active === true && (!acc.status || acc.status === 'connected')
-              );
-            if (!confirmed) {
-              throw new Error(`Không xác nhận được nick ChatGPT "${poolNick.label || poolNick.id}" đang active trong agy-byom.`);
-            }
-          } catch (err) {
-            if (prevLock) activePoolLocks.set(normalized.id, prevLock);
-            else activePoolLocks.delete(normalized.id);
-            throw err;
-          }
-        }
-      }
       return {
         ok: true,
         prompt: prompt.buildTaskPrompt(normalized, store.FILES.models, nicks),
       };
     })
   );
+  handleIpc('ag:dispatchChat', (_e, rawInput) =>
+    withPoolLock(async () => {
+      const unpacked =
+        rawInput && typeof rawInput === 'object' && rawInput.task && typeof rawInput.task === 'object'
+          ? {
+              ...rawInput.task,
+              ...(rawInput.chatMode ? { chatMode: rawInput.chatMode } : {}),
+              ...(rawInput.conversationId !== undefined ? { conversationId: rawInput.conversationId } : {}),
+            }
+          : rawInput || {};
+      const forceDirectSwitch =
+        rawInput && typeof rawInput === 'object' && typeof rawInput.autoActivateCockpit === 'boolean'
+          ? rawInput.autoActivateCockpit
+          : null;
+
+      const healed = healTaskConversationPath(unpacked);
+      const normalized = store.normalizeTask(healed);
+      if (!normalized.project) normalized.project = defaultAgConversationsDir();
+
+      const savedNicks = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
+      let nicks = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(savedNicks) : [];
+      const switchRes = await autoSwitchCockpitNickForTask(normalized, nicks, forceDirectSwitch);
+      nicks = switchRes.nicks;
+
+      const m = store.loadModels();
+      const isGptConn = await resolveGptConnectedFlag();
+      const ids = new Set(store.availableModels(m.models, { gptConnected: isGptConn }).map((x) => x.id));
+      const v = store.validateTask(normalized, ids, nicks);
+      if (!v.ok) throw new Error(v.errors.join(' '));
+
+      const promptText = prompt.buildTaskPrompt(normalized, store.FILES.models, nicks);
+      lastClipboardWrite = String(promptText || '');
+      if (lastClipboardWrite.length > 0) {
+        clipboard.writeText(lastClipboardWrite);
+      }
+
+      const nativeAgent = (normalized.agents || []).find(
+        (a) =>
+          a &&
+          typeof a.model === 'string' &&
+          a.model.trim() &&
+          !a.model.toLowerCase().startsWith('byom/') &&
+          !/^(?:gpt|o1|o3|o4|codex)/i.test(a.model.trim())
+      );
+      const primaryNativeModel = (nativeAgent && nativeAgent.model) || 'gemini-4-hydrogen-high';
+
+      try {
+        const dispatchRes = await ag.dispatchPromptToChat({
+          title: `Việc: ${normalized.title}`,
+          model: primaryNativeModel,
+          prompt: promptText,
+          chatMode: normalized.chatMode,
+          conversationId: normalized.conversationId,
+        });
+        const finalConvId = dispatchRes.conversationId || dispatchRes.id || normalized.conversationId || null;
+        const savedTask = store.upsertTask({
+          ...normalized,
+          status: 'running',
+          conversationId: finalConvId,
+          chatMode: finalConvId ? 'existing' : normalized.chatMode,
+        });
+        return {
+          ok: true,
+          pushed: true,
+          mode: dispatchRes.mode || (normalized.chatMode === 'existing' ? 'existing' : 'created'),
+          conversationId: finalConvId,
+          switchedTo: switchRes.switchedTo || null,
+          prompt: promptText,
+          task: savedTask,
+        };
+      } catch (err) {
+        const rawErr = (err && err.message) || String(err || 'Không kết nối được Antigravity daemon');
+        const safeErr = typeof status.redactSecrets === 'function' ? status.redactSecrets(rawErr) : office.redactSecrets(rawErr);
+        const savedTask = store.upsertTask({
+          ...normalized,
+          status: 'running',
+        });
+        return {
+          ok: true,
+          pushed: false,
+          mode: 'clipboard',
+          conversationId: normalized.conversationId || null,
+          switchedTo: switchRes.switchedTo || null,
+          prompt: promptText,
+          error: safeErr,
+          task: savedTask,
+        };
+      }
+    })
+  );
+
   handleIpc('project:choose', async (_e, current) => {
     const startDir = current && typeof current === 'string' && fs.existsSync(current) ? current : defaultAgConversationsDir();
     const r = await dialog.showOpenDialog({ properties: ['openDirectory'], defaultPath: startDir });
@@ -914,12 +1188,8 @@ function registerIpc() {
       const nickId = rawId.trim();
       let nick = null;
       if (nickId) {
-        const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
-        const catalog = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : [];
-        nick = catalog.find((n) => n && n.id === nickId) || saved.find((n) => n && n.id === nickId) || null;
-        if (!nick && /^ag-ck-[a-z0-9_-]{1,34}$/.test(nickId)) {
-          nick = { id: nickId, label: nickId, provider: 'antigravity', authMode: 'ag-profile', builtIn: true };
-        }
+        const resolved = await resolveNickRecord(nickId).catch(() => null);
+        nick = resolved ? resolved.nick : null;
         if (nick && nick.authMode === 'ag-profile') {
           const safeId = ensureSafeNickId(nick);
           nick = { ...nick, id: safeId, profileDir: createIsolatedNickProfileDir(safeId) };
@@ -930,34 +1200,7 @@ function registerIpc() {
   );
   handleIpc('acct:openAiStudioKeyPage', () => shell.openExternal('https://aistudio.google.com/apikey'));
   handleIpc('acct:chatgptAction', (_e, action, id) =>
-    withPoolLock(async () => {
-      if (action === 'use' || action === 'disable' || action === 'logout') {
-        const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
-        const catalog = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : [];
-        if (action === 'use') {
-          const conflict = findRunningByomPoolConflict(id, null, catalog);
-          if (conflict) throw new Error(conflict);
-        } else {
-          pruneStalePoolLocks(store.loadTasks());
-          for (const [, lockInfo] of activePoolLocks.entries()) {
-            if (lockInfo.byomAccountId === id) {
-              throw new Error(`Không thể ${action} nick ChatGPT đang chạy việc "${lockInfo.title || id}".`);
-            }
-          }
-          const nickById = new Map((Array.isArray(catalog) ? catalog : []).map((n) => [n.id, n]));
-          for (const task of store.loadTasks()) {
-            if (!task || task.status !== 'running') continue;
-            for (const a of Array.isArray(task.agents) ? task.agents : []) {
-              const n = a && a.nickId ? nickById.get(a.nickId) : null;
-              if (n && n.authMode === 'byom-chatgpt' && n.byomAccountId === id) {
-                throw new Error(`Không thể ${action} nick ChatGPT đang chạy việc "${task.title || task.id}".`);
-              }
-            }
-          }
-        }
-      }
-      return accounts.chatgptAction(action, id);
-    })
+    withPoolLock(async () => accounts.chatgptAction(action, id))
   );
   handleIpc('acct:addProvider', (_e, args) => accounts.addApiProvider(args));
   handleIpc('acct:presets', () => accounts.PRESETS);
@@ -966,7 +1209,7 @@ function registerIpc() {
 
   handleIpc('office:status', async () => {
     const st = await office.status(officeFloor());
-    return { ...st, mouseMode: officeMouseMode() };
+    return { ...st, mouseMode: officeMouseMode(), lowLag: officeLowLag() };
   });
   handleIpc('office:setMouseMode', async (_e, mode) => {
     const next = mode === 'fps' ? 'fps' : 'drag';
@@ -979,6 +1222,18 @@ function registerIpc() {
       }
     }
     return { ok: true, mouseMode: next };
+  });
+  handleIpc('office:setLowLag', async (_e, enabled) => {
+    const next = Boolean(enabled);
+    saveSettings({ officeLowLag: next });
+    if (officeView && officeView.webContents && !(typeof officeView.webContents.isDestroyed === 'function' && officeView.webContents.isDestroyed())) {
+      if (isOfficeOrigin(officeView.webContents.getURL())) {
+        await officeView.webContents
+          .executeJavaScript(`window.__agySetOfficeLowLag && window.__agySetOfficeLowLag(${JSON.stringify(next)});`)
+          .catch(() => {});
+      }
+    }
+    return { ok: true, lowLag: next };
   });
   handleIpc('office:start', async () => {
     const r = await office.start(officeFloor(), loadSettings().officeAgent || 'codex');
@@ -1151,6 +1406,9 @@ async function runSelftest(win) {
         result.officeInputGuardInstalled = await officeView.webContents
           .executeJavaScript('Boolean(window.__agyOfficeInputGuardInstalled)')
           .catch(() => false);
+        result.officeLowLag = await officeView.webContents
+          .executeJavaScript('Boolean(window.__agyOfficeInputGuardApi && window.__agyOfficeInputGuardApi.getLowLag())')
+          .catch(() => false);
         try {
           const inner = await officeView.webContents.capturePage();
           const innerFile = path.join(outDir, `${result.shots.length}-office-view.png`);
@@ -1251,9 +1509,9 @@ async function runSelftest(win) {
       }
     }
     const m = store.loadModels();
-    const byom = await status.getByomAccounts();
+    const isGptConn = await resolveGptConnectedFlag();
     result.models = m.models.length;
-    result.availableModels = store.availableModels(m.models, { gptConnected: gptConnected(byom) }).length;
+    result.availableModels = store.availableModels(m.models, { gptConnected: isGptConn }).length;
     result.lsAvailable = ag.getLsInfo().available;
     result.ok = !result.console.some((l) => l.startsWith('[error]') || l.startsWith('[3]') || l.includes(': ERR'));
   } catch (e) {
@@ -1270,6 +1528,8 @@ if (app && typeof app.whenReady === 'function') {
   app.whenReady().then(() => {
     if (SELFTEST && !process.env.AGY_SELFTEST_REAL_ACCOUNTS) {
       process.env.AGY_SELFTEST_DEMO_ACCOUNTS = '1';
+    } else if (!SELFTEST) {
+      purgeLegacyByomDataOnDisk();
     }
     registerIpc();
     const win = createWindow();
@@ -1300,4 +1560,12 @@ if (app && typeof app.whenReady === 'function') {
   });
 }
 
-module.exports = { isOfficeOrigin, isTrustedIpcEvent, registerIpc, createWindow, ensureOfficeView, autoLogin };
+module.exports = {
+  isOfficeOrigin,
+  isTrustedIpcEvent,
+  purgeLegacyByomDataOnDisk,
+  registerIpc,
+  createWindow,
+  ensureOfficeView,
+  autoLogin,
+};

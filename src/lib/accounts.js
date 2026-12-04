@@ -20,7 +20,7 @@ const PROVIDER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,40}$/;
 const ALIAS_RE = /^[a-z0-9][a-z0-9._-]{0,60}$/;
 const NICK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 
-/** Open a visible console window running an interactive login (browser OAuth). */
+/** Open a visible console window running an interactive login or CLI session. */
 function openConsole(title, exe, args = [], extraEnv = null) {
   if (typeof title !== 'string' || !title.trim() || !TITLE_RE.test(title)) {
     throw new Error('Tiêu đề cửa sổ không hợp lệ');
@@ -58,15 +58,14 @@ function openConsole(title, exe, args = [], extraEnv = null) {
   return { ok: true };
 }
 
-function loginChatGPT() {
-  const exe = fs.existsSync(status.PATHS.agyByom) ? status.PATHS.agyByom : 'agy-byom';
-  return openConsole('Dang nhap ChatGPT', exe, ['chatgpt', 'login', '--add', '--sync']);
-}
-
 function loginCodex() {
   const exe = status.resolveCodexBin();
   if (!exe) throw new Error('Không tìm thấy codex.exe');
   return openConsole('Dang nhap Codex', exe, ['login']);
+}
+
+function loginChatGPT() {
+  return loginCodex();
 }
 
 function loginGitHub() {
@@ -77,29 +76,35 @@ function loginGitCredential() {
   return openConsole('Dang nhap Git IDE', 'git', ['credential-manager', 'github', 'login']);
 }
 
+function stripLegacyByomEnv(baseEnv = process.env) {
+  const clean = { ...baseEnv };
+  for (const key of ['CLOUD_CODE_URL', 'GOOGLE_GEMINI_BASE_URL', 'AICODE_ENDPOINT_URL']) {
+    if (typeof clean[key] === 'string' && clean[key].includes('127.0.0.1:24180')) {
+      delete clean[key];
+    }
+  }
+  if (clean.GEMINI_API_KEY === 'agy-byom-local') {
+    delete clean.GEMINI_API_KEY;
+  }
+  return clean;
+}
+
 function openApp(exePath) {
   if (!fs.existsSync(exePath)) throw new Error(`Không tìm thấy ${exePath}`);
-  const child = spawn(exePath, [], { detached: true, stdio: 'ignore' });
+  const child = spawn(exePath, [], {
+    detached: true,
+    stdio: 'ignore',
+    env: stripLegacyByomEnv(process.env),
+  });
   child.on('error', () => {});
   child.unref();
   return { ok: true };
-}
-
-function syncAntigravity() {
-  const exe = fs.existsSync(status.PATHS.agyByom) ? status.PATHS.agyByom : 'agy-byom';
-  return new Promise((resolve) => {
-    execFile(exe, ['sync-antigravity'], { timeout: 60000, windowsHide: true }, (err, stdout, stderr) => {
-      const raw = String(stdout || stderr || (err && err.message) || '');
-      resolve({ ok: !err, output: office.redactSecrets(raw).slice(0, 600) });
-    });
-  });
 }
 
 const AG_APP = path.join(LOCALAPPDATA, 'Programs', 'antigravity', 'Antigravity.exe');
 const AG_IDE_EXE = path.join(LOCALAPPDATA, 'Programs', 'Antigravity IDE', 'Antigravity.exe');
 const AG_ALT_EXE = path.join(LOCALAPPDATA, 'Antigravity', 'Antigravity.exe');
 const AG_PF_EXE = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Antigravity', 'Antigravity.exe');
-const AG_BYOM_CMD = path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'agy-byom', 'launch-antigravity.cmd');
 
 const COCKPIT_TOOLS_URL = 'https://github.com/jlcodes99/cockpit-tools';
 const VERIFY_GOOGLE_URL = 'https://accounts.google.com/AccountChooser';
@@ -121,10 +126,33 @@ function resolveCockpitToolsExe() {
   const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
   const candidates = [
     path.join(localAppData, 'Cockpit Tools', 'Cockpit Tools.exe'),
+    path.join(localAppData, 'Cockpit Tools', 'cockpit-tools.exe'),
     path.join(localAppData, 'Programs', 'Cockpit Tools', 'Cockpit Tools.exe'),
+    path.join(localAppData, 'Programs', 'Cockpit Tools', 'cockpit-tools.exe'),
     path.join(localAppData, 'Programs', 'cockpit-tools', 'Cockpit Tools.exe'),
+    path.join(localAppData, 'Programs', 'cockpit-tools', 'cockpit-tools.exe'),
     path.join(programFiles, 'Cockpit Tools', 'Cockpit Tools.exe'),
+    path.join(programFiles, 'Cockpit Tools', 'cockpit-tools.exe'),
   ];
+
+  const packagesDir = path.join(localAppData, 'Packages');
+  try {
+    if (fs.existsSync(packagesDir)) {
+      for (const entry of fs.readdirSync(packagesDir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !/^OpenAI\.Codex_/i.test(entry.name)) continue;
+        const pkgLocal = path.join(packagesDir, entry.name, 'LocalCache', 'Local');
+        candidates.push(
+          path.join(pkgLocal, 'Cockpit Tools', 'cockpit-tools.exe'),
+          path.join(pkgLocal, 'Cockpit Tools', 'Cockpit Tools.exe'),
+          path.join(pkgLocal, 'Programs', 'Cockpit Tools', 'cockpit-tools.exe'),
+          path.join(pkgLocal, 'Programs', 'Cockpit Tools', 'Cockpit Tools.exe')
+        );
+      }
+    }
+  } catch {
+    // ignore inaccessible Packages directory
+  }
+
   for (const candidate of candidates) {
     try {
       if (candidate && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
@@ -195,13 +223,22 @@ function resolveGcloudExe() {
   return null;
 }
 
+function openAntigravity() {
+  const exe = resolveAntigravityExe();
+  if (exe) return openApp(exe);
+  if (!fs.existsSync(ANTIGRAVITY_CMD)) throw new Error('Không tìm thấy Antigravity IDE');
+  const child = spawn('cmd.exe', ['/c', ANTIGRAVITY_CMD], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    env: stripLegacyByomEnv(process.env),
+  });
+  child.on('error', () => {});
+  child.unref();
+  return { ok: true };
+}
+
 function openAgentApp() {
-  if (fs.existsSync(AG_BYOM_CMD)) {
-    const child = spawn('cmd.exe', ['/c', AG_BYOM_CMD], { detached: true, stdio: 'ignore', windowsHide: true });
-    child.on('error', () => {});
-    child.unref();
-    return { ok: true };
-  }
   const exe = resolveAntigravityExe();
   if (exe) return openApp(exe);
   if (fs.existsSync(ANTIGRAVITY_CMD)) return openAntigravity();
@@ -212,13 +249,7 @@ function openIsolatedAntigravity(nick) {
   const profileDir = resolveProfileDir(nick);
   fs.mkdirSync(path.join(profileDir, 'User'), { recursive: true });
   const exe = resolveAntigravityExe();
-  const childEnv = { ...process.env };
-  if (fs.existsSync(AG_BYOM_CMD) || fs.existsSync(status.PATHS.agyByom)) {
-    if (!childEnv.CLOUD_CODE_URL) childEnv.CLOUD_CODE_URL = 'http://127.0.0.1:24180';
-    if (!childEnv.GOOGLE_GEMINI_BASE_URL) childEnv.GOOGLE_GEMINI_BASE_URL = 'http://127.0.0.1:24180';
-    if (!childEnv.AICODE_ENDPOINT_URL) childEnv.AICODE_ENDPOINT_URL = 'http://127.0.0.1:24180';
-    if (!childEnv.GEMINI_API_KEY) childEnv.GEMINI_API_KEY = 'agy-byom-local';
-  }
+  const childEnv = stripLegacyByomEnv(process.env);
   if (exe) {
     const child = spawn(exe, ['--user-data-dir', profileDir, '--new-window'], {
       detached: true,
@@ -243,6 +274,85 @@ function openIsolatedAntigravity(nick) {
   throw new Error('Không tìm thấy Antigravity.exe để mở cửa sổ độc lập');
 }
 
+function openNickWindow(nick) {
+  if (!nick || typeof nick !== 'object') {
+    throw new Error('Hồ sơ nick không hợp lệ');
+  }
+  const id = String(nick.id || '').trim();
+  const display = String(nick.email || nick.label || id || 'tài khoản').trim();
+  const provider = String(nick.provider || '').toLowerCase();
+  const authMode = String(nick.authMode || '').trim();
+
+  if (authMode === 'ag-default' || (provider === 'antigravity' && nick.isCurrent && authMode !== 'ag-profile')) {
+    const r = openAgentApp();
+    return {
+      ...r,
+      mode: 'ag-default',
+      hint: `Đã mở cửa sổ Antigravity cho ${display}.`,
+    };
+  }
+
+  if (authMode === 'ag-profile' || /^ag-ck-[a-z0-9_-]+$/i.test(id)) {
+    const r = openIsolatedAntigravity(nick);
+    return {
+      ...r,
+      mode: 'ag-isolated',
+      hint: `Đã mở cửa sổ Antigravity độc lập cho ${display}.`,
+    };
+  }
+
+  if (authMode === 'ag-adc') {
+    const profileDir = resolveProfileDir(nick);
+    const agyExe = fs.existsSync(status.PATHS.agy) ? status.PATHS.agy : 'agy';
+    const extraEnv = { CLOUDSDK_CONFIG: profileDir };
+    if (nick.gcpProject) extraEnv.GOOGLE_CLOUD_QUOTA_PROJECT = String(nick.gcpProject);
+    const r = openConsole('Antigravity ADC', agyExe, [], extraEnv);
+    return {
+      ...r,
+      mode: 'ag-adc',
+      profileDir,
+      hint: `Đã mở cửa sổ Antigravity CLI (Google Cloud ADC) cho ${display}.`,
+    };
+  }
+
+  if (
+    provider === 'gpt' ||
+    provider === 'codex' ||
+    provider === 'chatgpt' ||
+    authMode === 'codex-default' ||
+    authMode === 'codex-home' ||
+    /^cx-ck-[a-z0-9_-]+$/i.test(id)
+  ) {
+    const codexExe = status.resolveCodexBin();
+    if (!codexExe) {
+      throw new Error('Không tìm thấy codex.exe trên máy');
+    }
+    if (authMode === 'codex-home' || (nick.profileDir && authMode !== 'codex-default' && !nick.isCurrent)) {
+      const profileDir = resolveProfileDir(nick);
+      const r = openConsole('GPT Codex Profile', codexExe, [], { CODEX_HOME: profileDir });
+      return {
+        ...r,
+        mode: 'codex-isolated',
+        profileDir,
+        hint: `Đã mở cửa sổ GPT · Codex độc lập cho ${display}.`,
+      };
+    }
+    const r = openConsole('GPT Codex', codexExe, []);
+    return {
+      ...r,
+      mode: 'codex-default',
+      hint: `Đã mở cửa sổ GPT · Codex (${display}).`,
+    };
+  }
+
+  const r = openAgentApp();
+  return {
+    ...r,
+    mode: 'ag-default',
+    hint: `Đã mở Antigravity cho ${display}.`,
+  };
+}
+
 /**
  * One sign-in button per provider and surface. Interactive sign-ins open a visible console
  * or the app itself; the user finishes them there.
@@ -260,22 +370,21 @@ async function surfaceLogin(provider, surface, info = {}) {
     case 'antigravity:cli':
     case 'claude:cli':
       return { ...openConsole('Dang nhap Antigravity CLI', fs.existsSync(status.PATHS.agy) ? status.PATHS.agy : 'agy', []), hint: 'Làm theo hướng dẫn đăng nhập trong cửa sổ agy.' };
-    case 'chatgpt:ide':
+    case 'gpt:cli':
+    case 'gpt:agent':
+    case 'chatgpt:cli':
     case 'chatgpt:agent':
-    case 'chatgpt:cli': {
-      if (!safeInfo.connected) return { ...loginChatGPT(), hint: 'Đăng nhập ChatGPT trong trình duyệt; xong thì bấm lại nút để đồng bộ.' };
-      const r = await syncAntigravity();
-      return { ok: r.ok, hint: r.ok ? 'Đã đồng bộ model GPT vào IDE, app và CLI. Mở lại Antigravity để thấy model.' : `Đồng bộ lỗi: ${r.output}` };
-    }
+    case 'chatgpt:ide':
     case 'codex:cli':
     case 'codex:agent':
-      return { ...loginCodex(), hint: 'Đăng nhập Codex trong cửa sổ vừa mở (app và CLI dùng chung đăng nhập).' };
+      return { ...loginCodex(), hint: 'Đăng nhập GPT · Codex trong cửa sổ vừa mở (app và CLI dùng chung đăng nhập).' };
+    case 'gpt:ide':
     case 'codex:ide':
       if (!safeInfo.ideInstalled) {
-        await require('electron').shell.openExternal('https://marketplace.visualstudio.com/items?itemName=openai.chatgpt');
-        return { ok: true, hint: 'Cài extension Codex cho IDE rồi bấm đăng nhập lại.' };
+        await openExternalSafe('https://marketplace.visualstudio.com/items?itemName=openai.chatgpt');
+        return { ok: true, hint: 'Cài extension GPT · Codex cho IDE rồi bấm đăng nhập lại.' };
       }
-      return { ...loginCodex(), hint: 'Extension IDE dùng chung đăng nhập với Codex CLI.' };
+      return { ...loginCodex(), hint: 'Extension IDE dùng chung đăng nhập với GPT · Codex CLI.' };
     case 'github:cli':
     case 'github:agent': {
       const gh = await status.getGhStatus();
@@ -291,21 +400,13 @@ async function surfaceLogin(provider, surface, info = {}) {
   }
 }
 
-function openAntigravity() {
-  if (!fs.existsSync(ANTIGRAVITY_CMD)) throw new Error('Không tìm thấy Antigravity IDE');
-  const child = spawn('cmd.exe', ['/c', ANTIGRAVITY_CMD], { detached: true, stdio: 'ignore', windowsHide: true });
-  child.on('error', () => {});
-  child.unref();
-  return { ok: true };
-}
-
 function chatgptAction(action, accountId) {
   const allowed = new Set(['enable', 'disable', 'use', 'logout', 'reset-cooldown']);
   if (!allowed.has(action)) return Promise.reject(new Error('Hành động không hợp lệ'));
   if (!accountId || typeof accountId !== 'string' || !ACCOUNT_ID_RE.test(accountId)) {
     return Promise.reject(new Error('Account ID không hợp lệ'));
   }
-  const exe = fs.existsSync(status.PATHS.agyByom) ? status.PATHS.agyByom : 'agy-byom';
+  const exe = status.PATHS && status.PATHS.agyByom && fs.existsSync(status.PATHS.agyByom) ? status.PATHS.agyByom : 'agy-byom';
   return new Promise((resolve) => {
     execFile(exe, ['chatgpt', action, '--account', accountId, '--json'], { timeout: 20000, windowsHide: true }, (err, stdout, stderr) => {
       const raw = String(stdout || stderr || (err && err.message) || '');
@@ -314,10 +415,6 @@ function chatgptAction(action, accountId) {
   });
 }
 
-/**
- * Add an API-key provider to agy-byom. The key is passed only through a child-process
- * environment variable (never as an argument, never logged or returned).
- */
 function addApiProvider(opts = {}) {
   const { id, alias, preset, model, apiKey } = opts || {};
   if (id !== undefined && id !== null && id !== '') {
@@ -333,7 +430,7 @@ function addApiProvider(opts = {}) {
   if (!PRESETS.includes(preset)) return Promise.reject(new Error('Preset không hợp lệ'));
   if (!model || typeof model !== 'string' || !/^[\w.\-/:,]+$/.test(model)) return Promise.reject(new Error('Model ID không hợp lệ'));
   if (!apiKey || typeof apiKey !== 'string' || apiKey.length < 8) return Promise.reject(new Error('API key trống'));
-  const exe = fs.existsSync(status.PATHS.agyByom) ? status.PATHS.agyByom : 'agy-byom';
+  const exe = status.PATHS && status.PATHS.agyByom && fs.existsSync(status.PATHS.agyByom) ? status.PATHS.agyByom : 'agy-byom';
   const env = { ...process.env, AGY_TEAM_PROVIDER_KEY: apiKey };
   const cliArgs = ['add-provider'];
   if (id) cliArgs.push('--id', id);
@@ -341,15 +438,10 @@ function addApiProvider(opts = {}) {
   if (alias) cliArgs.push('--alias', alias);
   cliArgs.push('--sync', '--json');
   return new Promise((resolve) => {
-    execFile(
-      exe,
-      cliArgs,
-      { timeout: 60000, windowsHide: true, env },
-      (err, stdout, stderr) => {
-        const scrubbed = String(stdout || stderr || (err && err.message) || '').split(apiKey).join('••••');
-        resolve({ ok: !err, output: office.redactSecrets(scrubbed).slice(0, 800) });
-      }
-    );
+    execFile(exe, cliArgs, { timeout: 60000, windowsHide: true, env }, (err, stdout, stderr) => {
+      const scrubbed = String(stdout || stderr || (err && err.message) || '').split(apiKey).join('••••');
+      resolve({ ok: !err, output: office.redactSecrets(scrubbed).slice(0, 800) });
+    });
   });
 }
 
@@ -418,7 +510,7 @@ async function loginNick(nick) {
     case 'codex-default': {
       return {
         ...loginCodex(),
-        hint: 'Đã mở cửa sổ login cho Codex #1 (phiên mặc định ~/.codex).',
+        hint: 'Đã mở cửa sổ login cho GPT · Codex #1 (phiên mặc định ~/.codex).',
       };
     }
     case 'codex-home': {
@@ -427,7 +519,7 @@ async function loginNick(nick) {
       if (!codexExe) throw new Error('Không tìm thấy codex.exe');
       return {
         ...openConsole('Dang nhap Nick Codex', codexExe, ['login'], { CODEX_HOME: profileDir }),
-        hint: 'Đã mở cửa sổ login cho Codex độc lập (cô lập qua CODEX_HOME riêng, chạy song song cùng Codex #1).',
+        hint: 'Đã mở cửa sổ login cho GPT · Codex độc lập (cô lập qua CODEX_HOME riêng, chạy song song cùng Codex #1).',
       };
     }
     case 'ag-profile': {
@@ -446,24 +538,13 @@ async function loginNick(nick) {
       if (!gcloudExe) {
         return {
           ok: false,
-          hint: 'Máy chưa cài Google Cloud SDK (gcloud). Chuyển sang tab "Cửa sổ AG #2" hoặc "API Key Gemini #2" ngay bên cạnh để login acc thứ 2 không cần gcloud.',
+          hint: 'Máy chưa cài Google Cloud SDK (gcloud). Hãy chuyển sang chế độ Cửa sổ Antigravity #2 để đăng nhập song song không cần gcloud.',
         };
       }
       return {
         ...openConsole('Dang nhap Google Cloud ADC', gcloudExe, ['auth', 'application-default', 'login'], { CLOUDSDK_CONFIG: profileDir }),
         hint: 'Đăng nhập Google Cloud ADC trong cửa sổ vừa mở.',
       };
-    }
-    case 'byom-chatgpt': {
-      if (nick.byomAccountId) {
-        const r = await chatgptAction('use', nick.byomAccountId);
-        return {
-          ok: r.ok,
-          output: r.output,
-          hint: r.ok ? 'Đã chuyển sang nick ChatGPT này trong pool agy-byom.' : `Không chuyển được nick: ${r.output}`,
-        };
-      }
-      return { ...loginChatGPT(), hint: 'Đăng nhập ChatGPT trong trình duyệt; xong thì bấm Check lại mana.' };
     }
     case 'ag-default': {
       try {
@@ -480,7 +561,7 @@ async function loginNick(nick) {
       }
     }
     default:
-      return { ok: false, hint: 'Nick này xác thực bằng API key (tạo hoặc dán lại key ở khung bên cạnh).' };
+      return openNickWindow(nick);
   }
 }
 
@@ -494,6 +575,7 @@ module.exports = {
   openAntigravity,
   openAgentApp,
   openIsolatedAntigravity,
+  openNickWindow,
   resolveAntigravityExe,
   resolveCockpitToolsExe,
   openCockpitTools,
