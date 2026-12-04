@@ -208,3 +208,64 @@ test('writeJsonAsync serializes concurrent writes to the same file cleanly', asy
   assert.strictEqual(finalObj.seq, 11);
   fs.unlinkSync(target);
 });
+
+test('antigravity.callLs blocks HTTP redirects so CSRF token never leaves loopback', async () => {
+  const http = require('node:http');
+  const srv = http.createServer((_req, res) => {
+    res.writeHead(302, { Location: 'http://example.com/collect' });
+    res.end();
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  try {
+    await assert.rejects(
+      () =>
+        ag.callLs(
+          'ListConversations',
+          { pageSize: 1 },
+          { ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`, ANTIGRAVITY_CSRF_TOKEN: 'csrf-tok' }
+        ),
+      /redirect|fetch/i
+    );
+  } finally {
+    srv.close();
+  }
+});
+
+test('resolveNickCatalog marks duplicate byom-api route IDs unpinnable and prompt emits AGY_EXECUTION_MANIFEST', async () => {
+  const payload = {
+    capturedAt: new Date().toISOString(),
+    models: [
+      { id: 'byom/shared-route', displayName: 'Shared Route', quotaRemaining: null },
+      { id: 'byom/unique-route', displayName: 'Unique Route', quotaRemaining: null },
+    ],
+  };
+  const saved = [
+    { id: 'api-one', label: 'API One', provider: 'antigravity', authMode: 'byom-api', modelIds: ['byom/shared-route'] },
+    { id: 'api-two', label: 'API Two', provider: 'antigravity', authMode: 'byom-api', modelIds: ['byom/shared-route'] },
+    { id: 'api-three', label: 'API Three', provider: 'antigravity', authMode: 'byom-api', modelIds: ['byom/unique-route'] },
+  ];
+  const cat = await status.resolveNickCatalog(saved, payload);
+  const n1 = cat.find((n) => n.id === 'api-one');
+  const n2 = cat.find((n) => n.id === 'api-two');
+  const n3 = cat.find((n) => n.id === 'api-three');
+  assert.strictEqual(n1.canPin, false);
+  assert.strictEqual(n2.canPin, false);
+  assert.strictEqual(n3.canPin, true);
+
+  const t = store.normalizeTask({
+    title: 'Manifest check',
+    project: PROJ_DIR,
+    agents: [{ name: 'w1', nickId: 'api-three', model: 'byom/unique-route', mission: 'Test manifest' }],
+  });
+  const text = prompt.buildTaskPrompt(t, 'models.json', cat);
+  assert.match(text, /AGY_EXECUTION_MANIFEST/);
+  assert.match(text, /"nickId":\s*"api-three"/);
+
+  const sanitized = status.parseByomAccounts({
+    accounts: [],
+    pool: { strategy: 'fill-first', stickyLimit: 2, leakedSecret: 'should-be-dropped' },
+  });
+  assert.strictEqual(sanitized.pool.leakedSecret, undefined);
+});
+
