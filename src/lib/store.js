@@ -19,6 +19,106 @@ const NICK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 
 const MAX_RENAME_ATTEMPTS = 6;
 
+function normalizeDriveLetter(p) {
+  return process.platform === 'win32' ? String(p).replace(/^[a-z]:/, (m) => m.toUpperCase()) : String(p);
+}
+
+function isSubPath(parentPath, childPath) {
+  const p = normalizeDriveLetter(parentPath);
+  const c = normalizeDriveLetter(childPath);
+  const rel = path.relative(p, c);
+  return Boolean(rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !rel.startsWith('../') && !path.isAbsolute(rel));
+}
+
+function resolveRealWithMissingTail(targetPath) {
+  const resolved = path.resolve(targetPath);
+  let probe = resolved;
+  for (;;) {
+    let st = null;
+    try {
+      st = fs.lstatSync(probe);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') st = null;
+      else throw err;
+    }
+    if (st) {
+      const realProbe = fs.realpathSync(probe);
+      const tail = path.relative(probe, resolved);
+      return tail ? path.join(realProbe, tail) : realProbe;
+    }
+    const parent = path.dirname(probe);
+    if (parent === probe) return resolved;
+    probe = parent;
+  }
+}
+
+/**
+ * Verify that `targetDir` is lexically inside `nicksRoot` AND that the nearest existing
+ * ancestor of `targetDir` resolves via `fs.realpathSync` strictly inside `fs.realpathSync(nicksRoot)`
+ * BEFORE any directory creation takes place. Returns the canonical effective real path.
+ */
+function verifySafeNickPath(nicksRoot, targetDir) {
+  if (!nicksRoot || typeof nicksRoot !== 'string' || !targetDir || typeof targetDir !== 'string') {
+    throw new Error('Đường dẫn kiểm tra nick không hợp lệ');
+  }
+  const resolvedRoot = path.resolve(nicksRoot);
+  const resolvedTarget = path.resolve(targetDir);
+  if (!isSubPath(resolvedRoot, resolvedTarget)) {
+    throw new Error('Đường dẫn profile nick nằm ngoài thư mục gốc nicks');
+  }
+
+  let realRoot;
+  try {
+    realRoot = resolveRealWithMissingTail(resolvedRoot);
+  } catch {
+    throw new Error('Không xác minh được đường dẫn thực của thư mục gốc nicks');
+  }
+
+  let probe = resolvedTarget;
+  for (;;) {
+    let st = null;
+    try {
+      st = fs.lstatSync(probe);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') st = null;
+      else throw err;
+    }
+    if (st) {
+      let realProbe;
+      try {
+        realProbe = fs.realpathSync(probe);
+      } catch {
+        throw new Error('Đường dẫn nick chứa symlink/junction lỗi không hợp lệ');
+      }
+      if (isSubPath(resolvedRoot, probe)) {
+        if (!isSubPath(realRoot, realProbe)) {
+          throw new Error('Đường dẫn thực của tổ tiên profile nick trỏ ra ngoài thư mục nicks cho phép');
+        }
+      } else {
+        const expectedRealRoot = probe === resolvedRoot ? realProbe : path.join(realProbe, path.relative(probe, resolvedRoot));
+        const sameRoot =
+          process.platform === 'win32'
+            ? expectedRealRoot.toLowerCase() === realRoot.toLowerCase()
+            : expectedRealRoot === realRoot;
+        if (!sameRoot) {
+          throw new Error('Thư mục gốc nicks không khớp đường dẫn thực');
+        }
+      }
+      const tail = path.relative(probe, resolvedTarget);
+      const effectiveReal = tail ? path.join(realProbe, tail) : realProbe;
+      if (!isSubPath(realRoot, effectiveReal)) {
+        throw new Error('Đường dẫn thực của profile nick nằm ngoài thư mục nicks cho phép');
+      }
+      return effectiveReal;
+    }
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+
+  throw new Error('Không tìm thấy thư mục tổ tiên hợp lệ cho profile nick');
+}
+
 function ensureDir(dir = DATA_DIR) {
   fs.mkdirSync(dir, { recursive: true });
 }
@@ -49,11 +149,6 @@ function sleepSync(ms) {
       // short fallback spin if Atomics.wait is unavailable
     }
   }
-}
-
-function isSubPath(parentPath, childPath) {
-  const rel = path.relative(parentPath, childPath);
-  return Boolean(rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !rel.startsWith('../') && !path.isAbsolute(rel));
 }
 
 function writeJson(file, data) {
@@ -181,26 +276,13 @@ function nickProfileDir(nickId) {
   if (!isSubPath(resolvedData, resolvedDir) || !isSubPath(resolvedNicksRoot, resolvedDir)) {
     throw new Error('Đường dẫn profile nick nằm ngoài DATA_DIR');
   }
+  verifySafeNickPath(resolvedNicksRoot, resolvedDir);
   return dir;
 }
 
 function validateProfileDirInsideNicks(dirPath) {
   const resolvedNicksRoot = path.resolve(DATA_DIR, 'nicks');
-  const resolvedDir = path.resolve(String(dirPath));
-  if (!isSubPath(resolvedNicksRoot, resolvedDir)) {
-    throw new Error('Đường dẫn profile nick nằm ngoài thư mục nicks cho phép');
-  }
-  if (fs.existsSync(resolvedDir)) {
-    const realRoot = fs.existsSync(resolvedNicksRoot)
-      ? fs.realpathSync(resolvedNicksRoot)
-      : fs.existsSync(DATA_DIR)
-      ? path.join(fs.realpathSync(DATA_DIR), 'nicks')
-      : resolvedNicksRoot;
-    const realDir = fs.realpathSync(resolvedDir);
-    if (!isSubPath(realRoot, realDir)) {
-      throw new Error('Đường dẫn thực của profile nick trỏ ra ngoài thư mục nicks cho phép');
-    }
-  }
+  verifySafeNickPath(resolvedNicksRoot, String(dirPath));
   return String(dirPath).trim();
 }
 
@@ -577,6 +659,7 @@ module.exports = {
   parsePercent,
   loadModels,
   availableModels,
+  verifySafeNickPath,
   nickProfileDir,
   loadNicks,
   saveNicks,

@@ -527,6 +527,8 @@ const DEFAULT_CODEX_MODELS = [
   { id: 'gpt-6-sol', displayName: 'GPT-6-Sol' },
 ];
 
+const EFFORT_SUFFIXES = ['low', 'medium', 'high', 'xhigh'];
+
 function normalizeCatalogModel(m) {
   const quotaRemaining = m.quotaRemaining ?? null;
   const weeklyRemaining = m.weeklyRemaining ?? null;
@@ -641,21 +643,7 @@ function applyQuotaToNativeModels(baseModels, quota, clearWhenMissing = false) {
   });
 }
 
-function isRelativeInside(parentPath, targetPath) {
-  const rel = path.relative(parentPath, targetPath);
-  return Boolean(rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !rel.startsWith('../') && !path.isAbsolute(rel));
-}
-
-function resolveRealNicksRoot() {
-  const resolvedRoot = path.resolve(store.DATA_DIR, 'nicks');
-  if (fs.existsSync(resolvedRoot)) {
-    return fs.realpathSync(resolvedRoot);
-  }
-  if (fs.existsSync(store.DATA_DIR)) {
-    return path.join(fs.realpathSync(store.DATA_DIR), 'nicks');
-  }
-  return resolvedRoot;
-}
+const verifySafeNickPath = store.verifySafeNickPath;
 
 function inspectNickProfileDir(nick) {
   let candidate;
@@ -666,74 +654,18 @@ function inspectNickProfileDir(nick) {
   }
 
   const resolvedNicksRoot = path.resolve(store.DATA_DIR, 'nicks');
-  const resolvedDir = path.resolve(candidate);
-  if (!isRelativeInside(resolvedNicksRoot, resolvedDir)) {
-    return {
-      ok: false,
-      profileDir: candidate,
-      realKey: null,
-      reason: 'Đường dẫn profileDir nằm ngoài thư mục nicks cho phép',
-    };
-  }
-
-  let realNicksRoot;
   try {
-    realNicksRoot = resolveRealNicksRoot();
-  } catch {
+    const effectiveRealDir = verifySafeNickPath(resolvedNicksRoot, candidate);
+    const realKey = process.platform === 'win32' ? effectiveRealDir.toLowerCase() : effectiveRealDir;
+    return { ok: true, profileDir: candidate, realPath: effectiveRealDir, realKey, reason: null };
+  } catch (e) {
     return {
       ok: false,
       profileDir: candidate,
       realKey: null,
-      reason: 'Không xác minh được thư mục gốc nicks',
+      reason: redactSecrets(e.message),
     };
   }
-
-  // Check the target directory itself if present (including symlinks/junctions) or deepest existing ancestor.
-  let probe = resolvedDir;
-  let effectiveRealDir = null;
-  while (probe && isRelativeInside(resolvedNicksRoot, probe)) {
-    let st = null;
-    try {
-      st = fs.lstatSync(probe);
-    } catch {
-      st = null;
-    }
-    if (st) {
-      let realProbe;
-      try {
-        realProbe = fs.realpathSync(probe);
-      } catch {
-        return {
-          ok: false,
-          profileDir: candidate,
-          realKey: null,
-          reason: 'Symlink/junction của profileDir bị lỗi hoặc không hợp lệ',
-        };
-      }
-      if (!isRelativeInside(realNicksRoot, realProbe)) {
-        return {
-          ok: false,
-          profileDir: candidate,
-          realKey: null,
-          reason: 'Đường dẫn thực của profileDir trỏ ra ngoài thư mục nicks cho phép',
-        };
-      }
-      const tail = path.relative(probe, resolvedDir);
-      effectiveRealDir = tail ? path.join(realProbe, tail) : realProbe;
-      break;
-    }
-    const parent = path.dirname(probe);
-    if (parent === probe) break;
-    probe = parent;
-  }
-
-  if (!effectiveRealDir) {
-    const relFromRoot = path.relative(resolvedNicksRoot, resolvedDir);
-    effectiveRealDir = path.join(realNicksRoot, relFromRoot);
-  }
-
-  const realKey = process.platform === 'win32' ? effectiveRealDir.toLowerCase() : effectiveRealDir;
-  return { ok: true, profileDir: candidate, realPath: effectiveRealDir, realKey, reason: null };
 }
 
 function getDeclaredByomRoutes(nick) {
@@ -750,6 +682,96 @@ function getDeclaredByomRoutes(nick) {
     }
   }
   return routes;
+}
+
+/**
+ * Expand exact BYOM route IDs and standard effort variants (`-low|-medium|-high|-xhigh`) only.
+ * Arbitrary prefixes/slugs (e.g. `byom/foo-other`) are strictly excluded.
+ */
+function expandByomRouteSet(declaredRoutes) {
+  const allowed = new Set();
+  for (const declared of declaredRoutes) {
+    allowed.add(declared);
+    for (const eff of EFFORT_SUFFIXES) {
+      allowed.add(`${declared}-${eff}`);
+    }
+  }
+  return allowed;
+}
+
+function stripEffortSuffix(routeIdLower) {
+  return String(routeIdLower || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^byom\//, '')
+    .replace(/-(?:low|medium|high|xhigh)$/, '');
+}
+
+/**
+ * Inspect safe model route metadata from agy-byom's config.json (never reading API keys/headers)
+ * to distinguish `chatgpt-sub` pool routes from custom BYOM API provider routes.
+ */
+function readByomGatewayRouteConfig(modelsPayload, options = {}) {
+  let cfg = null;
+  if (options.byomConfig && typeof options.byomConfig === 'object') {
+    cfg = options.byomConfig;
+  } else {
+    const defaultRoaming = path.join(HOME, 'AppData', 'Roaming');
+    const currentAppData = process.env.APPDATA || defaultRoaming;
+    const customAppData = path.resolve(currentAppData).toLowerCase() !== path.resolve(defaultRoaming).toLowerCase();
+    const shouldReadDisk =
+      options.byomConfigPath !== undefined ||
+      modelsPayload === null ||
+      modelsPayload === undefined ||
+      customAppData;
+    if (shouldReadDisk) {
+      const cfgPath = options.byomConfigPath || path.join(currentAppData, 'agy-byom', 'config.json');
+      if (cfgPath && fs.existsSync(cfgPath)) {
+        try {
+          cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+        } catch {
+          cfg = null;
+        }
+      }
+    }
+  }
+
+  if (!cfg || !Array.isArray(cfg.providers)) {
+    return { hasConfig: false, chatgptSubRoutes: new Set(), customApiRoutes: new Set(), slugMeta: new Map() };
+  }
+
+  const chatgptSubRoutes = new Set();
+  const customApiRoutes = new Set();
+  const slugMeta = new Map();
+
+  for (const pr of cfg.providers) {
+    if (!pr || typeof pr !== 'object') continue;
+    const pid = String(pr.id || '').trim();
+    const plabel = String(pr.label || pr.name || pid).trim();
+    const models = Array.isArray(pr.models) ? pr.models : [];
+    for (const m of models) {
+      if (!m || typeof m !== 'object') continue;
+      const rawAlias = String(m.alias || m.id || '').trim().toLowerCase().replace(/^byom\//, '');
+      if (!rawAlias) continue;
+      const baseRoute = `byom/${rawAlias}`;
+      const expanded = expandByomRouteSet([baseRoute]);
+      if (pid === 'chatgpt-sub') {
+        for (const r of expanded) chatgptSubRoutes.add(r);
+      } else {
+        for (const r of expanded) customApiRoutes.add(r);
+        slugMeta.set(rawAlias, { providerId: pid || null, label: plabel || rawAlias });
+      }
+    }
+  }
+
+  return { hasConfig: true, chatgptSubRoutes, customApiRoutes, slugMeta };
+}
+
+function inferNickProviderFromModels(models) {
+  const joined = models.map((m) => String(m.id || '').toLowerCase()).join(' ');
+  if (/claude|opus|sonnet/.test(joined)) return 'claude';
+  if (/gpt|openai/.test(joined)) return 'chatgpt';
+  return 'antigravity';
 }
 
 async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options = {}) {
@@ -774,10 +796,43 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
 
   const nativeAgModels = allModels.filter((m) => !String(m.id).startsWith('byom/'));
   const allByomModels = allModels.filter((m) => String(m.id).startsWith('byom/'));
-  // Never propagate fake/stale percentages to ChatGPT pool models: quota is governed by the account plan (unknown %).
+  const gwRouteCfg = readByomGatewayRouteConfig(modelsPayload, options);
+
+  // Collect all routes claimed by saved `byom-api` nicks + non-`chatgpt-sub` gateway providers
+  const claimedBySavedApiRoutes = new Set();
+  const claimedByApiRoutes = new Set(gwRouteCfg.customApiRoutes);
+
+  for (const sn of savedList) {
+    if (!sn || (sn.authMode || 'codex-home') !== 'byom-api') continue;
+    const expanded = expandByomRouteSet(getDeclaredByomRoutes(sn));
+    for (const r of expanded) {
+      claimedBySavedApiRoutes.add(r);
+      claimedByApiRoutes.add(r);
+    }
+  }
+
+  if (gwRouteCfg.hasConfig && gwRouteCfg.chatgptSubRoutes.size > 0) {
+    for (const m of allByomModels) {
+      const mid = String(m.id || '').trim().toLowerCase();
+      if (!gwRouteCfg.chatgptSubRoutes.has(mid)) {
+        claimedByApiRoutes.add(mid);
+      }
+    }
+  }
+
+  // ChatGPT pool (`byom-chatgpt`) strictly excludes all `claimedByApiRoutes` and sets null quotas.
   const gptByomModels = allByomModels
-    .filter((m) => /^byom\/gpt-/i.test(String(m.id)))
+    .filter((m) => {
+      const mid = String(m.id || '').trim().toLowerCase();
+      if (claimedByApiRoutes.has(mid)) return false;
+      if (gwRouteCfg.hasConfig && gwRouteCfg.chatgptSubRoutes.size > 0) {
+        return gwRouteCfg.chatgptSubRoutes.has(mid);
+      }
+      return /^byom\/gpt-/i.test(mid);
+    })
     .map((m) => makeNullQuotaModel(m.id, m.displayName, 'gpt'));
+
+  const gptPoolRouteIds = new Set(gptByomModels.map((m) => String(m.id || '').trim().toLowerCase()));
 
   const [ideSigned, agentSigned, byom] = await Promise.all([
     typeof options.agDefaultLoggedIn === 'boolean' ? Promise.resolve(options.agDefaultLoggedIn) : appSignedIn('Antigravity IDE'),
@@ -850,9 +905,10 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
   const agyExe = options.agyExe !== undefined ? options.agyExe : resolveExe(PATHS.agy, 'agy');
   const remainingSaved = savedList.filter((n) => n && n.id && !seenIds.has(n.id));
 
-  // Pre-inspect profile directories, duplicate realProfileDir, duplicate byom-api routes, and shared gcpProject
+  // Pre-inspect profile directories, duplicate realProfileDir, matched/declared byom-api routes, and shared gcpProject
   const profileCheckById = new Map();
   const realProfileOwners = new Map();
+  const byomMatchedById = new Map();
   const byomRouteOwners = new Map();
   const adcGcpOwners = new Map();
 
@@ -867,7 +923,15 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
       }
     }
     if (mode === 'byom-api') {
-      for (const routeId of getDeclaredByomRoutes(nick)) {
+      const declared = getDeclaredByomRoutes(nick);
+      const allowedSet = expandByomRouteSet(declared);
+      const matched = allByomModels.filter((m) => allowedSet.has(String(m.id || '').trim().toLowerCase()));
+      byomMatchedById.set(nick.id, { declared, allowedSet, matched });
+      // Track ownership on matched routes (and declared base routes when unmatched) to detect route collisions
+      const keysToClaim = matched.length
+        ? matched.map((m) => String(m.id || '').trim().toLowerCase())
+        : declared;
+      for (const routeId of keysToClaim) {
         if (!byomRouteOwners.has(routeId)) byomRouteOwners.set(routeId, new Set());
         byomRouteOwners.get(routeId).add(nick.id);
       }
@@ -881,6 +945,7 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
 
   const resolvedCustom = await Promise.all(
     remainingSaved.map(async (nick) => {
+      seenIds.add(nick.id);
       const authMode = nick.authMode || 'codex-home';
 
       if (authMode === 'codex-home') {
@@ -948,16 +1013,16 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
       }
 
       if (authMode === 'byom-api') {
-        const declaredRoutes = getDeclaredByomRoutes(nick);
-        const routeSet = new Set(declaredRoutes);
-        const duplicateRoutes = declaredRoutes.filter((r) => (byomRouteOwners.get(r) || new Set()).size > 1);
-        const matched = allByomModels.filter((m) => routeSet.has(String(m.id || '').trim().toLowerCase()));
-        const loggedIn = declaredRoutes.length > 0 && matched.length > 0;
+        const info = byomMatchedById.get(nick.id) || { declared: [], matched: [] };
+        const matchedIds = info.matched.map((m) => String(m.id || '').trim().toLowerCase());
+        const checkKeys = matchedIds.length ? matchedIds : info.declared;
+        const duplicateRoutes = checkKeys.filter((r) => (byomRouteOwners.get(r) || new Set()).size > 1);
+        const loggedIn = info.declared.length > 0 && info.matched.length > 0;
         const canPin = loggedIn && duplicateRoutes.length === 0;
         const pinReason =
           duplicateRoutes.length > 0
             ? `Trùng model route (${duplicateRoutes.join(', ')}) với nick byom-api khác; mỗi nick phải có alias riêng`
-            : !declaredRoutes.length
+            : !info.declared.length
             ? 'Chưa khai báo modelIds route riêng cho nick byom-api'
             : loggedIn
             ? 'Ghim qua route model riêng trên agy-byom'
@@ -965,7 +1030,7 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
         return {
           id: nick.id,
           label: nick.label || nick.id,
-          provider: nick.provider || 'antigravity',
+          provider: nick.provider || inferNickProviderFromModels(info.matched),
           authMode: 'byom-api',
           builtIn: false,
           profileDir: null,
@@ -977,8 +1042,8 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
           canPin,
           pinReason,
           capturedAt,
-          models: matched,
-          availableModels: canPin ? filterNickAvailableModels(matched) : [],
+          models: info.matched,
+          availableModels: canPin ? filterNickAvailableModels(info.matched) : [],
         };
       }
 
@@ -1093,6 +1158,49 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
   );
 
   catalog.push(...resolvedCustom);
+
+  // 4. Auto-discover unclaimed non-`chatgpt-sub` BYOM routes so pre-existing BYOM API providers remain selectable
+  const unclaimedBySlug = new Map();
+  for (const m of allByomModels) {
+    const mid = String(m.id || '').trim().toLowerCase();
+    if (gptPoolRouteIds.has(mid)) continue;
+    if (claimedBySavedApiRoutes.has(mid)) continue;
+    if (gwRouteCfg.hasConfig && gwRouteCfg.chatgptSubRoutes.has(mid)) continue;
+    const rawSlug = stripEffortSuffix(mid);
+    const safeSlug = rawSlug.replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 34) || 'custom';
+    if (!unclaimedBySlug.has(safeSlug)) {
+      unclaimedBySlug.set(safeSlug, { rawSlug, models: [] });
+    }
+    unclaimedBySlug.get(safeSlug).models.push(makeNullQuotaModel(m.id, m.displayName, m.provider));
+  }
+
+  for (const [safeSlug, group] of unclaimedBySlug.entries()) {
+    let autoId = `byom-${safeSlug}`;
+    if (seenIds.has(autoId)) continue;
+    seenIds.add(autoId);
+    const meta = gwRouteCfg.slugMeta.get(group.rawSlug) || null;
+    const baseDisplay = String(group.models[0].displayName || group.rawSlug).replace(/\s*\((?:Low|Medium|High|Extra)\)\s*$/i, '').trim();
+    const savedOverride = savedById.get(autoId);
+    catalog.push({
+      id: autoId,
+      label: (savedOverride && savedOverride.label) || (meta && meta.label ? `${meta.label} (BYOM)` : `${baseDisplay} (BYOM)`),
+      provider: inferNickProviderFromModels(group.models),
+      authMode: 'byom-api',
+      builtIn: true,
+      profileDir: null,
+      byomAccountId: null,
+      byomProviderId: (meta && meta.providerId) || null,
+      gcpProject: null,
+      email: null,
+      loggedIn: true,
+      canPin: true,
+      pinReason: 'Ghim qua route model riêng sẵn có trên agy-byom',
+      capturedAt,
+      models: group.models,
+      availableModels: filterNickAvailableModels(group.models),
+    });
+  }
+
   return catalog;
 }
 
@@ -1114,6 +1222,7 @@ async function getAllStatus() {
 module.exports = {
   PATHS,
   redactSecrets,
+  verifySafeNickPath,
   tryParseJson,
   parseByomAccounts,
   parseAgyUsage,
