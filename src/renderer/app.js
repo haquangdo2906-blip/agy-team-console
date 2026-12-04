@@ -3,6 +3,12 @@
 /* global api */ // exposed by preload via contextBridge as window.api
 const $ = (s) => document.querySelector(s);
 
+const DRAWER_PRESETS = {
+  compact: { width: 660, height: 580 },
+  medium: { width: 840, height: 680 },
+  wide: { width: 1160, height: 750 },
+};
+
 const S = {
   view: 'board',
   lang: 'genz',
@@ -28,6 +34,12 @@ const S = {
   confirmDeleteNickId: null,
   nickMode: 'codex-home',
   agSlot2Mode: 'ag-profile',
+  acctSearch: '',
+  acctPlatform: 'all',
+  acctStateFilter: 'all',
+  acctSort: 'quota',
+  drawerSize: { width: 840, height: 680, preset: 'medium' },
+  tileScale: 240,
   lastSeq: 0,
   chatPollToken: 0,
   timers: {},
@@ -41,22 +53,23 @@ const NICK_PROVIDER_LABEL = {
   chatgpt: 'ChatGPT',
   claude: 'Claude',
   codex: 'Codex',
-  gpt: 'GPT',
-  gemini: 'Gemini',
+  gpt: 'ChatGPT',
+  gemini: 'Antigravity',
   other: 'Khác',
 };
 const DEFAULT_PRESETS = ['gemini', 'anthropic', 'openai', 'openrouter', 'deepseek', 'groq', 'together', 'fireworks', 'qwen', 'zai', 'kimi'];
+const DEFAULT_VERIFY_URL = 'https://accounts.google.com/AccountChooser';
 
 function nickModeDesc(mode) {
   switch (mode) {
     case 'codex-home':
       return tx(
-        'Tạo thêm nick Codex cô lập hoàn toàn qua CODEX_HOME riêng, chạy song song vô tư không đụng hàng.',
+        'Tạo thêm nick Codex cô lập hoàn toàn qua CODEX_HOME riêng, chạy song song không đụng hàng.',
         'Tạo hồ sơ Codex độc lập cô lập qua CODEX_HOME riêng để chạy song song.'
       );
     case 'ag-profile':
       return tx(
-        'Mở một cửa sổ Antigravity độc lập (--user-data-dir riêng) để login Google acc khác và xài song song.',
+        'Mở một cửa sổ Antigravity độc lập (--user-data-dir riêng) để login Google acc khác và chạy song song.',
         'Tạo cửa sổ Antigravity độc lập với thư mục dữ liệu riêng để đăng nhập tài khoản Google phụ.'
       );
     case 'byom-api':
@@ -66,12 +79,12 @@ function nickModeDesc(mode) {
       );
     case 'ag-adc':
       return tx(
-        'Cô lập xác thực Google Cloud ADC và quota theo GCP Project riêng (cần cài sẵn gcloud).',
+        'Cô lập xác thực Google Cloud ADC và hạn mức theo GCP Project riêng (cần cài sẵn gcloud).',
         'Cô lập xác thực Google Cloud ADC theo GCP Project riêng.'
       );
     case 'byom-chatgpt':
       return tx(
-        'Nạp thêm nick ChatGPT vào pool agy-byom để đảo nhanh nick active cho toàn hệ thống.',
+        'Nạp thêm nick ChatGPT vào pool agy-byom để đảo nhanh nick đang dùng cho hệ thống.',
         'Thêm tài khoản ChatGPT vào pool agy-byom.'
       );
     default:
@@ -79,7 +92,7 @@ function nickModeDesc(mode) {
   }
 }
 
-/* ---------- DOM helper ---------- */
+/* ---------- DOM helper (CSP-safe: never sets style attribute) ---------- */
 function h(tag, attrs = {}, ...kids) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
@@ -98,13 +111,23 @@ function h(tag, attrs = {}, ...kids) {
 
 function providerOf(id) {
   const s = String(id || '').toLowerCase();
-  if (s.includes('gpt')) return 'gpt';
+  if (s.includes('gpt') || s.includes('codex')) return 'gpt';
   if (s.includes('gemini')) return 'gemini';
   if (s.includes('claude') || s.includes('opus') || s.includes('sonnet')) return 'claude';
   return 'other';
 }
 
-function nickProviderLabel(p) {
+function nickPlatformKey(nick) {
+  if (!nick) return 'other';
+  if (nick.authMode === 'codex-home' || nick.authMode === 'codex-default' || nick.provider === 'codex') return 'codex';
+  if (nick.provider === 'chatgpt' || nick.provider === 'gpt') return 'chatgpt';
+  if (nick.provider === 'claude') return 'claude';
+  if (nick.provider === 'antigravity' || nick.provider === 'gemini') return 'antigravity';
+  return 'other';
+}
+
+function nickProviderLabel(p, authMode = '') {
+  if (authMode === 'codex-home' || authMode === 'codex-default') return 'Codex';
   return NICK_PROVIDER_LABEL[p] || p || 'Khác';
 }
 
@@ -130,7 +153,16 @@ function nickAvailableModels(nick) {
   if (!nick) return [];
   if (Array.isArray(nick.availableModels)) return nick.availableModels;
   if (!nick.loggedIn || !nick.canPin) return [];
-  return (nick.models || []).filter((m) => (m.quotaPercent == null || m.quotaPercent > 0) && (m.weeklyPercent == null || m.weeklyPercent > 0));
+  return (nick.models || []).filter(
+    (m) => (m.quotaPercent == null || m.quotaPercent > 0) && (m.weeklyPercent == null || m.weeklyPercent > 0)
+  );
+}
+
+function isNickReady(nick) {
+  if (!nick) return false;
+  if (typeof nick.isReady === 'boolean') return nick.isReady;
+  if (nick.readyState && nick.readyState !== 'ready') return false;
+  return Boolean(nick.loggedIn && nick.canPin);
 }
 
 function findNickModel(nick, modelId) {
@@ -150,7 +182,7 @@ function displayName(id, nick = null) {
 }
 
 function pinnableNicks() {
-  return S.nicks.filter((n) => n && n.loggedIn && n.canPin);
+  return S.nicks.filter((n) => isNickReady(n));
 }
 
 function bestNickForModel(modelId) {
@@ -160,6 +192,7 @@ function bestNickForModel(modelId) {
   if (availOwners.length === 1) return availOwners[0].id;
   if (availOwners.length > 1) {
     const preferred =
+      availOwners.find((n) => n.isCurrent) ||
       availOwners.find((n) => n.id === 'ag-default') ||
       availOwners.find((n) => n.pinReason && n.pinReason.includes('active')) ||
       availOwners.find((n) => n.id === 'codex-default') ||
@@ -169,12 +202,15 @@ function bestNickForModel(modelId) {
   const anyOwners = S.nicks.filter(
     (n) => n && ((n.models || []).some((m) => m.id === modelId) || (n.availableModels || []).some((m) => m.id === modelId))
   );
-  if (anyOwners.length === 1 && anyOwners[0].loggedIn && anyOwners[0].canPin) return anyOwners[0].id;
+  if (anyOwners.length === 1 && isNickReady(anyOwners[0])) return anyOwners[0].id;
   return '';
 }
 
-function defaultFirstNickId() {
+function defaultFirstNickId(excludeNickIds = []) {
   const pinnable = pinnableNicks();
+  const excluded = new Set(excludeNickIds.filter(Boolean));
+  const unusedWithQuota = pinnable.find((n) => !excluded.has(n.id) && nickAvailableModels(n).length > 0);
+  if (unusedWithQuota) return unusedWithQuota.id;
   const withQuota = pinnable.find((n) => nickAvailableModels(n).length > 0);
   if (withQuota) return withQuota.id;
   return pinnable[0] ? pinnable[0].id : '';
@@ -183,8 +219,13 @@ function defaultFirstNickId() {
 function defaultModelForNick(nickId) {
   const nick = findNick(nickId);
   const avail = nickAvailableModels(nick);
-  if (avail.length) return avail[0].id;
-  return '';
+  if (!avail.length) return '';
+  const withPct = avail.filter((m) => m.quotaPercent != null && Number.isFinite(Number(m.quotaPercent)));
+  if (withPct.length) {
+    const best = [...withPct].sort((a, b) => Number(b.quotaPercent) - Number(a.quotaPercent))[0];
+    if (best) return best.id;
+  }
+  return avail[0].id;
 }
 
 function pinModeShort(nick) {
@@ -245,6 +286,7 @@ function makeNickId(prefix, label) {
   return (slug ? `${prefix}-${slug}-${tail}` : `${prefix}-${tail}`).slice(0, 36);
 }
 
+/* ---------- Time & Countdown Formatters ---------- */
 function fmtReset(iso) {
   if (!iso) return tx('chưa báo giờ hồi', 'không rõ giờ reset');
   const d = new Date(iso);
@@ -264,6 +306,45 @@ function fmtTime(iso) {
     : d.toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' });
 }
 
+function fmtDateTimeCockpit(val) {
+  if (!val) return '';
+  const num = typeof val === 'number' ? (val < 1e12 ? val * 1000 : val) : val;
+  const d = new Date(num);
+  if (Number.isNaN(d.getTime())) return String(val);
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yyyy = d.getFullYear();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${dd}/${mm}/${yyyy} ${hh}:${mi}`;
+}
+
+function fmtCockpitCountdown(resetAt, note, blockedByWeekly) {
+  if (blockedByWeekly && note) return note;
+  if (resetAt) {
+    const raw = typeof resetAt === 'number' ? (resetAt < 1e12 ? resetAt * 1000 : resetAt) : resetAt;
+    const d = new Date(raw);
+    if (!Number.isNaN(d.getTime())) {
+      const diffMs = d.getTime() - Date.now();
+      if (diffMs <= 0) return note || tx('Sắp hồi lượt', 'Đang hồi lượt');
+      const totalMins = Math.max(1, Math.round(diffMs / 60000));
+      if (totalMins >= 1440) {
+        const days = Math.floor(totalMins / 1440);
+        const hrs = Math.floor((totalMins % 1440) / 60);
+        return hrs > 0 ? `${days}d ${hrs}h` : `${days}d`;
+      }
+      if (totalMins >= 60) {
+        const hrs = Math.floor(totalMins / 60);
+        const mins = totalMins % 60;
+        return mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`;
+      }
+      return `${totalMins}m`;
+    }
+  }
+  if (note) return note;
+  return '—';
+}
+
 function toast(t) {
   const el = $('#toast');
   if (!el) return;
@@ -277,7 +358,7 @@ function toast(t) {
 
 function quotaBar(pct) {
   if (pct === null || pct === undefined || !Number.isFinite(Number(pct))) {
-    const bar = h('span', { class: 'bar unknown', title: tx('Mana tính theo gói thuê bao', 'Lượt theo gói / chưa rõ %') }, h('i'));
+    const bar = h('span', { class: 'bar unknown', title: tx('Tính theo gói thuê bao', 'Lượt theo gói / chưa rõ %') }, h('i'));
     bar.firstChild.style.width = '100%';
     return bar;
   }
@@ -289,6 +370,344 @@ function quotaBar(pct) {
 
 function badge(text, kind) {
   return h('span', { class: `badge ${kind || ''}` }, text);
+}
+
+/* ---------- Cockpit Nick Normalization & Fallback Synthesis ---------- */
+function synthesizeQuotaGridFromModels(n) {
+  const models = Array.isArray(n && n.models) ? n.models : [];
+  const hasPct = models.some(
+    (m) =>
+      (m.quotaPercent !== null && m.quotaPercent !== undefined && Number.isFinite(Number(m.quotaPercent))) ||
+      (m.weeklyPercent !== null && m.weeklyPercent !== undefined && Number.isFinite(Number(m.weeklyPercent)))
+  );
+  if (!hasPct) return null;
+
+  const platform = nickPlatformKey(n);
+  if (platform === 'codex') {
+    const sample = models.find((m) => m.quotaPercent != null || m.weeklyPercent != null) || models[0];
+    return [
+      {
+        key: 'codex-5h',
+        label: 'Codex · 5h',
+        pct: sample && sample.quotaPercent != null ? Number(sample.quotaPercent) : null,
+        resetAt: (sample && sample.quotaResets) || null,
+        blockedByWeekly: false,
+        note: null,
+      },
+      {
+        key: 'codex-weekly',
+        label: 'Codex · Weekly',
+        pct: sample && sample.weeklyPercent != null ? Number(sample.weeklyPercent) : null,
+        resetAt: (sample && sample.weeklyResets) || null,
+        blockedByWeekly: false,
+        note: null,
+      },
+    ];
+  }
+
+  const gem = models.find((m) => (m.provider || providerOf(m.id)) === 'gemini' && (m.quotaPercent != null || m.weeklyPercent != null));
+  const cl = models.find((m) => (m.provider || providerOf(m.id)) === 'claude' && (m.quotaPercent != null || m.weeklyPercent != null));
+  if (!gem && !cl) return null;
+
+  const cwPct = cl && cl.weeklyPercent != null ? Number(cl.weeklyPercent) : null;
+  const c5Raw = cl && cl.quotaPercent != null ? Number(cl.quotaPercent) : null;
+  const c5Iso = (cl && cl.quotaResets) || null;
+  const claudeBlocked = Boolean(cwPct !== null && cwPct <= 0 && (!c5Iso || c5Raw === null));
+
+  return [
+    {
+      key: 'gemini-5h',
+      label: 'Gemini · 5h',
+      pct: gem && gem.quotaPercent != null ? Number(gem.quotaPercent) : null,
+      resetAt: (gem && gem.quotaResets) || null,
+      blockedByWeekly: false,
+      note: null,
+    },
+    {
+      key: 'gemini-weekly',
+      label: 'Gemini · Weekly',
+      pct: gem && gem.weeklyPercent != null ? Number(gem.weeklyPercent) : null,
+      resetAt: (gem && gem.weeklyResets) || null,
+      blockedByWeekly: false,
+      note: null,
+    },
+    {
+      key: 'claude-5h',
+      label: 'Claude · 5h',
+      pct: claudeBlocked ? null : c5Raw,
+      resetAt: c5Iso,
+      blockedByWeekly: claudeBlocked,
+      note: claudeBlocked ? 'Đã đạt giới hạn tuần' : null,
+    },
+    {
+      key: 'claude-weekly',
+      label: 'Claude · Weekly',
+      pct: cwPct,
+      resetAt: (cl && cl.weeklyResets) || null,
+      blockedByWeekly: false,
+      note: null,
+    },
+  ];
+}
+
+function cockpitNickView(n) {
+  const rawEmail = typeof n.email === 'string' ? n.email.trim() : '';
+  const rawLabel = typeof n.label === 'string' ? n.label.trim() : '';
+  const inferredEmail =
+    rawEmail || (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawLabel) ? rawLabel : '');
+  const primaryTitle = inferredEmail || rawLabel || n.id;
+  let secondaryLabel = '';
+  if (inferredEmail && rawLabel && rawLabel.toLowerCase() !== inferredEmail.toLowerCase()) {
+    secondaryLabel = rawLabel;
+  } else if (n.accountName && String(n.accountName).trim().toLowerCase() !== primaryTitle.toLowerCase()) {
+    secondaryLabel = String(n.accountName).trim();
+  }
+
+  const avail = nickAvailableModels(n);
+  let readyState = n.readyState || '';
+  if (!['ready', 'needs_verification', 'exhausted', 'offline'].includes(readyState)) {
+    if (n.loggedIn && n.canPin) {
+      readyState = (n.models || []).length > 0 && avail.length === 0 ? 'exhausted' : 'ready';
+    } else {
+      readyState = 'offline';
+    }
+  }
+  const isReady = typeof n.isReady === 'boolean' ? n.isReady : Boolean(readyState === 'ready' && n.loggedIn && n.canPin);
+  const isCurrent =
+    typeof n.isCurrent === 'boolean'
+      ? n.isCurrent
+      : Boolean((n.id === 'ag-default' && n.loggedIn) || (n.pinReason && /active/i.test(n.pinReason)));
+
+  let planTier = n.planTier ? String(n.planTier).trim().toUpperCase() : '';
+  if (!planTier) {
+    if (n.authMode === 'byom-api') planTier = 'API';
+    else if (nickPlatformKey(n) === 'codex' && n.loggedIn) planTier = 'PLUS';
+    else if (nickPlatformKey(n) === 'antigravity' && n.loggedIn && (n.models || []).some((m) => m.weeklyPercent != null || m.weeklyRemaining)) {
+      planTier = 'PRO';
+    }
+  }
+
+  const quotaGrid =
+    readyState === 'needs_verification'
+      ? null
+      : Array.isArray(n.quotaGrid) && n.quotaGrid.length > 0
+      ? n.quotaGrid
+      : synthesizeQuotaGridFromModels(n);
+
+  let totalQuotaScore = Number(n.totalQuotaScore);
+  if (!Number.isFinite(totalQuotaScore)) {
+    if (Array.isArray(quotaGrid) && quotaGrid.length) {
+      totalQuotaScore = quotaGrid.reduce((sum, c) => sum + (c && c.pct != null && Number.isFinite(Number(c.pct)) ? Number(c.pct) : 0), 0);
+      if (!isReady && readyState !== 'exhausted') totalQuotaScore = -1;
+    } else if (isReady) {
+      totalQuotaScore = avail.length * 25;
+    } else {
+      totalQuotaScore = -1;
+    }
+  }
+
+  const parseEpoch = (v) => {
+    if (!v) return 0;
+    if (typeof v === 'number') return v < 1e12 ? v * 1000 : v;
+    const ms = new Date(v).getTime();
+    return Number.isNaN(ms) ? 0 : ms;
+  };
+
+  return {
+    nick: n,
+    email: inferredEmail,
+    primaryTitle,
+    secondaryLabel,
+    platformKey: nickPlatformKey(n),
+    platformLabel: nickProviderLabel(n.provider, n.authMode),
+    readyState,
+    isReady,
+    isCurrent,
+    planTier,
+    verifyUrl: n.verifyUrl || DEFAULT_VERIFY_URL,
+    quotaGrid,
+    availModels: avail,
+    totalQuotaScore,
+    lastSwitchedAt: n.lastSwitchedAt || null,
+    lastRefreshedAt: n.lastRefreshedAt || S.capturedAt || null,
+    recentEpoch: Math.max(parseEpoch(n.lastSwitchedAt), parseEpoch(n.lastRefreshedAt)),
+  };
+}
+
+function planBadgeEl(planTier) {
+  if (!planTier) return null;
+  const upper = String(planTier).toUpperCase();
+  let cls = 'plan-free';
+  if (upper.includes('ULTRA')) cls = 'plan-ultra';
+  else if (upper.includes('PRO')) cls = 'plan-pro';
+  else if (upper.includes('PLUS') || upper.includes('TEAM')) cls = 'plan-plus';
+  else if (upper.includes('API') || upper.includes('KEY')) cls = 'plan-api';
+  return h('span', { class: `ck-plan ${cls}` }, upper);
+}
+
+/* ---------- Resizable Drawer & Tile Scale ---------- */
+function clampDrawerDimensions(w, h) {
+  const vw = Math.max(420, window.innerWidth || 1280);
+  const vh = Math.max(420, window.innerHeight || 800);
+  const maxW = Math.floor(vw * 0.96);
+  const minW = Math.min(540, maxW);
+  const maxH = Math.floor(vh * 0.95);
+  const minH = Math.min(480, maxH);
+  const width = Math.round(Math.min(maxW, Math.max(minW, Number(w) || DRAWER_PRESETS.medium.width)));
+  const height = Math.round(Math.min(maxH, Math.max(minH, Number(h) || DRAWER_PRESETS.medium.height)));
+  return { width, height };
+}
+
+function applyDrawerSize(w, h, { preset = null, save = true } = {}) {
+  const { width, height } = clampDrawerDimensions(w, h);
+  S.drawerSize = { width, height, preset };
+  const drawer = $('#drawer');
+  if (drawer) {
+    drawer.style.width = `${width}px`;
+    drawer.style.height = `${height}px`;
+  }
+  document.querySelectorAll('.size-preset-btn').forEach((btn) => {
+    btn.classList.toggle('active', Boolean(preset) && btn.dataset.drawerPreset === preset);
+  });
+  if (save) {
+    try {
+      localStorage.setItem('agy_drawer_size', JSON.stringify(S.drawerSize));
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return { width, height };
+}
+
+function applyTileScale(px, { save = true } = {}) {
+  const clamped = Math.round(Math.min(360, Math.max(210, Number(px) || 240)));
+  S.tileScale = clamped;
+  const grid = $('#d-agents');
+  if (grid) {
+    grid.style.setProperty('--agent-tile-min', `${clamped}px`);
+  }
+  const slider = $('#d-tile-scale');
+  if (slider && Number(slider.value) !== clamped) slider.value = String(clamped);
+  const valEl = $('#d-tile-scale-val');
+  if (valEl) valEl.textContent = `${clamped}px`;
+  if (save) {
+    try {
+      localStorage.setItem('agy_agent_tile_min', String(clamped));
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return clamped;
+}
+
+function setDrawerSizeAndMeasure(w, h) {
+  const applied = applyDrawerSize(w, h, { preset: null, save: true });
+  const drawer = $('#drawer');
+  const firstTile = document.querySelector('#d-agents .agent') || document.querySelector('#d-agents .agent-add-tile');
+  const dRect = drawer && !drawer.hidden ? drawer.getBoundingClientRect() : { width: applied.width, height: applied.height };
+  const tRect = firstTile && drawer && !drawer.hidden ? firstTile.getBoundingClientRect() : { width: 0, height: 0 };
+  return {
+    width: Math.round(dRect.width),
+    height: Math.round(dRect.height),
+    tileWidth: Math.round(tRect.width),
+    tileHeight: Math.round(tRect.height),
+  };
+}
+
+function initDrawerResize() {
+  try {
+    const raw = localStorage.getItem('agy_drawer_size');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && Number.isFinite(Number(parsed.width)) && Number.isFinite(Number(parsed.height))) {
+        S.drawerSize = {
+          width: Number(parsed.width),
+          height: Number(parsed.height),
+          preset: parsed.preset || null,
+        };
+      }
+    }
+    const savedScale = Number(localStorage.getItem('agy_agent_tile_min'));
+    if (Number.isFinite(savedScale) && savedScale >= 210 && savedScale <= 360) {
+      S.tileScale = savedScale;
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  applyDrawerSize(S.drawerSize.width, S.drawerSize.height, { preset: S.drawerSize.preset, save: false });
+  applyTileScale(S.tileScale, { save: false });
+
+  document.querySelectorAll('.size-preset-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.dataset.drawerPreset;
+      const p = DRAWER_PRESETS[key];
+      if (!p) return;
+      applyDrawerSize(p.width, p.height, { preset: key, save: true });
+    });
+  });
+
+  const scaleInput = $('#d-tile-scale');
+  if (scaleInput) {
+    scaleInput.addEventListener('input', (e) => {
+      applyTileScale(e.target.value, { save: true });
+    });
+  }
+
+  const drawer = $('#drawer');
+  if (!drawer) return;
+
+  document.querySelectorAll('.drawer-resize').forEach((handle) => {
+    let drag = null;
+
+    handle.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = drawer.getBoundingClientRect();
+      drag = {
+        pointerId: e.pointerId,
+        dir: handle.dataset.resize || 'se',
+        startX: e.clientX,
+        startY: e.clientY,
+        startW: rect.width,
+        startH: rect.height,
+      };
+      drawer.classList.add('is-resizing');
+      try {
+        handle.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore capture errors
+      }
+    });
+
+    handle.addEventListener('pointermove', (e) => {
+      if (!drag || e.pointerId !== drag.pointerId) return;
+      const dx = e.clientX - drag.startX;
+      const dy = e.clientY - drag.startY;
+      let nextW = drag.startW;
+      let nextH = drag.startH;
+      if (drag.dir.includes('e')) nextW = drag.startW + dx * 2;
+      if (drag.dir.includes('w')) nextW = drag.startW - dx * 2;
+      if (drag.dir.includes('s')) nextH = drag.startH + dy * 2;
+      applyDrawerSize(nextW, nextH, { preset: null, save: false });
+    });
+
+    const endDrag = (e) => {
+      if (!drag || e.pointerId !== drag.pointerId) return;
+      drag = null;
+      drawer.classList.remove('is-resizing');
+      try {
+        handle.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      applyDrawerSize(S.drawerSize.width, S.drawerSize.height, { preset: null, save: true });
+    };
+
+    handle.addEventListener('pointerup', endDrag);
+    handle.addEventListener('pointercancel', endDrag);
+  });
 }
 
 /* ---------- language vibe switcher ---------- */
@@ -318,15 +737,15 @@ function applyLangUI() {
 
   setTxt(
     '#board-hint',
-    'Các ô kèo chia đều tăm tắp. Bấm vô ô bất kỳ để phóng to xem full thông tin, chọn chat AG hoặc copy prompt.',
-    'Các ô công việc có kích thước bằng nhau. Bấm vào từng ô để phóng to xem chi tiết và thao tác.'
+    'Các ô việc chia đều kích thước. Bấm vào từng ô để mở rộng, gắn nick sẵn sàng hoặc copy prompt.',
+    'Các ô công việc có kích thước bằng nhau. Bấm vào từng ô để xem chi tiết và thao tác.'
   );
   setTxt('[data-col-title="todo"]', 'Hàng đợi', 'Chờ giao');
   setTxt('[data-col-title="running"]', 'Đang cày', 'Đang chạy');
   setTxt('[data-col-title="done"]', 'Đã chốt', 'Hoàn thành');
 
   setTxt('#office-floor-btn', 'Đổi floor', 'Đổi thư mục');
-  setTxt('#office-reload', 'Load lại', 'Tải lại');
+  setTxt('#office-reload', 'Tải lại', 'Tải lại');
   setTxt('#office-pw', 'Copy pass', 'Copy mật khẩu');
   setTxt('#office-ext', 'Mở trình duyệt', 'Mở ngoài');
   setTxt('#office-empty-title', 'Văn phòng 3D đang nghỉ', 'Agent Office đang tắt');
@@ -336,32 +755,49 @@ function applyLangUI() {
     'Bấm "Bật văn phòng" để khởi chạy. Đã tích hợp bộ ổn định chuột chống quay và chống trượt.'
   );
 
-  setTxt('#acct-main-title', 'Tài khoản & Chạy Song Song 2 Nick', 'Tài khoản & Đa Nick Song Song');
+  setTxt('#acct-main-title', 'Quản lý tài khoản · Tổng quan tài khoản', 'Quản lý tài khoản · Tổng quan tài khoản');
   setTxt(
     '#acct-main-sub',
-    'Login một lúc 2 acc Antigravity (Gemini) hoặc 2 acc Codex để chia việc cày song song không đụng quota. Thực thi cuối vẫn chạy gọn trong chat Antigravity.',
-    'Đăng nhập đồng thời 2 tài khoản Antigravity (Gemini) hoặc 2 tài khoản Codex để sử dụng song song.'
+    'Theo dõi trực tiếp Gmail, gói ULTRA/PRO/PLUS và lưới hạn mức 5h · tuần chuẩn Cockpit Tools. Bấm thẳng nick Sẵn sàng để chia Agent chạy song song.',
+    'Theo dõi Gmail, gói dịch vụ và hạn mức 5h · tuần theo chuẩn Cockpit Tools. Bấm vào tài khoản Sẵn sàng để giao việc ngay.'
   );
-  setTxt('#btn-refresh-models', 'Check lại mana', 'Cập nhật lượt dùng');
-  setTxt('#dual-title', 'Khu 1 · Cặp Đôi Song Song (2 Acc Antigravity Gemini / 2 Acc Codex)', 'Khu 1 · Đăng Nhập & Chạy Song Song 2 Tài Khoản');
+  setTxt('#ck-btn-add-nick', '+ Thêm nick', '+ Thêm nick');
+  setTxt('#btn-refresh-models', '↻ Làm mới', '↻ Làm mới');
+  setTxt('#opt-sort-quota', 'Theo tổng hạn mức', 'Theo tổng hạn mức');
+  setTxt('#opt-sort-ready', 'Ưu tiên nick Sẵn sàng', 'Ưu tiên nick Sẵn sàng');
+  setTxt('#opt-sort-recent', 'Mới chuyển gần đây', 'Mới chuyển gần đây');
+
+  setTxt(
+    '#dual-title',
+    'Khu 2 · Chạy Song Song 2 Acc (AG #1 + AG #2 / Codex #1 + Codex #2) & Thêm Nick Mới',
+    'Khu 2 · Đăng Nhập Song Song 2 Tài Khoản & Thêm Hồ Sơ Mới'
+  );
   setTxt(
     '#dual-sub',
-    'Mỗi bên dựng sẵn 2 slot tách biệt. Bật đủ 2 slot là gán 2 agent chạy song song ngon lành.',
-    'Mỗi nền tảng hỗ trợ 2 vị trí tài khoản độc lập để phân bổ cho các agent chạy cùng lúc.'
+    'Dựng sẵn 2 slot độc lập cho Antigravity và Codex, kèm khung thêm nhanh cửa sổ phụ, API Key hoặc Pool GPT.',
+    'Cấu hình 2 tài khoản song song độc lập hoặc tạo thêm hồ sơ mới.'
   );
-  setTxt('#hub-title', 'Khu 2 · Tất Cả Hồ Sơ Nick & Thêm Nick Phụ', 'Khu 2 · Danh Sách Hồ Sơ Nick & Mở Rộng');
-  setTxt('#surface-title', 'Khu 3 · Kết Nối Hệ Thống Chung (IDE · App · CLI & GitHub)', 'Khu 3 · Trạng Thái Đăng Nhập Bề Mặt Chung');
+  setTxt('#surface-title', 'Khu 3 · Kết Nối Bề Mặt Chung (IDE · App · CLI & GitHub)', 'Khu 3 · Kết Nối Bề Mặt Chung (IDE · App · CLI & GitHub)');
 
   setTxt('#lbl-sec-goal', '1. Mục tiêu chốt hạ', '1. Mục tiêu công việc');
   setTxt('#lbl-sec-conv', '2. Folder Conversations của Antigravity & Chọn Phiên Chat', '2. Thư mục Conversations AG & Chọn Chat');
-  setTxt('#lbl-proj-path', 'Đường dẫn (trỏ thẳng tới folder conversations hiện tại của Antigravity)', 'Đường dẫn thư mục conversations của Antigravity');
+  setTxt('#lbl-proj-path', 'Đường dẫn (mặc định trỏ thẳng folder conversations hiện tại của Antigravity)', 'Đường dẫn thư mục conversations của Antigravity');
   setTxt('#d-mode-new', 'Tạo chat mới trong AG', 'Tạo cuộc trò chuyện mới');
   setTxt('#d-mode-existing', 'Chọn chat hiện có trong AG', 'Chọn cuộc trò chuyện sẵn có');
-  setTxt('#d-refresh-convs', 'Load lại list chat', 'Làm mới danh sách');
-  setTxt('#lbl-sec-agents', '3. Đội hình Agent (Ghim Nick + Model chạy song song)', '3. Phân công Agent (Nick + Model)');
+  setTxt('#d-refresh-convs', 'Làm mới list chat', 'Làm mới danh sách');
+  setTxt('#lbl-sec-agents', '3. Đội hình Agent theo Nick (Ô vuông tự giãn nở)', '3. Phân công Agent theo Nick');
+  setTxt('#lbl-tile-scale', 'Cỡ ô vuông', 'Cỡ ô vuông');
   setTxt('#lbl-codex-check', 'Ghép nhánh xong nhờ Codex soi lại code', 'Codex review sau khi ghép nhánh');
-  setTxt('#lbl-sec-chat', '4. Tin nhắn trong phiên Chat / Swarm đã gắn', '4. Nội dung hội thoại / Swarm');
+  setTxt('#lbl-sec-chat', '4. Diễn biến trong phiên Chat / Swarm đã gắn', '4. Nội dung hội thoại / Swarm');
   setTxt('#d-save', 'Lưu nháp', 'Lưu');
+
+  const searchEl = $('#ck-search');
+  if (searchEl) {
+    searchEl.placeholder = tx(
+      'Tìm kiếm tài khoản (Gmail, tên nick, ULTRA/PRO/FREE)...',
+      'Tìm kiếm tài khoản (Gmail, tên hồ sơ, ULTRA/PRO/FREE)...'
+    );
+  }
 
   updateConnLabel();
   setNickFormMode(S.nickMode);
@@ -376,7 +812,7 @@ function updateConnLabel() {
   if (!el) return;
   el.textContent = S.ag.connected
     ? tx('AG đã nối dây', 'Antigravity đã kết nối')
-    : tx('AG hệ copy-paste', 'Antigravity: chế độ copy');
+    : tx('AG chế độ copy', 'Antigravity: chế độ copy');
   el.classList.toggle('ok', Boolean(S.ag.connected));
 }
 
@@ -421,7 +857,7 @@ function applyNickCatalog(cat) {
     }
     return { ...n, models, availableModels };
   });
-  S.availableNickModels = S.nicks.filter((n) => n.loggedIn && n.canPin);
+  S.availableNickModels = S.nicks.filter((n) => isNickReady(n));
 }
 
 async function loadNickCatalog() {
@@ -555,7 +991,7 @@ function statusLabel(st) {
 function renderBoard() {
   const statsEl = $('#board-stats');
   if (statsEl) {
-    statsEl.textContent = `${S.tasks.length} ${tx('kèo tổng cộng', 'việc')} · ${pinnableNicks().length} ${tx('nick sẵn sàng', 'nick khả dụng')}`;
+    statsEl.textContent = `${S.tasks.length} ${tx('việc tổng cộng', 'việc')} · ${pinnableNicks().length} ${tx('nick sẵn sàng', 'nick sẵn sàng')}`;
   }
   document.querySelectorAll('.col').forEach((col) => {
     const st = col.dataset.status;
@@ -564,10 +1000,10 @@ function renderBoard() {
     const body = col.querySelector('.col-body');
     const emptyMsg =
       st === 'todo'
-        ? tx('Trống trơn. Bấm "+ Lên kèo mới" góc trên nha.', 'Chưa có việc chờ giao.')
+        ? tx('Chưa có việc chờ. Bấm "+ Lên kèo mới" góc trên để bắt đầu.', 'Chưa có việc chờ giao.')
         : st === 'running'
-        ? tx('Chưa có đội nào đang cày.', 'Chưa có việc đang chạy.')
-        : tx('Chưa chốt xong kèo nào.', 'Chưa có việc hoàn thành.');
+        ? tx('Chưa có đội nào đang chạy.', 'Chưa có việc đang chạy.')
+        : tx('Chưa chốt xong việc nào.', 'Chưa có việc hoàn thành.');
     body.replaceChildren(...(items.length ? items.map(taskCard) : [h('div', { class: 'empty-col' }, emptyMsg)]));
   });
 }
@@ -585,17 +1021,17 @@ function taskCard(t) {
       },
     },
     h('div', { class: 'card-top' }, h('span', { class: 'card-tag' }, statusLabel(t.status)), h('span', {}, fmtTime(t.updatedAt))),
-    h('div', { class: 'card-title' }, t.title || tx('Kèo chưa đặt tên', '(chưa đặt tên)')),
+    h('div', { class: 'card-title' }, t.title || tx('Việc chưa đặt tên', '(chưa đặt tên)')),
     h(
       'div',
       { class: 'card-foot' },
       h('span', {}, `${t.agents.length} agent · ${chatBadge}`),
-      h('span', { class: 'card-open-hint' }, tx('Phóng to', 'Mở rộng'))
+      h('span', { class: 'card-open-hint' }, tx('Mở rộng', 'Mở rộng'))
     )
   );
 }
 
-/* ---------- zoomed task modal ---------- */
+/* ---------- zoomed resizable task modal (#drawer) ---------- */
 function setDirty(flag) {
   const next = Boolean(flag);
   if (next) S.editRev += 1;
@@ -606,7 +1042,7 @@ function setDirty(flag) {
 
 function confirmDiscardIfDirty() {
   if (!S.current || !S.dirty) return true;
-  return window.confirm(tx('Kèo này đang sửa dở chưa lưu. Đóng luôn và bỏ phần vừa sửa?', 'Việc này có thay đổi chưa lưu. Đóng và bỏ thay đổi?'));
+  return window.confirm(tx('Việc này đang sửa dở chưa lưu. Đóng luôn và bỏ phần vừa sửa?', 'Việc này có thay đổi chưa lưu. Đóng và bỏ thay đổi?'));
 }
 
 function resetDeleteConfirm() {
@@ -619,8 +1055,8 @@ function resetDeleteConfirm() {
   }
 }
 
-function blankTask() {
-  const firstNick = defaultFirstNickId();
+function blankTask(initialNickId = '') {
+  const firstNick = initialNickId || defaultFirstNickId();
   const firstModel = defaultModelForNick(firstNick);
   return {
     id: null,
@@ -679,17 +1115,17 @@ function availSummaryText() {
       pairs += nickAvailableModels(n).length;
     });
     return tx(
-      `${pinnable.length} nick sẵn sàng · ${pairs} model còn mana`,
-      `${pinnable.length} nick khả dụng · ${pairs} model còn lượt`
+      `${pinnable.length} nick sẵn sàng · ${pairs} model còn hạn mức`,
+      `${pinnable.length} nick sẵn sàng · ${pairs} model còn lượt`
     );
   }
   return `${S.available.length} model`;
 }
 
-function openDrawer(id) {
+function openDrawer(id, opts = {}) {
   S.drawerToken += 1;
   const found = id ? S.tasks.find((x) => x.id === id) : null;
-  const base = found || blankTask();
+  const base = found || blankTask(opts.initialNickId || '');
   S.current = JSON.parse(JSON.stringify(base));
   if (!S.current.project && S.ag.conversationsDir) {
     S.current.project = S.ag.conversationsDir;
@@ -698,14 +1134,27 @@ function openDrawer(id) {
   ensureAgentNickDefaults(S.current);
   S.lastSeq = 0;
   resetDeleteConfirm();
-  setDirty(false);
+  setDirty(Boolean(opts.initialNickId));
   if (S.view === 'office') api.officeHide();
+  applyDrawerSize(S.drawerSize.width, S.drawerSize.height, { preset: S.drawerSize.preset, save: false });
+  applyTileScale(S.tileScale, { save: false });
   $('#drawer-backdrop').hidden = false;
   $('#drawer').hidden = false;
   fillDrawer();
   loadAgConversations(S.current.project);
   renderBoard();
   if (!id) $('#d-title').focus();
+}
+
+function openTaskWithNick(nickId) {
+  const nick = findNick(nickId);
+  if (!nick) return;
+  if (!$('#drawer-backdrop').hidden && !confirmDiscardIfDirty()) return;
+  api.officeHide();
+  view('board');
+  openDrawer(null, { initialNickId: nick.id });
+  const v = cockpitNickView(nick);
+  toast(tx(`Đã mở Việc mới với nick ${v.primaryTitle}`, `Đã chọn sẵn tài khoản ${v.primaryTitle}`));
 }
 
 function closeDrawer() {
@@ -773,7 +1222,7 @@ function renderConvSelector() {
   if (hint) {
     if (isExisting && t.conversationId) {
       hint.textContent = tx(
-        `Đang trỏ vào phiên chat AG (${t.conversationId.slice(0, 8)}). Copy prompt xong dán thẳng vô cuộc chat đó trong Antigravity để chạy tiếp.`,
+        `Đang trỏ vào phiên chat AG (${t.conversationId.slice(0, 8)}). Copy prompt xong dán vào cuộc chat đó trong Antigravity để chạy tiếp.`,
         `Đã chọn cuộc trò chuyện (${t.conversationId.slice(0, 8)}). Dán prompt vào cuộc trò chuyện đó trong Antigravity.`
       );
     } else if (isExisting) {
@@ -784,11 +1233,11 @@ function renderConvSelector() {
     } else {
       hint.textContent = S.ag.connected
         ? tx(
-            'Đang để chế độ Tạo chat mới: bấm Chốt giao việc sẽ tự mở cuộc chat mới tinh trong Antigravity.',
+            'Chế độ Tạo chat mới: bấm Chốt giao việc sẽ tự mở cuộc chat mới trong Antigravity.',
             'Chế độ tạo chat mới: bấm Giao việc để tự mở cuộc trò chuyện mới trong Antigravity.'
           )
         : tx(
-            'Đang để chế độ Tạo chat mới: bấm Copy prompt hoặc Chốt giao việc rồi mở chat mới trong Antigravity dán vô là chạy.',
+            'Chế độ Tạo chat mới: bấm Copy prompt hoặc Chốt giao việc rồi dán vào chat mới trong Antigravity.',
             'Chế độ tạo chat mới: copy prompt và dán vào cuộc trò chuyện mới trong Antigravity.'
           );
     }
@@ -801,6 +1250,11 @@ function hasAgSlot2Agent(task) {
     const n = findNick(a.nickId);
     return Boolean(n && n.authMode === 'ag-profile');
   });
+}
+
+function syncAg2CopyButton() {
+  const ag2Btn = $('#d-copy-ag2');
+  if (ag2Btn && S.current) ag2Btn.hidden = !hasAgSlot2Agent(S.current);
 }
 
 function fillDrawer() {
@@ -817,15 +1271,14 @@ function fillDrawer() {
   renderAgents();
 
   const statusBtn = $('#d-status');
-  statusBtn.textContent = t.status === 'done' ? tx('Mở cày lại', 'Mở lại') : tx('Chốt xong', 'Đánh dấu xong');
+  statusBtn.textContent = t.status === 'done' ? tx('Mở chạy lại', 'Mở lại') : tx('Chốt xong', 'Đánh dấu xong');
   statusBtn.hidden = !t.id || t.status === 'todo';
 
   $('#d-delete').hidden = !t.id;
   $('#d-delete').disabled = Boolean(S.dispatching);
   resetDeleteConfirm();
 
-  const ag2Btn = $('#d-copy-ag2');
-  if (ag2Btn) ag2Btn.hidden = !hasAgSlot2Agent(t);
+  syncAg2CopyButton();
 
   const copyBtn = $('#d-copy');
   if (copyBtn && !copyBtn.classList.contains('copied')) {
@@ -884,42 +1337,148 @@ function snapshotTaskFromDrawer({ autoFillDefaults = false } = {}) {
   };
 }
 
-function nickSelect(agent, onPick) {
-  const pinnable = pinnableNicks();
-  const sel = h('select', { class: 'nick-select', title: 'Chọn Nick thực thi cho agent này', onchange: (e) => onPick(e.target.value) });
-  if (!pinnable.length) {
-    sel.append(h('option', { value: '' }, tx('— Chưa có nick nào login —', '— Chưa có nick khả dụng —')));
+/* ---------- Nick-based Agent Picker & Square Grid (#d-ready-nicks & #d-agents) ---------- */
+function pickReadyNickForAgent(nickId) {
+  if (!S.current) return;
+  const nick = findNick(nickId);
+  if (!nick) return;
+  const bestModel = defaultModelForNick(nickId);
+  const emptyAgent = S.current.agents.find((a) => !a.nickId || !findNick(a.nickId) || !isNickReady(findNick(a.nickId)) || !a.model);
+  if (emptyAgent) {
+    emptyAgent.nickId = nickId;
+    emptyAgent.model = bestModel;
   } else {
-    sel.append(h('option', { value: '' }, tx('— Chọn nick chạy —', '— Chọn nick —')));
-    pinnable.forEach((n) => {
-      const cnt = nickAvailableModels(n).length;
-      sel.append(
-        h(
-          'option',
-          { value: n.id },
-          `${n.label} · [${nickProviderLabel(n.provider)}]${cnt ? ` (${cnt} model)` : ' (cạn mana)'}`
-        )
-      );
+    S.current.agents.push({
+      name: '',
+      nickId,
+      model: bestModel,
+      mission: '',
     });
   }
-  if (agent.nickId && !pinnable.some((n) => n.id === agent.nickId)) {
-    const stale = findNick(agent.nickId);
-    const suffix = stale && stale.label && stale.label !== agent.nickId ? ` (${stale.label})` : '';
-    sel.append(h('option', { value: agent.nickId }, `[Cần login lại] ${agent.nickId}${suffix}`));
+  setDirty(true);
+  renderAgents();
+  syncAg2CopyButton();
+}
+
+function addAgentTile() {
+  if (!S.current) return;
+  const usedIds = S.current.agents.map((a) => a.nickId).filter(Boolean);
+  const nId = defaultFirstNickId(usedIds);
+  S.current.agents.push({ name: '', nickId: nId, model: defaultModelForNick(nId), mission: '' });
+  setDirty(true);
+  renderAgents();
+  syncAg2CopyButton();
+}
+
+function renderReadyNicksQuickBar() {
+  const bar = $('#d-ready-nicks');
+  if (!bar) return;
+  if (!S.current) {
+    bar.replaceChildren();
+    return;
+  }
+  const readyViews = S.nicks.map(cockpitNickView).filter((v) => v.isReady);
+  if (!readyViews.length) {
+    bar.replaceChildren(
+      h('span', { class: 'ready-nicks-title' }, tx('Chọn nhanh theo Nick sẵn sàng:', 'Chọn nhanh theo Nick sẵn sàng:')),
+      h(
+        'span',
+        { class: 'muted small' },
+        tx('Chưa có nick nào Sẵn sàng — mở tab Tài khoản để đăng nhập hoặc xác minh.', 'Chưa có tài khoản sẵn sàng.')
+      )
+    );
+    return;
+  }
+
+  const countByNick = new Map();
+  (S.current.agents || []).forEach((a) => {
+    if (a.nickId) countByNick.set(a.nickId, (countByNick.get(a.nickId) || 0) + 1);
+  });
+
+  bar.replaceChildren(
+    h('span', { class: 'ready-nicks-title' }, tx('Chọn nhanh theo Nick sẵn sàng:', 'Chọn nhanh theo Nick sẵn sàng:')),
+    ...readyViews.map((v) => {
+      const assignedCount = countByNick.get(v.nick.id) || 0;
+      return h(
+        'button',
+        {
+          type: 'button',
+          class: `ready-nick-pill ${assignedCount > 0 ? 'is-picked' : ''}`,
+          title: tx(
+            `Bấm để thêm/gán Agent chạy bằng ${v.primaryTitle} (${v.availModels.length} model sẵn sàng)`,
+            `Thêm hoặc gán Agent chạy trên ${v.primaryTitle}`
+          ),
+          onclick: () => pickReadyNickForAgent(v.nick.id),
+        },
+        h('span', { class: 'dot-ready' }),
+        h('span', { class: 'rn-email' }, v.primaryTitle),
+        v.planTier ? planBadgeEl(v.planTier) : null,
+        assignedCount > 0 ? h('span', { class: 'rn-count' }, `×${assignedCount}`) : h('span', { class: 'muted small' }, '+')
+      );
+    })
+  );
+}
+
+function nickSelect(agent, onPick) {
+  const views = S.nicks.map(cockpitNickView);
+  const readyList = views.filter((v) => v.isReady);
+  const notReadyList = views.filter((v) => !v.isReady);
+  const sel = h('select', {
+    class: 'nick-select',
+    title: 'Chọn Nick thực thi (Gmail / Hồ sơ) cho Agent này',
+    onchange: (e) => onPick(e.target.value),
+  });
+
+  if (!readyList.length && !notReadyList.length) {
+    sel.append(h('option', { value: '' }, tx('— Chưa có nick nào đăng nhập —', '— Chưa có nick khả dụng —')));
+  } else {
+    sel.append(h('option', { value: '' }, tx('— Chọn Nick thực thi (Gmail / Hồ sơ) —', '— Chọn Nick thực thi —')));
+    if (readyList.length) {
+      const ogReady = h('optgroup', { label: tx('Nick Sẵn sàng', 'Tài khoản Sẵn sàng') });
+      readyList.forEach((v) => {
+        const cnt = v.availModels.length;
+        const tierPart = v.planTier ? ` · ${v.planTier}` : ` · ${v.platformLabel}`;
+        ogReady.append(
+          h('option', { value: v.nick.id }, `[Sẵn sàng] ${v.primaryTitle}${tierPart} (${cnt} model)`)
+        );
+      });
+      sel.append(ogReady);
+    }
+    if (notReadyList.length) {
+      const ogOther = h('optgroup', { label: tx('Chưa sẵn sàng / Cần xác minh', 'Chưa sẵn sàng') });
+      notReadyList.forEach((v) => {
+        const tag =
+          v.readyState === 'needs_verification'
+            ? 'Cần xác minh web'
+            : v.readyState === 'exhausted'
+            ? 'Hết hạn mức'
+            : 'Chưa đăng nhập';
+        ogOther.append(h('option', { value: v.nick.id }, `[${tag}] ${v.primaryTitle}`));
+      });
+      sel.append(ogOther);
+    }
+  }
+
+  if (agent.nickId && !views.some((v) => v.nick.id === agent.nickId)) {
+    sel.append(h('option', { value: agent.nickId }, `[Cần kiểm tra] ${agent.nickId}`));
   }
   sel.value = agent.nickId || '';
   return sel;
 }
 
 function modelSelect(agent, nick, onPick) {
-  const sel = h('select', { class: 'model-select', title: 'Chọn Model trên nick này', onchange: (e) => onPick(e.target.value) });
+  const sel = h('select', {
+    class: 'model-select',
+    title: 'Chọn Agent / Model thuộc Nick đã chọn',
+    onchange: (e) => onPick(e.target.value),
+  });
   const sourceAvail = S.nicks.length ? (nick ? nickAvailableModels(nick) : []) : S.available;
   const emptyText =
     S.nicks.length && !nick
-      ? tx('— Chọn nick ở trên trước —', '— Chọn nick trước —')
+      ? tx('— Chọn Nick ở trên trước —', '— Chọn Nick trước —')
       : sourceAvail.length
-      ? tx('— Chọn model còn mana —', '— Chọn model còn lượt —')
-      : tx('— Nick này đang cạn mana —', '— Nick chưa có model còn lượt —');
+      ? tx('— Chọn Model còn hạn mức —', '— Chọn Model còn lượt —')
+      : tx('— Nick này chưa có model khả dụng —', '— Chưa có model còn lượt —');
   sel.append(h('option', { value: '' }, emptyText));
 
   for (const p of ['gpt', 'gemini', 'claude', 'other']) {
@@ -932,7 +1491,7 @@ function modelSelect(agent, nick, onPick) {
           'option',
           { value: m.id },
           `${m.displayName || m.id}${m.quotaRemaining ? ` · ${m.quotaRemaining}` : ''}${
-            m.quotaPercent !== null && m.quotaPercent !== undefined && m.quotaPercent < 25 ? ' (sắp cạn)' : ''
+            m.weeklyRemaining ? ` (tuần ${m.weeklyRemaining})` : ''
           }`
         )
       )
@@ -949,135 +1508,186 @@ function modelSelect(agent, nick, onPick) {
 }
 
 function renderAgents() {
+  renderReadyNicksQuickBar();
   const wrap = $('#d-agents');
+  if (!wrap) return;
   if (!S.current) {
     wrap.replaceChildren();
     return;
   }
+  applyTileScale(S.tileScale, { save: false });
+
   const poolAccountIds = new Set();
-  wrap.replaceChildren(
-    ...S.current.agents.map((a, i) => {
-      const nick = findNick(a.nickId);
-      const p = a.model ? providerOf(a.model) : nickColorKey(nick);
-      const m = findNickModel(nick, a.model) || (!nick ? modelInfo(a.model) : null);
-      const autoProvider = providerOf(a.model);
-      const name = a.name || `${autoProvider}-${i + 1}`;
+  const tiles = S.current.agents.map((a, i) => {
+    const nick = findNick(a.nickId);
+    const nv = nick ? cockpitNickView(nick) : null;
+    const p = a.model ? providerOf(a.model) : nickColorKey(nick);
+    const m = findNickModel(nick, a.model) || (!nick ? modelInfo(a.model) : null);
+    const autoProvider = a.model ? providerOf(a.model) : nick ? nickColorKey(nick) : 'agent';
+    const autoName = `${autoProvider}-${i + 1}`;
 
-      let poolConflict = false;
-      if (nick && nick.authMode === 'byom-chatgpt') {
-        const key = nick.byomAccountId || nick.id;
-        if (poolAccountIds.size > 0 && !poolAccountIds.has(key)) poolConflict = true;
-        poolAccountIds.add(key);
-      }
+    let poolConflict = false;
+    if (nick && nick.authMode === 'byom-chatgpt') {
+      const key = nick.byomAccountId || nick.id;
+      if (poolAccountIds.size > 0 && !poolAccountIds.has(key)) poolConflict = true;
+      poolAccountIds.add(key);
+    }
 
-      return h(
+    const nameInput = h('input', {
+      class: 'agent-name-input',
+      value: a.name || '',
+      placeholder: autoName,
+      title: 'Tên định danh Agent trên swarm (để trống sẽ tự đặt)',
+      oninput: (e) => {
+        a.name = e.target.value;
+        setDirty(true);
+      },
+    });
+
+    const miniMana =
+      a.model && m
+        ? h(
+            'span',
+            { class: 'agent-mini-quota', title: m.quotaResets ? fmtReset(m.quotaResets) : '' },
+            quotaBar(m.quotaPercent),
+            h('span', {}, m.quotaRemaining || (m.weeklyRemaining ? `W:${m.weeklyRemaining}` : 'OK'))
+          )
+        : nv
+        ? h('span', { class: 'agent-mini-quota' }, `${nv.availModels.length} model`)
+        : null;
+
+    return h(
+      'div',
+      { class: `agent p-${p}` },
+      // 1) Top header: @agent-name + plan/status badge + remove button
+      h(
         'div',
-        { class: `agent p-${p}` },
+        { class: 'agent-top' },
+        h('div', { class: 'agent-handle' }, h('span', { class: 'agent-at' }, '@'), nameInput),
+        nv && nv.planTier ? planBadgeEl(nv.planTier) : null,
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'icon-btn',
+            title: tx('Xoá ô Agent này', 'Xoá Agent'),
+            onclick: () => {
+              S.current.agents.splice(i, 1);
+              setDirty(true);
+              renderAgents();
+              syncAg2CopyButton();
+            },
+          },
+          '×'
+        )
+      ),
+      // 2) Nick selector + Gmail & Ready status subline
+      h(
+        'div',
+        { class: 'agent-field-block' },
         h(
           'div',
-          { class: 'agent-top' },
-          h('span', { class: 'agent-name', title: 'Tên agent trên swarm' }, `@${name}`),
-          nickSelect(a, (v) => {
-            a.nickId = v;
-            const nextNick = findNick(v);
-            const nextAvail = nickAvailableModels(nextNick);
-            if (a.model && !nextAvail.some((x) => x.id === a.model)) {
-              a.model = nextAvail[0] ? nextAvail[0].id : '';
-              if (!a.name || /^(gpt|gemini|claude|other)-\d+$/.test(a.name)) a.name = '';
-            } else if (!a.model && nextAvail[0]) {
-              a.model = nextAvail[0].id;
-            }
-            setDirty(true);
-            renderAgents();
-            const ag2Btn = $('#d-copy-ag2');
-            if (ag2Btn) ag2Btn.hidden = !hasAgSlot2Agent(S.current);
-          }),
-          h(
-            'button',
-            {
-              type: 'button',
-              class: 'icon-btn',
-              title: tx('Bỏ agent này', 'Xoá agent'),
-              onclick: () => {
-                S.current.agents.splice(i, 1);
-                setDirty(true);
-                renderAgents();
-                const ag2Btn = $('#d-copy-ag2');
-                if (ag2Btn) ag2Btn.hidden = !hasAgSlot2Agent(S.current);
-              },
-            },
-            '×'
-          )
+          { class: 'agent-field-head' },
+          h('span', { class: 'agent-field-label' }, tx('Nick thực thi (Gmail / Hồ sơ)', 'Nick thực thi (Gmail / Hồ sơ)')),
+          nv
+            ? h(
+                'span',
+                { class: `pin-tag ${nv.isReady ? 'ok' : 'warn'}` },
+                nv.isReady
+                  ? 'Sẵn sàng'
+                  : nv.readyState === 'needs_verification'
+                  ? 'Cần xác minh'
+                  : 'Chưa sẵn sàng'
+              )
+            : null
+        ),
+        nickSelect(a, (v) => {
+          a.nickId = v;
+          const nextNick = findNick(v);
+          const nextAvail = nickAvailableModels(nextNick);
+          if (a.model && !nextAvail.some((x) => x.id === a.model)) {
+            a.model = defaultModelForNick(v);
+            if (!a.name || /^(gpt|gemini|claude|codex|other|agent)-\d+$/.test(a.name)) a.name = '';
+          } else if (!a.model && nextAvail.length) {
+            a.model = defaultModelForNick(v);
+          }
+          setDirty(true);
+          renderAgents();
+          syncAg2CopyButton();
+        }),
+        nv
+          ? h(
+              'div',
+              { class: 'agent-nick-sub' },
+              h('span', { class: 'agent-nick-email', title: nv.primaryTitle }, nv.primaryTitle),
+              h('span', { class: 'muted', title: nick.pinReason || '' }, pinModeShort(nick))
+            )
+          : h('div', { class: 'agent-nick-sub' }, h('span', { class: 'warn-text' }, tx('Chưa chọn nick thực thi', 'Chưa chọn nick')))
+      ),
+      // 3) Model selector + mini mana bar
+      h(
+        'div',
+        { class: 'agent-field-block' },
+        h(
+          'div',
+          { class: 'agent-field-head' },
+          h('span', { class: 'agent-field-label' }, tx('Agent / Model (theo Nick)', 'Agent / Model (theo Nick)')),
+          miniMana
         ),
         modelSelect(a, nick, (v) => {
           a.model = v;
-          if (!a.name || /^(gpt|gemini|claude|other)-\d+$/.test(a.name)) a.name = '';
+          if (!a.name || /^(gpt|gemini|claude|codex|other|agent)-\d+$/.test(a.name)) a.name = '';
           setDirty(true);
           renderAgents();
-        }),
-        a.model && m
-          ? h(
-              'div',
-              { class: 'quota' },
-              quotaBar(m.quotaPercent),
-              h(
-                'span',
-                {},
-                m.quotaRemaining
-                  ? `5h: ${m.quotaRemaining}`
-                  : (m.provider || providerOf(m.id)) === 'gpt'
-                  ? tx('Theo gói GPT/Codex', 'Lượt theo gói GPT/Codex')
-                  : tx('Mana riêng', 'Lượt riêng')
-              ),
-              m.quotaRemaining || m.quotaResets ? h('span', {}, fmtReset(m.quotaResets)) : null,
-              m.weeklyRemaining ? h('span', {}, `tuần ${m.weeklyRemaining}`) : null,
-              nick
-                ? h(
-                    'span',
-                    { class: `pin-tag ${nick.loggedIn && nick.canPin ? 'ok' : 'warn'}`, title: nick.pinReason || '' },
-                    pinModeShort(nick)
-                  )
-                : null
-            )
-          : nick
-          ? h(
-              'div',
-              { class: 'quota' },
-              h(
-                'span',
-                { class: nick.loggedIn && nick.canPin ? '' : 'warn-text' },
-                nick.loggedIn && nick.canPin
-                  ? `${nickAvailableModels(nick).length} model sẵn sàng`
-                  : nick.pinReason || 'Chưa login nick này'
-              ),
-              h(
-                'span',
-                { class: `pin-tag ${nick.loggedIn && nick.canPin ? 'ok' : 'warn'}`, title: nick.pinReason || '' },
-                pinModeShort(nick)
-              )
-            )
-          : null,
-        poolConflict
-          ? h(
-              'div',
-              { class: 'small warn-text' },
-              tx(
-                'Pool agy-byom chỉ active 1 nick mỗi lượt. Muốn chạy 2 nick cùng lúc hãy chọn cặp Codex #1 + Codex #2 ở tab Tài khoản.',
-                'Pool agy-byom chỉ active 1 tài khoản mỗi lượt; hãy dùng Codex #1 + Codex #2 để chạy song song.'
-              )
-            )
-          : null,
-        h('input', {
-          placeholder: tx('Giao việc cụ thể cho agent này (VD: Sửa phần UI bảng việc)', 'Nhiệm vụ của agent này'),
-          value: a.mission,
-          oninput: (e) => {
-            a.mission = e.target.value;
-            setDirty(true);
-          },
         })
-      );
-    })
+      ),
+      poolConflict
+        ? h(
+            'div',
+            { class: 'small warn-text' },
+            tx(
+              'Pool GPT chỉ active 1 nick/lượt — dùng Codex #1 + #2 nếu cần song song.',
+              'Pool agy-byom chỉ active 1 tài khoản mỗi lượt.'
+            )
+          )
+        : null,
+      // 4) Auto-expanding mission textarea inside the square tile
+      h('textarea', {
+        class: 'agent-mission',
+        placeholder: tx(
+          'Nhiệm vụ riêng của Agent này (VD: Thiết kế giao diện bảng tài khoản)...',
+          'Nhập nhiệm vụ riêng cho Agent này...'
+        ),
+        value: a.mission || '',
+        oninput: (e) => {
+          a.mission = e.target.value;
+          setDirty(true);
+        },
+      })
+    );
+  });
+
+  const readyCount = pinnableNicks().length;
+  const addTile = h(
+    'button',
+    {
+      type: 'button',
+      class: 'agent-add-tile',
+      title: tx('Thêm một ô Agent vuông mới vào đội hình', 'Thêm ô Agent mới'),
+      onclick: () => addAgentTile(),
+    },
+    h('span', { class: 'add-tile-plus' }, '+'),
+    h('span', { class: 'add-tile-title' }, '+ Thêm ô Agent'),
+    h(
+      'span',
+      { class: 'add-tile-sub' },
+      readyCount > 0
+        ? tx(`Đang có ${readyCount} nick sẵn sàng chia việc chạy song song`, `${readyCount} nick sẵn sàng để phân công`)
+        : tx('Thêm Agent mới và gắn Nick thực thi', 'Thêm Agent mới')
+    )
   );
+
+  wrap.replaceChildren(...tiles, addTile);
 }
 
 function renderErrors(errors) {
@@ -1087,7 +1697,7 @@ function renderErrors(errors) {
 
 async function writeClipboardReliable(text) {
   const str = String(text || '');
-  if (!str) throw new Error('Nội dung prompt trống');
+  if (!str) throw new Error('Nội dung trống');
   try {
     await api.copy(str);
     return true;
@@ -1142,7 +1752,7 @@ async function saveDraft() {
       if (S.editRev === snapRev) fillDrawer();
       else $('#d-delete').hidden = !S.current.id;
     }
-    toast(tx('Đã lưu nháp ngon lành.', 'Đã lưu việc'));
+    toast(tx('Đã lưu nháp.', 'Đã lưu việc'));
   } catch (e) {
     toast(e.message || 'Không lưu được việc');
   } finally {
@@ -1181,12 +1791,12 @@ async function copyPrompt() {
     }, 2200);
 
     if (v && !v.ok && Array.isArray(v.errors) && v.errors.length) {
-      toast(tx('Đã copy prompt vô clipboard! (Có vài chỗ chưa điền đủ mình ghi chú ở trên nha)', 'Đã copy prompt (kèm lưu ý kiểm tra).'));
+      toast(tx('Đã copy prompt (có lưu ý kiểm tra ở khung trên).', 'Đã copy prompt (kèm lưu ý kiểm tra).'));
     } else {
       toast(
         saved.conversationId
-          ? tx('Đã copy prompt! Qua Antigravity dán thẳng vô phiên chat đã chọn là chạy.', 'Đã copy prompt cho cuộc trò chuyện đã chọn.')
-          : tx('Đã copy prompt! Mở chat mới trong Antigravity rồi dán vô là chạy.', 'Đã copy prompt. Dán vào chat Antigravity.')
+          ? tx('Đã copy prompt! Qua Antigravity dán vào phiên chat đã chọn.', 'Đã copy prompt cho cuộc trò chuyện đã chọn.')
+          : tx('Đã copy prompt! Mở chat mới trong Antigravity rồi dán vào.', 'Đã copy prompt. Dán vào chat Antigravity.')
       );
     }
   } catch (e) {
@@ -1204,7 +1814,7 @@ async function copySecondaryAgPrompt() {
   try {
     const text = await api.secondaryAgPrompt(snap);
     if (!text) {
-      toast(tx('Chưa có agent nào ghim vô Cửa sổ AG #2.', 'Chưa có agent dùng Cửa sổ AG #2.'));
+      toast(tx('Chưa có agent nào ghim vào Cửa sổ AG #2.', 'Chưa có agent dùng Cửa sổ AG #2.'));
       return;
     }
     await writeClipboardReliable(text);
@@ -1233,7 +1843,7 @@ async function dispatch() {
   try {
     const v = await validateSnapshot(snap, reqToken, origIdRef);
     if (!v.ok) {
-      toast(v.errors[0] || tx('Kiểm tra lại thông tin kèo trước khi chốt giao nha.', 'Vui lòng điền đủ thông tin trước khi giao việc.'));
+      toast(v.errors[0] || tx('Kiểm tra lại thông tin trước khi chốt giao việc.', 'Vui lòng điền đủ thông tin trước khi giao việc.'));
       return;
     }
     const saved = await saveSnapshot(snap, reqToken, origIdRef, snapRev);
@@ -1254,14 +1864,14 @@ async function dispatch() {
         toast(tx('Đã mở thẳng cuộc chat mới trong Antigravity!', 'Đã mở chat mới trong Antigravity'));
       } catch (e) {
         await writeClipboardReliable(text);
-        toast(tx(`Chưa tự mở được chat (${e.message}), đã copy sẵn prompt vô clipboard!`, `Không mở được chat (${e.message}). Đã copy prompt.`));
+        toast(tx(`Chưa tự mở được chat (${e.message}), đã copy sẵn prompt vào clipboard.`, `Không mở được chat (${e.message}). Đã copy prompt.`));
       }
     } else {
       await writeClipboardReliable(text);
       toast(
         runningTask.conversationId
-          ? tx(`Đã copy prompt & gắn chat (${runningTask.conversationId.slice(0, 8)}) — dán vô chat đó trong Antigravity nha!`, 'Đã copy prompt cho cuộc trò chuyện đã chọn.')
-          : tx('Đã copy prompt! Mở chat mới trong Antigravity rồi dán vô để bắt đầu cày.', 'Đã copy prompt. Dán vào chat mới trong Antigravity.')
+          ? tx(`Đã copy prompt & gắn chat (${runningTask.conversationId.slice(0, 8)}) — dán vào chat đó trong Antigravity.`, 'Đã copy prompt cho cuộc trò chuyện đã chọn.')
+          : tx('Đã copy prompt! Mở chat mới trong Antigravity rồi dán vào để chạy.', 'Đã copy prompt. Dán vào chat mới trong Antigravity.')
       );
     }
 
@@ -1319,7 +1929,7 @@ async function deleteCurrent() {
   if (S.confirmDeleteId !== targetId) {
     S.confirmDeleteId = targetId;
     const btn = $('#d-delete');
-    btn.textContent = tx('Chốt xoá thiệt?', 'Chắc chắn xoá?');
+    btn.textContent = tx('Chốt xoá?', 'Chắc chắn xoá?');
     btn.classList.add('confirming');
     clearTimeout(S.timers.deleteConfirm);
     S.timers.deleteConfirm = setTimeout(() => {
@@ -1334,7 +1944,7 @@ async function deleteCurrent() {
     await api.deleteTask(targetId);
     closeDrawer();
     await loadTasks();
-    toast(tx('Đã tiễn kèo này đi.', 'Đã xoá việc'));
+    toast(tx('Đã xoá việc.', 'Đã xoá việc'));
   } catch (e) {
     toast(e.message || 'Không xoá được việc');
   } finally {
@@ -1411,7 +2021,7 @@ async function pollChat() {
         const r = await api.agRunState(reqConvId);
         if (stale()) return;
         $('#d-run').textContent =
-          r.runState === 'RUN_STATE_RUNNING' ? tx('đang cày trực tiếp', 'đang chạy') : tx('đang nghỉ chờ lệnh', 'đang chờ');
+          r.runState === 'RUN_STATE_RUNNING' ? tx('đang chạy trực tiếp', 'đang chạy') : tx('đang chờ lệnh', 'đang chờ');
       } catch {
         if (stale()) return;
         $('#d-run').textContent = '';
@@ -1435,7 +2045,443 @@ function richText(text) {
   return frag;
 }
 
-/* ---------- accounts: dual-slot parallel + nick hub ---------- */
+/* ---------- Accounts: Cockpit Tools Overview (#view-accounts) ---------- */
+function renderCockpitReadyBanner(views) {
+  const banner = $('#ck-ready-banner');
+  if (!banner) return;
+  const totalCount = views.length;
+  const readyViews = views.filter((v) => v.isReady);
+  const verifyViews = views.filter((v) => v.readyState === 'needs_verification');
+
+  banner.replaceChildren(
+    h(
+      'div',
+      { class: 'ck-summary-counts' },
+      h('span', { class: 'ck-stat' }, `Tất cả: ${totalCount}`),
+      h('span', { class: 'ck-stat ready' }, `Sẵn sàng: ${readyViews.length}`),
+      verifyViews.length > 0 ? h('span', { class: 'ck-stat verify' }, `Cần xác minh: ${verifyViews.length}`) : null
+    ),
+    h('span', { class: 'ck-ready-divider' }),
+    h(
+      'div',
+      { class: 'ck-ready-strip' },
+      h(
+        'span',
+        { class: 'ck-ready-strip-label' },
+        readyViews.length
+          ? tx('Nick sẵn sàng giao việc ngay:', 'Tài khoản sẵn sàng:')
+          : tx('Chưa có nick sẵn sàng — bấm ▷ trên thẻ bên dưới để đăng nhập.', 'Chưa có tài khoản sẵn sàng.')
+      ),
+      ...readyViews.map((v) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'ck-ready-chip',
+            title: tx(
+              `Bấm để mở bảng Việc mới với nick ${v.primaryTitle} đã chọn sẵn`,
+              `Giao việc ngay bằng tài khoản ${v.primaryTitle}`
+            ),
+            onclick: () => openTaskWithNick(v.nick.id),
+          },
+          h('span', { class: 'dot-ready' }),
+          h('span', { class: 'ck-ready-chip-email' }, v.primaryTitle),
+          v.planTier ? planBadgeEl(v.planTier) : null
+        )
+      )
+    )
+  );
+}
+
+function renderQuotaCell(cell) {
+  const blocked = Boolean(cell.blockedByWeekly);
+  const hasPct = !blocked && cell.pct !== null && cell.pct !== undefined && Number.isFinite(Number(cell.pct));
+  const pctNum = hasPct ? Math.max(0, Math.min(100, Math.round(Number(cell.pct)))) : null;
+
+  let stateCls = 'unknown';
+  if (hasPct) {
+    if (pctNum >= 50) stateCls = 'ok';
+    else if (pctNum >= 15) stateCls = 'warn';
+    else stateCls = 'bad';
+  }
+
+  const barFill = h('i');
+  barFill.style.width = hasPct ? `${pctNum}%` : '100%';
+  const qbar = h('div', { class: `ck-qbar ${stateCls}` }, barFill);
+
+  const subText = fmtCockpitCountdown(cell.resetAt, cell.note, blocked);
+  return h(
+    'div',
+    { class: 'ck-qbox' },
+    h(
+      'div',
+      { class: 'ck-qtop' },
+      h('span', { class: 'ck-qlabel', title: cell.label || '' }, cell.label || ''),
+      h('span', { class: `ck-qpct ${stateCls}` }, hasPct ? `${pctNum}%` : '—')
+    ),
+    qbar,
+    h('div', { class: `ck-qsub ${blocked ? 'blocked' : ''}`, title: subText }, subText)
+  );
+}
+
+async function handleVerifyNickWeb(nick, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    if (typeof api.verifyNickWeb === 'function') {
+      const r = await api.verifyNickWeb(nick.id);
+      toast((r && r.hint) || tx('Đã mở xác minh web trên trình duyệt.', 'Đã mở trang xác minh tài khoản.'));
+      await refreshStatus();
+      setTimeout(refreshStatus, 4500);
+    } else {
+      await handleLoginNick(nick, btn);
+    }
+  } catch (e) {
+    toast(e.message || 'Không mở được xác minh web');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function handleRefreshSingleNick(nick, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    if (typeof api.refreshNickQuota === 'function') {
+      const cat = await api.refreshNickQuota(nick.id);
+      if (cat && Array.isArray(cat.nicks)) applyNickCatalog(cat);
+      await refreshStatus();
+      toast(tx('Đã cập nhật hạn mức tài khoản.', 'Đã làm mới hạn mức tài khoản.'));
+    } else {
+      await refreshModels();
+    }
+  } catch (e) {
+    toast(e.message || 'Không làm mới được hạn mức');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderCockpitCard(v) {
+  const n = v.nick;
+  const colorKey = nickColorKey(n);
+  const offlineClass = !n.loggedIn && v.readyState !== 'needs_verification' ? 'is-offline' : '';
+  const currentClass = v.isCurrent ? 'is-current' : '';
+  const readyClass = v.isReady ? 'is-ready' : '';
+
+  // Status badges in card header
+  const headBadges = [];
+  if (v.isCurrent) headBadges.push(h('span', { class: 'ck-pill current' }, 'Hiện tại'));
+  if (v.isReady) headBadges.push(h('span', { class: 'ck-pill ready' }, 'Sẵn sàng'));
+  if (v.readyState === 'needs_verification') {
+    headBadges.push(h('span', { class: 'ck-pill verify' }, 'CẦN XÁC MINH WEB'));
+  } else if (!n.loggedIn) {
+    headBadges.push(h('span', { class: 'ck-pill offline' }, 'Chưa đăng nhập'));
+  } else if (v.readyState === 'exhausted') {
+    headBadges.push(h('span', { class: 'ck-pill exhausted' }, 'Hết hạn mức'));
+  }
+  if (v.planTier) headBadges.push(planBadgeEl(v.planTier));
+
+  // Card body (3 cases per spec)
+  let bodyContent = null;
+  if (v.readyState === 'needs_verification') {
+    const verifyBtn = h('button', { type: 'button', class: 'btn primary small' }, 'Xác minh web');
+    verifyBtn.addEventListener('click', () => handleVerifyNickWeb(n, verifyBtn));
+    const copyLinkBtn = h('button', { type: 'button', class: 'btn small' }, 'Sao chép liên kết xác minh');
+    copyLinkBtn.addEventListener('click', async () => {
+      try {
+        await writeClipboardReliable(v.verifyUrl || DEFAULT_VERIFY_URL);
+        toast(tx('Đã sao chép liên kết xác minh vào clipboard.', 'Đã sao chép liên kết xác minh.'));
+      } catch (e) {
+        toast(e.message || 'Không sao chép được liên kết');
+      }
+    });
+    bodyContent = h(
+      'div',
+      { class: 'ck-verify-box' },
+      h('div', { class: 'ck-verify-actions' }, verifyBtn, copyLinkBtn),
+      h('div', { class: 'ck-empty-quota' }, 'Chưa có dữ liệu hạn mức')
+    );
+  } else if (Array.isArray(v.quotaGrid) && v.quotaGrid.length > 0) {
+    bodyContent = h('div', { class: 'ck-quota-grid' }, ...v.quotaGrid.map(renderQuotaCell));
+  } else {
+    const sampleModels = v.availModels.slice(0, 4).map((m) => m.displayName || m.id);
+    bodyContent = h(
+      'div',
+      { class: 'ck-model-summary' },
+      h(
+        'div',
+        { class: 'ck-model-summary-head' },
+        n.loggedIn
+          ? `${v.availModels.length} model sẵn sàng`
+          : tx('Chưa đăng nhập hồ sơ này', 'Tài khoản chưa đăng nhập')
+      ),
+      sampleModels.length
+        ? h('div', { class: 'model-pills' }, ...sampleModels.map((nm) => h('span', { class: 'model-pill' }, nm)))
+        : h(
+            'div',
+            { class: 'muted small' },
+            n.pinReason || tx('Bấm nút ▷ ở góc dưới để đăng nhập và kích hoạt.', 'Bấm ▷ bên dưới để đăng nhập.')
+          )
+    );
+  }
+
+  // Card footer: timestamp on left, compact action buttons on right
+  const timeText = v.lastSwitchedAt
+    ? `Lần chuyển: ${fmtDateTimeCockpit(v.lastSwitchedAt)}`
+    : v.lastRefreshedAt
+    ? `Lần làm mới: ${fmtDateTimeCockpit(v.lastRefreshedAt)}`
+    : tx('Chưa có mốc làm mới', 'Chưa cập nhật');
+
+  const openActBtn = h(
+    'button',
+    {
+      type: 'button',
+      class: 'ck-act-btn',
+      title: n.loggedIn ? tx('Mở / Kích hoạt hồ sơ này', 'Mở hoặc kích hoạt') : tx('Đăng nhập hồ sơ này', 'Đăng nhập'),
+    },
+    '▷'
+  );
+  openActBtn.addEventListener('click', () => handleLoginNick(n, openActBtn));
+
+  const refreshActBtn = h(
+    'button',
+    {
+      type: 'button',
+      class: 'ck-act-btn',
+      title: tx('Làm mới hạn mức tài khoản', 'Làm mới hạn mức'),
+    },
+    '↻'
+  );
+  refreshActBtn.addEventListener('click', () => handleRefreshSingleNick(n, refreshActBtn));
+
+  const copyActBtn = h(
+    'button',
+    {
+      type: 'button',
+      class: 'ck-act-btn',
+      title: tx('Sao chép Gmail / thông tin tài khoản', 'Sao chép thông tin tài khoản'),
+    },
+    '⎘'
+  );
+  copyActBtn.addEventListener('click', async () => {
+    try {
+      await writeClipboardReliable(v.email || v.primaryTitle);
+      toast(tx(`Đã sao chép "${v.email || v.primaryTitle}"`, `Đã sao chép "${v.email || v.primaryTitle}"`));
+    } catch (e) {
+      toast(e.message || 'Không sao chép được');
+    }
+  });
+
+  let deleteActBtn = null;
+  if (!n.builtIn) {
+    const confirming = S.confirmDeleteNickId === n.id;
+    deleteActBtn = h(
+      'button',
+      {
+        type: 'button',
+        class: `ck-act-btn danger ${confirming ? 'confirming' : ''}`,
+        title: tx('Xoá hồ sơ nick này', 'Xoá hồ sơ'),
+      },
+      confirming ? 'Xoá?' : '×'
+    );
+    deleteActBtn.addEventListener('click', () => handleDeleteNick(n, deleteActBtn));
+  }
+
+  return h(
+    'article',
+    { class: `ck-card p-${colorKey} ${currentClass} ${readyClass} ${offlineClass}`.trim() },
+    h(
+      'div',
+      { class: 'ck-card-head' },
+      h(
+        'div',
+        { class: 'ck-ident' },
+        h('div', { class: 'ck-email selectable', title: v.primaryTitle }, v.primaryTitle),
+        v.secondaryLabel ? h('div', { class: 'ck-sublabel', title: v.secondaryLabel }, v.secondaryLabel) : null
+      ),
+      h('div', { class: 'ck-head-badges' }, ...headBadges)
+    ),
+    h(
+      'div',
+      { class: 'ck-card-tags' },
+      h('span', { class: 'ck-meta-tag platform' }, v.platformLabel),
+      h('span', { class: 'ck-meta-tag' }, authModeReadable(n.authMode)),
+      v.isReady
+        ? h(
+            'button',
+            {
+              type: 'button',
+              class: 'ck-assign-btn',
+              onclick: () => openTaskWithNick(n.id),
+            },
+            'Giao việc bằng nick này'
+          )
+        : null
+    ),
+    h('div', { class: 'ck-card-body' }, bodyContent),
+    h(
+      'div',
+      { class: 'ck-card-foot' },
+      h('span', { class: 'ck-foot-time', title: timeText }, timeText),
+      h('div', { class: 'ck-foot-actions' }, openActBtn, refreshActBtn, copyActBtn, deleteActBtn)
+    )
+  );
+}
+
+function renderCockpitOverview() {
+  const allViews = S.nicks.map(cockpitNickView);
+  renderCockpitReadyBanner(allViews);
+
+  // Sync toolbar active states without recreating inputs
+  document.querySelectorAll('[data-ck-platform]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.ckPlatform === S.acctPlatform);
+  });
+  document.querySelectorAll('[data-ck-state]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.ckState === S.acctStateFilter);
+  });
+  const sortEl = $('#ck-sort');
+  if (sortEl && sortEl.value !== S.acctSort) sortEl.value = S.acctSort;
+
+  const q = S.acctSearch.trim().toLowerCase();
+  const filtered = allViews.filter((v) => {
+    if (S.acctPlatform !== 'all' && v.platformKey !== S.acctPlatform) return false;
+    if (S.acctStateFilter === 'ready' && !v.isReady) return false;
+    if (S.acctStateFilter === 'current' && !v.isCurrent) return false;
+    if (S.acctStateFilter === 'needs_verification' && v.readyState !== 'needs_verification') return false;
+    if (q) {
+      const hay = [
+        v.email,
+        v.primaryTitle,
+        v.secondaryLabel,
+        v.planTier,
+        v.platformLabel,
+        authModeReadable(v.nick.authMode),
+        v.nick.id,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  filtered.sort((a, b) => {
+    if (S.acctSort === 'ready') {
+      if (a.isReady !== b.isReady) return a.isReady ? -1 : 1;
+      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
+      if (b.totalQuotaScore !== a.totalQuotaScore) return b.totalQuotaScore - a.totalQuotaScore;
+      return a.primaryTitle.localeCompare(b.primaryTitle);
+    }
+    if (S.acctSort === 'recent') {
+      if (b.recentEpoch !== a.recentEpoch) return b.recentEpoch - a.recentEpoch;
+      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
+      return b.totalQuotaScore - a.totalQuotaScore;
+    }
+    // Default: 'quota' (Theo tổng hạn mức)
+    if (b.totalQuotaScore !== a.totalQuotaScore) return b.totalQuotaScore - a.totalQuotaScore;
+    if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
+    if (a.isReady !== b.isReady) return a.isReady ? -1 : 1;
+    return a.primaryTitle.localeCompare(b.primaryTitle);
+  });
+
+  const grid = $('#cockpit-grid');
+  if (!grid) return;
+
+  if (!filtered.length) {
+    const resetBtn = h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn small',
+        onclick: () => {
+          S.acctSearch = '';
+          S.acctPlatform = 'all';
+          S.acctStateFilter = 'all';
+          const sInput = $('#ck-search');
+          if (sInput) sInput.value = '';
+          renderCockpitOverview();
+        },
+      },
+      tx('Xoá bộ lọc tìm kiếm', 'Đặt lại bộ lọc')
+    );
+    grid.replaceChildren(
+      h(
+        'div',
+        { class: 'ck-empty-grid' },
+        h('div', {}, allViews.length ? tx('Không có tài khoản nào khớp bộ lọc hiện tại.', 'Không tìm thấy tài khoản phù hợp.') : tx('Chưa phát hiện hồ sơ tài khoản nào.', 'Chưa có tài khoản.')),
+        allViews.length ? resetBtn : null
+      )
+    );
+    return;
+  }
+
+  grid.replaceChildren(...filtered.map(renderCockpitCard));
+}
+
+function initCockpitToolbar() {
+  const searchEl = $('#ck-search');
+  if (searchEl) {
+    searchEl.addEventListener('input', (e) => {
+      S.acctSearch = e.target.value || '';
+      renderCockpitOverview();
+    });
+  }
+
+  document.querySelectorAll('[data-ck-platform]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      S.acctPlatform = btn.dataset.ckPlatform || 'all';
+      renderCockpitOverview();
+    });
+  });
+
+  document.querySelectorAll('[data-ck-state]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      S.acctStateFilter = btn.dataset.ckState || 'all';
+      renderCockpitOverview();
+    });
+  });
+
+  const sortEl = $('#ck-sort');
+  if (sortEl) {
+    sortEl.addEventListener('change', (e) => {
+      S.acctSort = e.target.value || 'quota';
+      renderCockpitOverview();
+    });
+  }
+
+  const addNickBtn = $('#ck-btn-add-nick');
+  if (addNickBtn) {
+    addNickBtn.addEventListener('click', () => {
+      const form = $('#nick-form');
+      if (form) {
+        form.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const visibleInput = form.querySelector('.nick-fields:not([hidden]) input');
+        if (visibleInput) setTimeout(() => visibleInput.focus(), 260);
+      }
+    });
+  }
+
+  const cockpitBtn = $('#ck-btn-open-cockpit');
+  if (cockpitBtn) {
+    cockpitBtn.addEventListener('click', async () => {
+      if (typeof api.openCockpit !== 'function') {
+        toast(tx('Kênh mở Cockpit Tools sẽ sẵn sàng khi ghép nhánh IPC.', 'Chưa kết nối kênh mở Cockpit Tools.'));
+        return;
+      }
+      cockpitBtn.disabled = true;
+      try {
+        const r = await api.openCockpit();
+        toast((r && r.hint) || tx('Đã mở Cockpit Tools.', 'Đã mở Cockpit Tools.'));
+      } catch (e) {
+        toast(e.message || 'Không mở được Cockpit Tools');
+      } finally {
+        cockpitBtn.disabled = false;
+      }
+    });
+  }
+}
+
+/* ---------- Khu 2: Dual-slot parallel + nick create ---------- */
 function syncNickPresetSelect() {
   const sel = $('#nf-api-preset');
   if (!sel) return;
@@ -1487,14 +2533,18 @@ function nickQuotaSummary(n) {
       h('span', {}, `· ${sampleNames}${avail.length > 2 ? ` (+${avail.length - 2})` : ''}`)
     );
   }
-  return h('div', { class: 'nick-quota' }, h('span', {}, total ? tx(`0/${total} model còn mana`, `0/${total} model còn lượt`) : tx('Chưa có model', 'Chưa có model khả dụng')));
+  return h(
+    'div',
+    { class: 'nick-quota' },
+    h('span', {}, total ? tx(`0/${total} model còn hạn mức`, `0/${total} model còn lượt`) : tx('Chưa có model', 'Chưa có model khả dụng'))
+  );
 }
 
 async function handleLoginNick(n, btn) {
   if (btn) btn.disabled = true;
   try {
     const r = await api.loginNick(n.id);
-    toast((r && (r.hint || r.output)) || (r && r.ok !== false ? tx('Đã mở cửa sổ login!', 'Đã mở đăng nhập.') : 'Không mở được đăng nhập.'));
+    toast((r && (r.hint || r.output)) || (r && r.ok !== false ? tx('Đã mở cửa sổ đăng nhập!', 'Đã mở đăng nhập.') : 'Không mở được đăng nhập.'));
     await refreshStatus();
     setTimeout(refreshStatus, 4500);
   } catch (e) {
@@ -1514,7 +2564,7 @@ async function ensureAndLoginSlotNick(spec, btn) {
       target = S.nicks.find((n) => n.id === spec.id) || spec;
     }
     const r = await api.loginNick(target.id);
-    toast((r && r.hint) || tx('Đã mở cửa sổ login cho Slot #2!', 'Đã mở đăng nhập cho tài khoản thứ 2.'));
+    toast((r && r.hint) || tx('Đã mở cửa sổ đăng nhập cho Slot #2!', 'Đã mở đăng nhập cho tài khoản thứ 2.'));
     await refreshStatus();
     setTimeout(refreshStatus, 4500);
   } catch (e) {
@@ -1525,6 +2575,15 @@ async function ensureAndLoginSlotNick(spec, btn) {
 }
 
 function renderDualAccountsSection() {
+  const summary = $('#nick-hub-summary');
+  if (summary) {
+    const readyCount = pinnableNicks().length;
+    summary.replaceChildren(
+      badge(`${readyCount} nick sẵn sàng`, readyCount >= 2 ? 'ok' : readyCount ? 'warn' : 'bad'),
+      badge(`${S.nicks.length} hồ sơ`, '')
+    );
+  }
+
   const dualEl = $('#dual-grid');
   if (!dualEl) return;
 
@@ -1546,17 +2605,16 @@ function renderDualAccountsSection() {
   const agAdc2 = S.nicks.find((n) => n.authMode === 'ag-adc') || null;
   const modeNickMap = { 'ag-profile': agProfile2, 'byom-api': agApi2, 'ag-adc': agAdc2 };
   const activeAg2 = modeNickMap[S.agSlot2Mode] || null;
-  const anyReadyAg2 = [agProfile2, agApi2, agAdc2].find((n) => n && n.loggedIn && n.canPin) || null;
-  const bothAgReady = Boolean(ag1.loggedIn && ag1.canPin && anyReadyAg2);
+  const anyReadyAg2 = [agProfile2, agApi2, agAdc2].find((n) => isNickReady(n)) || null;
+  const bothAgReady = Boolean(isNickReady(ag1) && anyReadyAg2);
 
   const ag1Btn = h(
     'button',
     { type: 'button', class: 'btn small' },
-    ag1.loggedIn ? tx('Mở / Đổi Acc AG #1', 'Mở AG #1') : tx('Login Acc AG #1', 'Đăng nhập AG #1')
+    ag1.loggedIn ? tx('Mở / Đổi Acc AG #1', 'Mở AG #1') : tx('Đăng nhập AG #1', 'Đăng nhập AG #1')
   );
   ag1Btn.addEventListener('click', () => handleLoginNick(ag1, ag1Btn));
 
-  // Slot 2 body depending on S.agSlot2Mode
   let ag2ActionArea = null;
   if (S.agSlot2Mode === 'ag-profile') {
     const targetNick = agProfile2 || {
@@ -1569,8 +2627,8 @@ function renderDualAccountsSection() {
       'button',
       { type: 'button', class: 'btn primary small' },
       agProfile2 && agProfile2.loggedIn
-        ? tx('Mở Cửa sổ AG #2 (Đang chạy song song)', 'Mở Cửa sổ AG #2')
-        : tx('Mở & Login Google Acc #2 (Cửa sổ riêng)', 'Mở & Đăng nhập AG #2')
+        ? tx('Mở Cửa sổ AG #2 (Đang song song)', 'Mở Cửa sổ AG #2')
+        : tx('Mở & Đăng nhập Google Acc #2 (Cửa sổ riêng)', 'Mở & Đăng nhập AG #2')
     );
     openBtn.addEventListener('click', () => ensureAndLoginSlotNick(targetNick, openBtn));
     ag2ActionArea = h(
@@ -1580,7 +2638,7 @@ function renderDualAccountsSection() {
         'div',
         { class: 'muted small' },
         tx(
-          'Mở một cửa sổ Antigravity thứ 2 hoàn toàn độc lập (--user-data-dir riêng). Login thẳng bằng Google Acc #2 trên cửa sổ đó để xài song song 2 cửa sổ AG cùng lúc.',
+          'Mở một cửa sổ Antigravity thứ 2 độc lập (--user-data-dir riêng) để đăng nhập Google Acc #2 và chạy song song.',
           'Khởi chạy cửa sổ Antigravity độc lập thứ 2 để đăng nhập tài khoản Google thứ 2 và sử dụng song song.'
         )
       ),
@@ -1607,7 +2665,7 @@ function renderDualAccountsSection() {
       const mVal = modelInput.value.trim() || 'gemini-2.5-pro';
       const rawKey = keyInput.value.trim();
       if (!rawKey || rawKey.length < 8) {
-        toast(tx('Dán API key hợp lệ (tối thiểu 8 ký tự) nha.', 'Nhập API key hợp lệ.'));
+        toast(tx('Nhập API key hợp lệ (tối thiểu 8 ký tự).', 'Nhập API key hợp lệ.'));
         keyInput.focus();
         return;
       }
@@ -1626,7 +2684,7 @@ function renderDualAccountsSection() {
           apiKey: rawKey,
         });
         applyNickCatalog(cat);
-        toast(tx('Đã lên sóng Gemini #2! Giao chung 1 kèo /swarm với Acc #1 được ngay.', 'Đã lưu Gemini #2 song song.'));
+        toast(tx('Đã lưu Gemini #2! Giao chung 1 phiên /swarm với Acc #1 được ngay.', 'Đã lưu Gemini #2 song song.'));
         await refreshStatus();
       } catch (e) {
         toast(e.message || 'Không lưu được Gemini #2');
@@ -1642,7 +2700,7 @@ function renderDualAccountsSection() {
         'div',
         { class: 'muted small' },
         tx(
-          'Dùng API Key lấy từ Google AI Studio của nick Google thứ 2: gọi được cả Acc #1 lẫn Acc #2 chạy song song ngay trong CÙNG 1 khung chat /swarm.',
+          'Dùng API Key từ Google AI Studio của nick Google thứ 2 để gọi song song ngay trong cùng 1 phiên /swarm.',
           'Dùng Gemini API Key từ tài khoản Google thứ 2 để chạy song song ngay trong cùng một phiên /swarm.'
         )
       ),
@@ -1660,7 +2718,7 @@ function renderDualAccountsSection() {
     adcBtn.addEventListener('click', async () => {
       const gcp = gcpInput.value.trim();
       if (!gcp) {
-        toast(tx('Điền GCP Project ID trước nha.', 'Nhập GCP Project ID.'));
+        toast(tx('Điền GCP Project ID trước.', 'Nhập GCP Project ID.'));
         gcpInput.focus();
         return;
       }
@@ -1685,6 +2743,9 @@ function renderDualAccountsSection() {
     );
   }
 
+  const ag1View = cockpitNickView(ag1);
+  const activeAg2View = activeAg2 ? cockpitNickView(activeAg2) : null;
+
   const agDualCard = h(
     'div',
     { class: 'dual-card p-gemini' },
@@ -1693,27 +2754,25 @@ function renderDualAccountsSection() {
       { class: 'dual-card-head' },
       h('b', {}, 'Antigravity (Gemini) · 2 Acc Song Song'),
       bothAgReady
-        ? badge(tx('2/2 acc chạy song song', '2/2 sẵn sàng'), 'ok')
+        ? badge(tx('2/2 acc sẵn sàng', '2/2 sẵn sàng'), 'ok')
         : ag1.loggedIn
-        ? badge(tx('1/2 acc đã login', '1/2 đã đăng nhập'), 'warn')
+        ? badge(tx('1/2 acc đã đăng nhập', '1/2 đã đăng nhập'), 'warn')
         : badge(tx('0/2 acc', 'chưa đăng nhập'), 'bad')
     ),
     h(
       'div',
       { class: 'dual-slots' },
-      // Slot 1
       h(
         'div',
         { class: 'dual-slot' },
         h(
           'div',
           { class: 'slot-top' },
-          h('div', { class: 'slot-title' }, h('span', { class: 'slot-num' }, 'ACC #1'), h('span', {}, ag1.label || 'Antigravity #1')),
-          badge(ag1.loggedIn ? tx('Đã vào việc', 'Đã đăng nhập') : tx('Chưa login', 'Chưa đăng nhập'), ag1.loggedIn ? 'ok' : 'bad')
+          h('div', { class: 'slot-title' }, h('span', { class: 'slot-num' }, 'ACC #1'), h('span', {}, ag1View.primaryTitle || 'Antigravity #1')),
+          badge(ag1.loggedIn ? tx('Sẵn sàng', 'Đã đăng nhập') : tx('Chưa đăng nhập', 'Chưa đăng nhập'), ag1.loggedIn ? 'ok' : 'bad')
         ),
         h('div', { class: 'nick-meta' }, nickQuotaSummary(ag1), ag1Btn)
       ),
-      // Slot 2
       h(
         'div',
         { class: 'dual-slot' },
@@ -1724,11 +2783,11 @@ function renderDualAccountsSection() {
             'div',
             { class: 'slot-title' },
             h('span', { class: 'slot-num' }, 'ACC #2'),
-            h('span', {}, (activeAg2 && activeAg2.label) || 'Antigravity / Gemini #2')
+            h('span', {}, (activeAg2View && activeAg2View.primaryTitle) || 'Antigravity / Gemini #2')
           ),
-          activeAg2 && activeAg2.loggedIn && activeAg2.canPin
+          activeAg2 && isNickReady(activeAg2)
             ? badge(tx('Sẵn sàng song song', 'Sẵn sàng'), 'ok')
-            : badge(tx('Bấm bên dưới để login Acc #2', 'Chưa cấu hình Acc #2'), 'warn')
+            : badge(tx('Chọn phương thức bên dưới', 'Chưa cấu hình Acc #2'), 'warn')
         ),
         h(
           'div',
@@ -1768,17 +2827,15 @@ function renderDualAccountsSection() {
     models: [],
     availableModels: [],
   };
-  const cx2 =
-    S.nicks.find((n) => n.id === 'codex-slot-2') ||
-    S.nicks.find((n) => n.authMode === 'codex-home') ||
-    null;
-
-  const bothCxReady = Boolean(cx1.loggedIn && cx1.canPin && cx2 && cx2.loggedIn && cx2.canPin);
+  const cx2 = S.nicks.find((n) => n.id === 'codex-slot-2') || S.nicks.find((n) => n.authMode === 'codex-home') || null;
+  const bothCxReady = Boolean(isNickReady(cx1) && cx2 && isNickReady(cx2));
+  const cx1View = cockpitNickView(cx1);
+  const cx2View = cx2 ? cockpitNickView(cx2) : null;
 
   const cx1Btn = h(
     'button',
     { type: 'button', class: 'btn small' },
-    cx1.loggedIn ? tx('Đổi / Login lại Codex #1', 'Đăng nhập lại Codex #1') : tx('Login Acc Codex #1', 'Đăng nhập Codex #1')
+    cx1.loggedIn ? tx('Đổi / Đăng nhập lại Codex #1', 'Đăng nhập lại Codex #1') : tx('Đăng nhập Codex #1', 'Đăng nhập Codex #1')
   );
   cx1Btn.addEventListener('click', () => handleLoginNick(cx1, cx1Btn));
 
@@ -1791,7 +2848,7 @@ function renderDualAccountsSection() {
   const cx2Btn = h(
     'button',
     { type: 'button', class: 'btn primary small' },
-    cx2 && cx2.loggedIn ? tx('Đổi / Login lại Codex #2', 'Đăng nhập lại Codex #2') : tx('Login Acc Codex #2 (Song song)', 'Đăng nhập Codex #2')
+    cx2 && cx2.loggedIn ? tx('Đổi / Đăng nhập lại Codex #2', 'Đăng nhập lại Codex #2') : tx('Đăng nhập Codex #2 (Song song)', 'Đăng nhập Codex #2')
   );
   cx2Btn.addEventListener('click', () => ensureAndLoginSlotNick(cx2Spec, cx2Btn));
 
@@ -1803,32 +2860,30 @@ function renderDualAccountsSection() {
       { class: 'dual-card-head' },
       h('b', {}, 'Codex (OpenAI) · 2 Acc Song Song'),
       bothCxReady
-        ? badge(tx('2/2 acc chạy song song', '2/2 sẵn sàng'), 'ok')
+        ? badge(tx('2/2 acc sẵn sàng', '2/2 sẵn sàng'), 'ok')
         : cx1.loggedIn || (cx2 && cx2.loggedIn)
-        ? badge(tx('1/2 acc đã login', '1/2 đã đăng nhập'), 'warn')
+        ? badge(tx('1/2 acc đã đăng nhập', '1/2 đã đăng nhập'), 'warn')
         : badge(tx('0/2 acc', 'chưa đăng nhập'), 'bad')
     ),
     h(
       'div',
       { class: 'dual-slots' },
-      // Codex Slot 1
       h(
         'div',
         { class: 'dual-slot' },
         h(
           'div',
           { class: 'slot-top' },
-          h('div', { class: 'slot-title' }, h('span', { class: 'slot-num' }, 'ACC #1'), h('span', {}, cx1.label || 'Codex #1 (Chính)')),
-          badge(cx1.loggedIn ? tx('Đã vào việc', 'Đã đăng nhập') : tx('Chưa login', 'Chưa đăng nhập'), cx1.loggedIn ? 'ok' : 'bad')
+          h('div', { class: 'slot-title' }, h('span', { class: 'slot-num' }, 'ACC #1'), h('span', {}, cx1View.primaryTitle || 'Codex #1 (Chính)')),
+          badge(cx1.loggedIn ? tx('Sẵn sàng', 'Đã đăng nhập') : tx('Chưa đăng nhập', 'Chưa đăng nhập'), cx1.loggedIn ? 'ok' : 'bad')
         ),
         h(
           'div',
           { class: 'muted small' },
-          tx('Dùng phiên ~/.codex gốc trên máy (dùng chung cho cả Codex CLI & review MCP).', 'Phiên đăng nhập Codex CLI mặc định (~/.codex).')
+          tx('Dùng phiên ~/.codex gốc trên máy (dùng chung cho Codex CLI & review MCP).', 'Phiên đăng nhập Codex CLI mặc định (~/.codex).')
         ),
         h('div', { class: 'nick-meta' }, nickQuotaSummary(cx1), cx1Btn)
       ),
-      // Codex Slot 2
       h(
         'div',
         { class: 'dual-slot' },
@@ -1839,11 +2894,11 @@ function renderDualAccountsSection() {
             'div',
             { class: 'slot-title' },
             h('span', { class: 'slot-num' }, 'ACC #2'),
-            h('span', {}, (cx2 && cx2.label) || 'Codex #2 (Song song)')
+            h('span', {}, (cx2View && cx2View.primaryTitle) || 'Codex #2 (Song song)')
           ),
-          cx2 && cx2.loggedIn && cx2.canPin
+          cx2 && isNickReady(cx2)
             ? badge(tx('Sẵn sàng song song', 'Sẵn sàng'), 'ok')
-            : badge(tx('Chưa login Acc #2', 'Chưa đăng nhập'), 'warn')
+            : badge(tx('Chưa đăng nhập Acc #2', 'Chưa đăng nhập'), 'warn')
         ),
         h(
           'div',
@@ -1852,7 +2907,7 @@ function renderDualAccountsSection() {
             'div',
             { class: 'muted small' },
             tx(
-              'Cô lập hoàn toàn bằng thư mục CODEX_HOME riêng (~/.agy-team/nicks/codex-slot-2). Chạy song song cùng lúc với Acc Codex #1 trên 2 nhánh riêng.',
+              'Cô lập bằng thư mục CODEX_HOME riêng (~/.agy-team/nicks/codex-slot-2), chạy song song cùng lúc với Codex #1.',
               'Cô lập xác thực qua thư mục CODEX_HOME riêng để chạy song song với Codex #1.'
             )
           ),
@@ -1869,14 +2924,14 @@ function renderDualAccountsSection() {
 async function handleDeleteNick(n, btn) {
   if (S.confirmDeleteNickId !== n.id) {
     S.confirmDeleteNickId = n.id;
-    btn.textContent = tx('Xoá thiệt?', 'Chắc chắn?');
+    btn.textContent = 'Xoá?';
     btn.classList.add('confirming');
     clearTimeout(S.timers.deleteNickConfirm);
     S.timers.deleteNickConfirm = setTimeout(() => {
       if (S.confirmDeleteNickId === n.id) {
         S.confirmDeleteNickId = null;
         if (btn.isConnected) {
-          btn.textContent = 'Xoá';
+          btn.textContent = '×';
           btn.classList.remove('confirming');
         }
       }
@@ -1889,8 +2944,8 @@ async function handleDeleteNick(n, btn) {
   try {
     const cat = await api.deleteNick(n.id);
     applyNickCatalog(cat);
+    renderCockpitOverview();
     renderDualAccountsSection();
-    renderNickHub();
     if (S.current) renderAgents();
     renderBoard();
     toast(tx(`Đã xoá hồ sơ "${n.label}".`, `Đã xoá nick "${n.label}"`));
@@ -1899,70 +2954,6 @@ async function handleDeleteNick(n, btn) {
   } finally {
     btn.disabled = false;
   }
-}
-
-function renderNickHub() {
-  const summary = $('#nick-hub-summary');
-  const listEl = $('#nick-list');
-  if (!summary || !listEl) return;
-
-  const pinnableCount = pinnableNicks().length;
-  summary.replaceChildren(
-    badge(tx(`${pinnableCount} nick ghim chạy ngay được`, `${pinnableCount} nick khả dụng`), pinnableCount >= 2 ? 'ok' : pinnableCount ? 'warn' : 'bad'),
-    badge(`${S.nicks.length} hồ sơ`, '')
-  );
-
-  if (!S.nicks.length) {
-    listEl.replaceChildren(h('div', { class: 'muted small' }, 'Chưa có hồ sơ nick nào.'));
-    return;
-  }
-
-  listEl.replaceChildren(
-    ...S.nicks.map((n) => {
-      const loginBtnLabel =
-        n.authMode === 'byom-chatgpt' && n.loggedIn
-          ? tx('Bật active', 'Kích hoạt')
-          : n.authMode === 'ag-profile'
-          ? tx('Mở cửa sổ', 'Mở AG riêng')
-          : tx('Login', 'Đăng nhập');
-      const loginBtn = h('button', { type: 'button', class: 'btn small' }, loginBtnLabel);
-      loginBtn.addEventListener('click', () => handleLoginNick(n, loginBtn));
-
-      let delBtn = null;
-      if (!n.builtIn) {
-        const confirming = S.confirmDeleteNickId === n.id;
-        delBtn = h(
-          'button',
-          { type: 'button', class: `btn ghost danger small ${confirming ? 'confirming' : ''}` },
-          confirming ? tx('Xoá thiệt?', 'Chắc chắn?') : 'Xoá'
-        );
-        delBtn.addEventListener('click', () => handleDeleteNick(n, delBtn));
-      }
-
-      return h(
-        'div',
-        { class: `nick-item p-${nickColorKey(n)}` },
-        h(
-          'div',
-          { class: 'nick-item-top' },
-          h('div', { class: 'nick-item-title' }, h('span', {}, n.label || n.id)),
-          h(
-            'div',
-            { class: 'nick-badges' },
-            badge(authModeReadable(n.authMode), ''),
-            badge(n.loggedIn ? tx('Đã login', 'Đã đăng nhập') : tx('Chưa login', 'Chưa đăng nhập'), n.loggedIn ? 'ok' : 'bad'),
-            badge(n.canPin ? tx('Ghim độc lập', 'Ghim được') : tx('Chưa ghim được', 'Chưa ghim'), n.canPin ? 'ok' : 'warn')
-          )
-        ),
-        h(
-          'div',
-          { class: 'nick-meta' },
-          h('span', { class: n.canPin ? 'muted small' : 'warn-text small' }, n.pinReason || '')
-        ),
-        h('div', { class: 'nick-meta' }, nickQuotaSummary(n), h('div', { class: 'nick-actions' }, loginBtn, delBtn))
-      );
-    })
-  );
 }
 
 function initNickForm() {
@@ -1976,7 +2967,7 @@ function initNickForm() {
     const labelInput = $('#nf-codex-label');
     const label = labelInput.value.trim();
     if (!label) {
-      toast(tx('Đặt tên cho nick Codex phụ trước nha.', 'Nhập tên hiển thị cho nick Codex.'));
+      toast(tx('Đặt tên cho nick Codex phụ trước.', 'Nhập tên hiển thị cho nick Codex.'));
       labelInput.focus();
       return;
     }
@@ -1987,10 +2978,10 @@ function initNickForm() {
       const cat = await api.saveNick({ id, label, provider: 'codex', authMode: 'codex-home' });
       applyNickCatalog(cat);
       labelInput.value = '';
+      renderCockpitOverview();
       renderDualAccountsSection();
-      renderNickHub();
       const lr = await api.loginNick(id);
-      toast((lr && lr.hint) || 'Đã tạo nick Codex độc lập và mở cửa sổ login.');
+      toast((lr && lr.hint) || 'Đã tạo nick Codex độc lập và mở cửa sổ đăng nhập.');
       await refreshStatus();
       setTimeout(refreshStatus, 4000);
     } catch (e) {
@@ -2004,7 +2995,7 @@ function initNickForm() {
     const labelInput = $('#nf-agprofile-label');
     const label = labelInput.value.trim();
     if (!label) {
-      toast(tx('Đặt tên cho cửa sổ Antigravity phụ trước nha.', 'Nhập tên cửa sổ Antigravity riêng.'));
+      toast(tx('Đặt tên cho cửa sổ Antigravity phụ trước.', 'Nhập tên cửa sổ Antigravity riêng.'));
       labelInput.focus();
       return;
     }
@@ -2015,8 +3006,8 @@ function initNickForm() {
       const cat = await api.saveNick({ id, label, provider: 'antigravity', authMode: 'ag-profile' });
       applyNickCatalog(cat);
       labelInput.value = '';
+      renderCockpitOverview();
       renderDualAccountsSection();
-      renderNickHub();
       const lr = await api.loginNick(id);
       toast((lr && lr.hint) || 'Đã mở cửa sổ Antigravity độc lập.');
       await refreshStatus();
@@ -2040,7 +3031,7 @@ function initNickForm() {
     const apiKey = keyInput.value.trim();
 
     if (!label) {
-      toast(tx('Đặt tên cho nick API Key trước nha.', 'Nhập tên hiển thị cho nick API Key.'));
+      toast(tx('Đặt tên cho nick API Key trước.', 'Nhập tên hiển thị cho nick API Key.'));
       labelInput.focus();
       return;
     }
@@ -2050,7 +3041,7 @@ function initNickForm() {
       return;
     }
     if (!apiKey || apiKey.length < 8) {
-      toast(tx('API key phải dài ít nhất 8 ký tự nha.', 'Nhập API key hợp lệ.'));
+      toast(tx('API key phải dài ít nhất 8 ký tự.', 'Nhập API key hợp lệ.'));
       keyInput.focus();
       return;
     }
@@ -2074,7 +3065,7 @@ function initNickForm() {
       applyNickCatalog(cat);
       labelInput.value = '';
       modelInput.value = '';
-      toast(tx('Đã lưu nick API Key riêng ngon lành!', 'Đã thêm nick API Key riêng.'));
+      toast(tx('Đã lưu nick API Key riêng!', 'Đã thêm nick API Key riêng.'));
       await refreshStatus();
     } catch (e) {
       toast(e.message || 'Không lưu được nick API Key');
@@ -2090,7 +3081,7 @@ function initNickForm() {
     const label = labelInput.value.trim();
     const gcpProject = projInput.value.trim();
     if (!label) {
-      toast(tx('Đặt tên cho nick ADC trước nha.', 'Nhập tên nick Google Cloud ADC.'));
+      toast(tx('Đặt tên cho nick ADC trước.', 'Nhập tên nick Google Cloud ADC.'));
       labelInput.focus();
       return;
     }
@@ -2113,8 +3104,8 @@ function initNickForm() {
       applyNickCatalog(cat);
       labelInput.value = '';
       projInput.value = '';
+      renderCockpitOverview();
       renderDualAccountsSection();
-      renderNickHub();
       const lr = await api.loginNick(id);
       toast((lr && lr.hint) || 'Đã tạo nick ADC.');
       await refreshStatus();
@@ -2131,7 +3122,7 @@ function initNickForm() {
     btn.disabled = true;
     try {
       await api.loginChatGPT();
-      toast(tx('Đã mở trình duyệt login ChatGPT. Xong bấm "Check lại mana" góc trên nha.', 'Đã mở đăng nhập ChatGPT vào pool agy-byom.'));
+      toast(tx('Đã mở trình duyệt đăng nhập ChatGPT. Xong bấm "↻ Làm mới" ở thanh trên.', 'Đã mở đăng nhập ChatGPT vào pool agy-byom.'));
       setTimeout(refreshStatus, 5000);
     } catch (e) {
       toast(e.message || 'Không mở được đăng nhập ChatGPT');
@@ -2141,7 +3132,7 @@ function initNickForm() {
   });
 }
 
-/* ---------- system surface cards ---------- */
+/* ---------- Khu 3: System surface cards ---------- */
 function acctCard(provider, title, badgeEl, ...body) {
   return h('div', { class: `acct p-${provider}` }, h('div', { class: 'acct-title' }, h('b', {}, title), badgeEl), ...body);
 }
@@ -2198,10 +3189,10 @@ function surfaceRow(provider, state, info = {}) {
         {
           type: 'button',
           class: `surface ${done ? 'done' : ''}`,
-          title: done ? `${label}: đã đăng nhập (bấm để login lại)` : `Login ${label}`,
+          title: done ? `${label}: đã đăng nhập (bấm để đăng nhập lại)` : `Đăng nhập ${label}`,
         },
         h('span', { class: 'surface-label' }, label),
-        h('span', { class: 'surface-state' }, done ? tx('Đã login', 'Đã đăng nhập') : tx('Bấm login', 'Đăng nhập'))
+        h('span', { class: 'surface-state' }, done ? tx('Đã login', 'Đã đăng nhập') : tx('Đăng nhập', 'Đăng nhập'))
       );
       btn.addEventListener('click', async () => {
         btn.disabled = true;
@@ -2221,12 +3212,15 @@ function surfaceRow(provider, state, info = {}) {
 }
 
 async function renderAccounts() {
-  $('#models-time').textContent = S.capturedAt
-    ? `${tx('Check lần cuối:', 'Cập nhật lúc')} ${fmtTime(S.capturedAt)}`
-    : tx('Chưa check mana lần nào', 'Chưa có dữ liệu lượt dùng');
+  const timeEl = $('#models-time');
+  if (timeEl) {
+    timeEl.textContent = S.capturedAt
+      ? `${tx('Lần làm mới:', 'Cập nhật lúc:')} ${fmtDateTimeCockpit(S.capturedAt)}`
+      : tx('Chưa có mốc làm mới hạn mức', 'Chưa có dữ liệu hạn mức');
+  }
   const presets = await ensurePresets();
+  renderCockpitOverview();
   renderDualAccountsSection();
-  renderNickHub();
 
   const st = S.status;
   const grid = $('#acct-grid');
@@ -2245,10 +3239,10 @@ async function renderAccounts() {
   const anyDone = (o) => o && (o.ide || o.agent || o.cli);
   const headBadge = (o) =>
     allDone(o)
-      ? badge(tx('Full 3 cửa', 'Đủ 3 nơi'), 'ok')
+      ? badge(tx('Đủ 3 bề mặt', 'Đủ 3 nơi'), 'ok')
       : anyDone(o)
       ? badge(tx('Đã login 1 phần', 'Thiếu nơi'), 'warn')
-      : badge(tx('Chưa login', 'Chưa đăng nhập'), 'bad');
+      : badge(tx('Chưa đăng nhập', 'Chưa đăng nhập'), 'bad');
 
   const gptFamilies = [...new Set(gptModels.map((m) => m.displayName.replace(/\s*\([^)]+\)\s*$/, '').trim()))];
   const gpt = acctCard(
@@ -2265,7 +3259,7 @@ async function renderAccounts() {
               'div',
               { class: 'line' },
               h('span', { class: 'grow', title: a.email }, `${a.email} · ${a.planType}`),
-              badge(a.active ? tx('đang gánh', 'đang dùng') : a.status, a.status === 'connected' ? 'ok' : 'warn'),
+              badge(a.active ? tx('đang dùng', 'đang dùng') : a.status, a.status === 'connected' ? 'ok' : 'warn'),
               h(
                 'button',
                 {
@@ -2280,7 +3274,7 @@ async function renderAccounts() {
         : h('div', { class: 'muted small' }, by.ok ? 'Chưa có nick nào trong pool.' : by.error)
     ),
     gptFamilies.length ? h('div', { class: 'model-pills' }, gptFamilies.slice(0, 6).map((f) => h('span', { class: 'model-pill' }, f))) : null,
-    h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn small', onclick: () => runAction(api.loginChatGPT, 'Đã mở cửa sổ login ChatGPT.') }, '+ Thêm nick GPT vào Pool'))
+    h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn small', onclick: () => runAction(api.loginChatGPT, 'Đã mở cửa sổ đăng nhập ChatGPT.') }, '+ Thêm nick GPT vào Pool'))
   );
 
   const agCard = acctCard(
@@ -2288,7 +3282,7 @@ async function renderAccounts() {
     'Antigravity Gốc (Google)',
     headBadge(sf.antigravity),
     surfaceRow('antigravity', sf.antigravity),
-    h('div', { class: 'small muted' }, tx('Mana Gemini trên phiên chính', 'Hạn mức Gemini')),
+    h('div', { class: 'small muted' }, tx('Hạn mức Gemini trên phiên chính', 'Hạn mức Gemini')),
     quotaLines(gemModels)
   );
 
@@ -2327,14 +3321,14 @@ async function renderAccounts() {
   const ghCard = acctCard(
     'github',
     'GitHub',
-    gh.loggedIn ? badge(gh.account || 'đã login', 'ok') : headBadge(sf.github),
+    gh.loggedIn ? badge(gh.account || 'đã đăng nhập', 'ok') : headBadge(sf.github),
     surfaceRow('github', sf.github),
     h(
       'div',
       { class: 'muted small' },
       gh.loggedIn
-        ? tx('Đã thông chốt GitHub CLI — Văn phòng 3D đẩy PR & kéo repo ngon lành.', 'GitHub CLI đã kết nối.')
-        : tx('Bấm ô CLI để login GitHub cho Văn phòng 3D.', 'Bấm CLI để đăng nhập GitHub CLI.')
+        ? tx('Đã kết nối GitHub CLI — Văn phòng 3D đẩy PR & kéo repo sẵn sàng.', 'GitHub CLI đã kết nối.')
+        : tx('Bấm ô CLI để đăng nhập GitHub cho Văn phòng 3D.', 'Bấm CLI để đăng nhập GitHub CLI.')
     )
   );
 
@@ -2418,16 +3412,16 @@ async function acctAction(action, id) {
 
 async function refreshModels() {
   const btn = $('#btn-refresh-models');
-  btn.disabled = true;
+  if (btn) btn.disabled = true;
   try {
     const r = await api.refreshModelsLive();
-    toast(tx(`Đã làm mới mana (${r.count} model sẵn sàng)!`, `Đã cập nhật lượt dùng (${r.count} model)`));
+    toast(tx(`Đã làm mới hạn mức (${r.count} model sẵn sàng)!`, `Đã cập nhật lượt dùng (${r.count} model)`));
   } catch (e) {
     const fallbackPrompt = await api.refreshModelsPrompt();
     await writeClipboardReliable(fallbackPrompt);
-    toast(tx(`Không quét trực tiếp được (${e.message}), đã copy prompt nhờ AG quét giúp.`, `Đã copy prompt cập nhật model.`));
+    toast(tx(`Không quét trực tiếp được (${e.message}), đã copy prompt nhờ AG quét giúp.`, 'Đã copy prompt cập nhật model.'));
   } finally {
-    btn.disabled = false;
+    if (btn) btn.disabled = false;
   }
   await refreshStatus();
 }
@@ -2523,6 +3517,8 @@ async function refreshStatus() {
       if (agentsBox && !agentsBox.contains(document.activeElement)) {
         if (!S.dirty) ensureAgentNickDefaults(S.current);
         renderAgents();
+      } else {
+        renderReadyNicksQuickBar();
       }
     }
   } catch {
@@ -2588,7 +3584,7 @@ async function init() {
       setDirty(true);
       loadAgConversations(dir);
     }
-    toast(tx('Đã trỏ thẳng về folder conversations hiện tại của Antigravity!', 'Đã đặt về thư mục conversations của Antigravity.'));
+    toast(tx('Đã trỏ về folder conversations hiện tại của Antigravity!', 'Đã đặt về thư mục conversations của Antigravity.'));
   });
 
   $('#d-pick').addEventListener('click', async () => {
@@ -2621,7 +3617,7 @@ async function init() {
   $('#d-mode-existing').addEventListener('click', () => setChatMode('existing'));
   $('#d-refresh-convs').addEventListener('click', async () => {
     await loadAgConversations(S.current ? S.current.project : undefined);
-    toast(tx(`Đã quét lại folder conversations (${S.agConvs.length} phiên chat).`, `Đã làm mới (${S.agConvs.length} phiên chat).`));
+    toast(tx(`Đã làm mới folder conversations (${S.agConvs.length} phiên chat).`, `Đã làm mới (${S.agConvs.length} phiên chat).`));
   });
   $('#d-open-ag').addEventListener('click', () => {
     runAction(api.openAntigravity, tx('Đã gọi mở Antigravity!', 'Đã mở Antigravity'));
@@ -2631,19 +3627,13 @@ async function init() {
     if (!S.current) return;
     const chosen = e.target.value;
     S.current.conversationId = chosen || null;
-    S.current.chatMode = chosen ? 'existing' : 'existing';
+    S.current.chatMode = 'existing';
     setDirty(true);
     renderConvSelector();
     setupChat();
   });
 
-  $('#d-add-agent').addEventListener('click', () => {
-    if (!S.current) return;
-    const nId = defaultFirstNickId();
-    S.current.agents.push({ name: '', nickId: nId, model: defaultModelForNick(nId), mission: '' });
-    setDirty(true);
-    renderAgents();
-  });
+  $('#d-add-agent').addEventListener('click', () => addAgentTile());
 
   $('#d-save').addEventListener('click', saveDraft);
   $('#d-copy').addEventListener('click', copyPrompt);
@@ -2663,18 +3653,23 @@ async function init() {
   $('#office-floor-btn').addEventListener('click', async () => {
     const f = await api.officeChooseFloor();
     if (f) {
-      toast(tx('Đã đổi floor. Tắt rồi bật lại văn phòng để nhận diện nha.', 'Đã đổi floor. Khởi động lại văn phòng để áp dụng.'));
+      toast(tx('Đã đổi floor. Tắt rồi bật lại văn phòng để nhận diện.', 'Đã đổi floor. Khởi động lại văn phòng để áp dụng.'));
       enterOffice();
     }
   });
 
   window.addEventListener('resize', () => {
+    if (!$('#drawer-backdrop').hidden) {
+      applyDrawerSize(S.drawerSize.width, S.drawerSize.height, { preset: S.drawerSize.preset, save: false });
+    }
     if (S.view === 'office' && S.office && S.office.running && $('#drawer-backdrop').hidden && $('#theme-pop').hidden) {
       placeOffice();
     }
   });
 
   initThemePicker();
+  initDrawerResize();
+  initCockpitToolbar();
   initNickForm();
   ensurePresets();
   applyLangUI();
@@ -2705,6 +3700,8 @@ window.__ui = {
     if (t) openDrawer(t.id);
     else openDrawer(null);
   },
+  openNewTaskWithNick: (nickId) => openTaskWithNick(nickId),
+  setDrawerSize: (w, h) => setDrawerSizeAndMeasure(w, h),
   copyCurrentPrompt: () => copyPrompt(),
 };
 
