@@ -95,7 +95,7 @@ body {
   backdrop-filter: blur(12px) saturate(140%);
   -webkit-backdrop-filter: blur(12px) saturate(140%);
   border: 1px solid rgba(255, 255, 255, 0.15);
-  border-radius: 11px;
+  border-radius: 12px;
   padding: 9px 12px;
   color: #f3f6fc;
   box-shadow: 0 6px 14px rgba(0, 0, 0, 0.42);

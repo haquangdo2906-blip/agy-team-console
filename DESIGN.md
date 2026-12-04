@@ -32,7 +32,101 @@ colors:
   status-ok: "#4ade80"
   status-warn: "#fbbf24"
   status-bad: "#fb7185"
+  overlay-glass: "#0c1017"
+  overlay-badge: "#182130"
+  overlay-emerald: "#34d399"
+  overlay-emerald-border: "#6ee7b7"
+  overlay-on-emerald: "#04120c"
+  overlay-cyan: "#22d3ee"
+  overlay-violet: "#a78bfa"
+  overlay-violet-tag: "#c4b5fd"
+  overlay-rose-tag: "#fda4af"
+  overlay-blue: "#60a5fa"
+  overlay-blue-hover: "#93c5fd"
+  overlay-sky: "#7dd3fc"
+  overlay-slate-200: "#e2e8f0"
+  overlay-slate-300: "#cbd5e1"
+  overlay-slate-350: "#b8c5d9"
+  overlay-slate-500: "#64748b"
+  landing-bg: "#0a0d14"
+  landing-elevated: "#0f1522"
+  landing-stage: "#111827"
+  landing-panel: "#151d2e"
+  landing-raised: "#1a2438"
+  landing-well: "#1c263a"
+  landing-btn: "#1a253a"
+  landing-card: "#1b263b"
+  landing-card-hover: "#23314d"
+  landing-line: "#232f45"
+  landing-line-mid: "#1e293d"
+  landing-line-scroll: "#2c3b55"
+  landing-line-strong: "#31415f"
+  landing-border-blue: "#254575"
+  landing-border-ultra: "#284b7e"
+  landing-border-tile: "#2f4c79"
+  landing-border-hover: "#42567a"
+  landing-border-accent: "#496089"
+  landing-border-green: "#135d44"
+  landing-badge-blue-bg: "#162a4a"
+  landing-badge-blue-fg: "#bae6fd"
+  landing-badge-green-bg: "#083326"
+  landing-badge-green-fg: "#86efac"
+  landing-text: "#f1f5fb"
+  landing-text-secondary: "#adbbd1"
+  landing-text-dim: "#93a4bf"
+  landing-cta-fg: "#050e1d"
+  landing-glow: "rgba(30, 58, 95, 0.28)"
+  shadow-overlay-sm: "rgba(0, 0, 0, 0.38)"
+  shadow-overlay-md: "rgba(0, 0, 0, 0.4)"
+  shadow-overlay-lg: "rgba(0, 0, 0, 0.42)"
+  shadow-landing: "rgba(0, 0, 0, 0.52)"
 typography:
+  hero-display:
+    fontFamily: '"Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif'
+    fontSize: "2.85rem"
+    fontWeight: 700
+    lineHeight: 1.12
+    letterSpacing: "-0.03em"
+  hero-mobile:
+    fontFamily: '"Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif'
+    fontSize: "2rem"
+    fontWeight: 700
+    lineHeight: 1.15
+  section-display:
+    fontFamily: '"Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif'
+    fontSize: "1.9rem"
+    fontWeight: 700
+    lineHeight: 1.2
+  section-mobile:
+    fontFamily: '"Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif'
+    fontSize: "1.45rem"
+    fontWeight: 700
+    lineHeight: 1.22
+  landing-card-title:
+    fontFamily: '"Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif'
+    fontSize: "1.08rem"
+    fontWeight: 650
+    lineHeight: 1.35
+  landing-lead:
+    fontFamily: '"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif'
+    fontSize: "1.04rem"
+    fontWeight: 400
+    lineHeight: 1.6
+  landing-base:
+    fontFamily: '"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif'
+    fontSize: "16px"
+    fontWeight: 400
+    lineHeight: 1.6
+  landing-sub:
+    fontFamily: '"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif'
+    fontSize: "0.98rem"
+    fontWeight: 400
+    lineHeight: 1.55
+  landing-body:
+    fontFamily: '"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif'
+    fontSize: "0.95rem"
+    fontWeight: 400
+    lineHeight: 1.55
   display:
     fontFamily: '"Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif'
     fontSize: "18px"
@@ -89,6 +183,7 @@ rounded:
   control: "9px"
   card: "10px"
   lg: "12px"
+  xl: "14px"
   pill: "999px"
 spacing:
   xs: "4px"
