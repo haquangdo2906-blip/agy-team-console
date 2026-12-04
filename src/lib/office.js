@@ -14,7 +14,23 @@ const DEMO_FLOOR = path.join(os.homedir(), '.gemini', 'antigravity', 'scratch', 
 const DEFAULT_FLOOR = fs.existsSync(DEMO_FLOOR) ? DEMO_FLOOR : os.homedir();
 
 let child = null;
+let activeFloor = null;
 let logTail = [];
+
+function normalizeFloorPath(p) {
+  const resolved = path.resolve(String(p));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function canAutoLoginFloor(floor) {
+  if (!floor || typeof floor !== 'string') return false;
+  return Boolean(
+    child &&
+      child.exitCode === null &&
+      activeFloor &&
+      normalizeFloorPath(activeFloor) === normalizeFloorPath(floor)
+  );
+}
 
 function redactSecrets(text) {
   if (text == null) return '';
@@ -83,11 +99,13 @@ function excludeFromGit(floor) {
 
 async function status(floor) {
   const e = entryPath();
+  const startedByApp = Boolean(child && child.exitCode === null);
   return {
     installed: Boolean(e),
     version: e ? e.tag : null,
     running: await isUp(),
-    startedByApp: Boolean(child && child.exitCode === null),
+    startedByApp,
+    activeFloor: startedByApp ? activeFloor : null,
     url: URL,
     floor,
     hasPassword: Boolean(readPassword(floor)),
@@ -102,8 +120,9 @@ async function start(floor, agent = 'codex') {
   if (!floor || typeof floor !== 'string' || !fs.existsSync(floor) || !fs.statSync(floor).isDirectory()) {
     throw new Error('Thư mục floor không tồn tại.');
   }
+  const resolvedFloor = path.resolve(floor);
   const safeAgent = typeof agent === 'string' && /^[a-z0-9_-]{1,32}$/i.test(agent) ? agent : 'codex';
-  excludeFromGit(floor);
+  excludeFromGit(resolvedFloor);
   logTail = [];
   const childEnv = { ...process.env, AGENT_OFFICE_NO_OPEN: '1' };
   if (!childEnv.GH_TOKEN) {
@@ -111,11 +130,13 @@ async function start(floor, agent = 'codex') {
     if (gitCred && gitCred.password) childEnv.GH_TOKEN = gitCred.password;
   }
   // Real Node, not Electron's binary: the office's node-pty is built for Node's ABI.
-  child = spawn('node.exe', [e.entry, floor, '--no-open', '--agent', safeAgent, '--port', String(PORT)], {
-    cwd: floor,
+  const spawned = spawn('node.exe', [e.entry, resolvedFloor, '--no-open', '--agent', safeAgent, '--port', String(PORT)], {
+    cwd: resolvedFloor,
     windowsHide: true,
     env: childEnv,
   });
+  child = spawned;
+  activeFloor = resolvedFloor;
   const onData = (d) => {
     String(d)
       .split(/\r?\n/)
@@ -123,16 +144,28 @@ async function start(floor, agent = 'codex') {
       .forEach((l) => logTail.push(redactSecrets(l)));
     logTail = logTail.slice(-50);
   };
-  child.stdout.on('data', onData);
-  child.stderr.on('data', onData);
-  child.on('error', (err) => logTail.push(redactSecrets(`(agent-office lỗi: ${err.message})`)));
-  child.on('exit', (code) => logTail.push(redactSecrets(`(agent-office thoát, mã ${code})`)));
+  spawned.stdout.on('data', onData);
+  spawned.stderr.on('data', onData);
+  spawned.on('error', (err) => logTail.push(redactSecrets(`(agent-office lỗi: ${err.message})`)));
+  spawned.on('exit', (code) => {
+    if (child === spawned) activeFloor = null;
+    logTail.push(redactSecrets(`(agent-office thoát, mã ${code})`));
+  });
   for (let i = 0; i < 40; i++) {
     await new Promise((r) => setTimeout(r, 500));
-    if (await isUp()) return { ok: true };
-    if (!child || child.exitCode !== null) break;
+    if (child === spawned && child.exitCode === null && (await isUp())) {
+      activeFloor = resolvedFloor;
+      return { ok: true };
+    }
+    if (!child || child !== spawned || child.exitCode !== null) break;
   }
-  if (child && child.exitCode === null) stop();
+  if (child === spawned) {
+    if (child.exitCode === null) stop();
+    else {
+      child = null;
+      activeFloor = null;
+    }
+  }
   throw new Error(redactSecrets(`Agent Office không khởi động được. ${logTail.slice(-3).join(' | ')}`));
 }
 
@@ -140,6 +173,7 @@ function stop() {
   if (child && child.exitCode === null) {
     const proc = child;
     child = null;
+    activeFloor = null;
     if (process.platform === 'win32' && proc.pid) {
       try {
         execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
@@ -160,7 +194,8 @@ function stop() {
     return { ok: true };
   }
   child = null;
+  activeFloor = null;
   return { ok: false, error: 'Office không do app khởi động; tắt nó ở cửa sổ đã mở nó.' };
 }
 
-module.exports = { PORT, URL, DEFAULT_FLOOR, entryPath, isUp, readPassword, redactSecrets, status, start, stop };
+module.exports = { PORT, URL, DEFAULT_FLOOR, entryPath, isUp, readPassword, redactSecrets, canAutoLoginFloor, status, start, stop };

@@ -18,7 +18,14 @@ let mainWin = null;
 let officeView = null;
 let autoLoginInFlight = false;
 const activePoolLocks = new Map();
-let prepareDispatchChain = Promise.resolve();
+let poolMutexChain = Promise.resolve();
+
+function withPoolLock(fn) {
+  const run = () => Promise.resolve().then(fn);
+  const next = poolMutexChain.then(run, run);
+  poolMutexChain = next.catch(() => {});
+  return next;
+}
 
 const RENDERER_INDEX_PATH = path.join(__dirname, 'renderer', 'index.html');
 function normalizeRealPath(p) {
@@ -116,15 +123,18 @@ function extractSetCookies(headers) {
   return cookies;
 }
 
-/** On the office's sign-in page, authenticate from main process and set the session cookie on the partition (never inject password into page JS). */
+/** On the office's sign-in page, authenticate from main process only when this app started the office for the current floor. */
 async function autoLogin() {
   if (!officeView || autoLoginInFlight) return;
+  const targetFloor = officeFloor();
+  if (typeof office.canAutoLoginFloor === 'function' && !office.canAutoLoginFloor(targetFloor)) return;
   const wc = officeView.webContents;
   if (!wc || (typeof wc.isDestroyed === 'function' && wc.isDestroyed())) return;
   if (!isOfficeOrigin(wc.getURL())) return;
   autoLoginInFlight = true;
   try {
     if (!(await office.isUp())) return;
+    if (typeof office.canAutoLoginFloor === 'function' && !office.canAutoLoginFloor(targetFloor)) return;
     if (!officeView || (typeof wc.isDestroyed === 'function' && wc.isDestroyed()) || !isOfficeOrigin(wc.getURL())) return;
     if (wc.session && wc.session.cookies && typeof wc.session.cookies.get === 'function') {
       const existing = await wc.session.cookies.get({ url: office.URL }).catch(() => []);
@@ -141,7 +151,8 @@ async function autoLogin() {
         if (me) return;
       }
     }
-    const pw = office.readPassword(officeFloor());
+    if (typeof office.canAutoLoginFloor === 'function' && !office.canAutoLoginFloor(targetFloor)) return;
+    const pw = office.readPassword(targetFloor);
     if (!pw) return;
     const loginRes = await fetch(`${office.URL}/api/login`, {
       method: 'POST',
@@ -239,12 +250,38 @@ function ensureSafeNickId(nickInput) {
 }
 
 function createIsolatedNickProfileDir(id) {
+  fs.mkdirSync(store.DATA_DIR, { recursive: true });
+  const realDataDir = fs.realpathSync(store.DATA_DIR);
   const nicksRoot = path.join(store.DATA_DIR, 'nicks');
-  fs.mkdirSync(nicksRoot, { recursive: true });
+  if (fs.existsSync(nicksRoot)) {
+    if (fs.lstatSync(nicksRoot).isSymbolicLink()) {
+      throw new Error('Thư mục nicks không được là symlink hoặc junction');
+    }
+    const rootRel = path.relative(realDataDir, fs.realpathSync(nicksRoot));
+    if (!rootRel || rootRel.startsWith('..') || path.isAbsolute(rootRel)) {
+      throw new Error('Thư mục nicks thoát ra ngoài vùng dữ liệu an toàn');
+    }
+  } else {
+    fs.mkdirSync(nicksRoot, { recursive: true });
+  }
   const realRoot = fs.realpathSync(nicksRoot);
-  const target = typeof store.nickProfileDir === 'function' ? store.nickProfileDir(id) : path.join(nicksRoot, id);
-  if (fs.existsSync(target) && fs.lstatSync(target).isSymbolicLink()) {
-    throw new Error('Thư mục profile không được là symlink hoặc junction');
+  const target = path.resolve(typeof store.nickProfileDir === 'function' ? store.nickProfileDir(id) : path.join(nicksRoot, id));
+  const lexRel = path.relative(path.resolve(nicksRoot), target);
+  if (!lexRel || lexRel.startsWith('..') || path.isAbsolute(lexRel)) {
+    throw new Error('Thư mục profile thoát ra ngoài vùng dữ liệu an toàn');
+  }
+  let probe = target;
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  if (fs.lstatSync(probe).isSymbolicLink()) {
+    throw new Error('Thư mục profile hoặc thư mục cha không được là symlink hoặc junction');
+  }
+  const ancRel = path.relative(realRoot, fs.realpathSync(probe));
+  if (ancRel.startsWith('..') || path.isAbsolute(ancRel)) {
+    throw new Error('Thư mục tổ tiên của profile thoát ra ngoài vùng dữ liệu an toàn');
   }
   fs.mkdirSync(target, { recursive: true });
   const realTarget = fs.realpathSync(target);
@@ -255,30 +292,44 @@ function createIsolatedNickProfileDir(id) {
   return realTarget;
 }
 
-function findRunningByomPoolConflict(targetByomAccountId, currentTaskId, nicks) {
-  const persisted = store.loadTasks();
+function pruneStalePoolLocks(persisted) {
   const byId = new Map(persisted.map((t) => [t.id, t]));
   const now = Date.now();
   for (const [lockedTaskId, lockInfo] of activePoolLocks.entries()) {
     const task = byId.get(lockedTaskId);
     if (task && task.status !== 'running' && now - lockInfo.lockedAt > 15000) {
       activePoolLocks.delete(lockedTaskId);
-      continue;
-    }
-    if (!task && now - lockInfo.lockedAt > 15000) {
+    } else if (!task && now - lockInfo.lockedAt > 15000) {
       activePoolLocks.delete(lockedTaskId);
+    }
+  }
+}
+
+function findRunningByomPoolConflict(targetByomAccountId, currentTaskId, nicks) {
+  const persisted = store.loadTasks();
+  pruneStalePoolLocks(persisted);
+  const byId = new Map(persisted.map((t) => [t.id, t]));
+  for (const [lockedTaskId, lockInfo] of activePoolLocks.entries()) {
+    const task = byId.get(lockedTaskId);
+    if (lockedTaskId === currentTaskId) {
+      if (lockInfo.byomAccountId !== targetByomAccountId) {
+        return 'Việc này đang chạy với một nick ChatGPT pool khác; hãy đánh dấu Xong trước khi đổi sang nick pool khác.';
+      }
       continue;
     }
-    if (lockedTaskId !== currentTaskId && lockInfo.byomAccountId !== targetByomAccountId) {
+    if (lockInfo.byomAccountId !== targetByomAccountId) {
       return `Đang có việc "${(task && task.title) || lockInfo.title || lockedTaskId}" giữ nick ChatGPT pool khác (${lockInfo.byomAccountId}); hãy đợi việc đó xong hoặc dùng nick codex-home độc lập.`;
     }
   }
   const nickById = new Map((Array.isArray(nicks) ? nicks : []).map((n) => [n.id, n]));
   for (const task of persisted) {
-    if (!task || task.id === currentTaskId || task.status !== 'running') continue;
+    if (!task || task.status !== 'running') continue;
     for (const a of Array.isArray(task.agents) ? task.agents : []) {
       const n = a && a.nickId ? nickById.get(a.nickId) : null;
       if (n && n.authMode === 'byom-chatgpt' && n.byomAccountId && n.byomAccountId !== targetByomAccountId) {
+        if (task.id === currentTaskId) {
+          return 'Việc này đang chạy với một nick ChatGPT pool khác; hãy đánh dấu Xong trước khi đổi sang nick pool khác.';
+        }
         return `Đang có việc "${task.title || task.id}" chạy trên nick ChatGPT pool khác (${n.label || n.byomAccountId}); hãy đợi việc đó xong hoặc dùng nick codex-home độc lập.`;
       }
     }
@@ -343,7 +394,13 @@ function registerIpc() {
         });
         if (!res.ok) throw new Error(res.output || 'Không thêm được API provider vào agy-byom');
         payload.byomProviderId = providerId;
-        payload.modelIds = [`byom/${alias}`];
+        payload.modelIds = [
+          `byom/${alias}`,
+          `byom/${alias}-low`,
+          `byom/${alias}-medium`,
+          `byom/${alias}-high`,
+          `byom/${alias}-xhigh`,
+        ];
       } else if (existing) {
         payload.byomProviderId = existing.byomProviderId;
         payload.modelIds = existing.modelIds;
@@ -364,34 +421,55 @@ function registerIpc() {
     if (typeof store.deleteNick === 'function') store.deleteNick(id);
     return buildNickCatalogResponse();
   });
-  handleIpc('nicks:login', async (_e, idOrObj) => {
-    const nickId = typeof idOrObj === 'string' ? idOrObj : idOrObj && typeof idOrObj.id === 'string' ? idOrObj.id : '';
-    if (!nickId) throw new Error('Nick ID không hợp lệ');
-    const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
-    const catalog = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : [];
-    let nick = catalog.find((n) => n.id === nickId) || saved.find((n) => n.id === nickId) || null;
-    if (!nick && nickId === 'ag-default') nick = { id: 'ag-default', authMode: 'ag-default' };
-    if (!nick) throw new Error('Không tìm thấy hồ sơ nick.');
-    if (nick.authMode === 'byom-chatgpt' && nick.byomAccountId) {
-      const conflict = findRunningByomPoolConflict(nick.byomAccountId, null, catalog);
-      if (conflict) throw new Error(conflict);
-    }
-    const r = await accounts.loginNick(nick);
-    return { ok: Boolean(r && r.ok), hint: (r && r.hint) || '' };
-  });
+  handleIpc('nicks:login', (_e, idOrObj) =>
+    withPoolLock(async () => {
+      const nickId = typeof idOrObj === 'string' ? idOrObj : idOrObj && typeof idOrObj.id === 'string' ? idOrObj.id : '';
+      if (!nickId) throw new Error('Nick ID không hợp lệ');
+      const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
+      const catalog = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : [];
+      let nick = catalog.find((n) => n.id === nickId) || saved.find((n) => n.id === nickId) || null;
+      if (!nick && nickId === 'ag-default') nick = { id: 'ag-default', authMode: 'ag-default' };
+      if (!nick) throw new Error('Không tìm thấy hồ sơ nick.');
+      if (nick.authMode === 'byom-chatgpt' && nick.byomAccountId) {
+        const conflict = findRunningByomPoolConflict(nick.byomAccountId, null, catalog);
+        if (conflict) throw new Error(conflict);
+      }
+      const r = await accounts.loginNick(nick);
+      return { ok: Boolean(r && r.ok), hint: (r && r.hint) || '' };
+    })
+  );
 
   handleIpc('tasks:list', () => store.loadTasks());
-  handleIpc('tasks:save', (_e, t) => {
-    const saved = store.upsertTask(t);
-    if (saved && saved.status !== 'running') {
-      activePoolLocks.delete(saved.id);
-    }
-    return saved;
-  });
-  handleIpc('tasks:delete', (_e, id) => {
-    activePoolLocks.delete(id);
-    return store.deleteTask(id);
-  });
+  handleIpc('tasks:save', (_e, t) =>
+    withPoolLock(async () => {
+      if (t && t.id && !activePoolLocks.has(t.id)) {
+        const prev = store.loadTasks().find((x) => x && x.id === t.id);
+        if (prev && prev.status === 'running' && (!t.status || t.status === 'running')) {
+          const savedNicks = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
+          const catalog = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(savedNicks) : [];
+          const nickById = new Map((Array.isArray(catalog) ? catalog : []).map((n) => [n.id, n]));
+          for (const a of Array.isArray(prev.agents) ? prev.agents : []) {
+            const n = a && a.nickId ? nickById.get(a.nickId) : null;
+            if (n && n.authMode === 'byom-chatgpt' && n.byomAccountId) {
+              activePoolLocks.set(prev.id, { byomAccountId: n.byomAccountId, title: prev.title, lockedAt: Date.now() });
+              break;
+            }
+          }
+        }
+      }
+      const saved = store.upsertTask(t);
+      if (saved && saved.status !== 'running') {
+        activePoolLocks.delete(saved.id);
+      }
+      return saved;
+    })
+  );
+  handleIpc('tasks:delete', (_e, id) =>
+    withPoolLock(async () => {
+      activePoolLocks.delete(id);
+      return store.deleteTask(id);
+    })
+  );
   handleIpc('tasks:validate', async (_e, t) => {
     const m = store.loadModels();
     const byom = await status.getByomAccounts();
@@ -406,14 +484,16 @@ function registerIpc() {
     const nicks = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : null;
     return prompt.buildTaskPrompt(norm, store.FILES.models, nicks);
   });
-  handleIpc('tasks:prepareDispatch', (_e, t) => {
-    const runPrep = async () => {
+  handleIpc('tasks:prepareDispatch', (_e, t) =>
+    withPoolLock(async () => {
       const normalized = store.normalizeTask(t || {});
+      const savedNicksSync = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
+      // Reserve/check existing lock synchronously BEFORE the first await inside withPoolLock
+      pruneStalePoolLocks(store.loadTasks());
       const m = store.loadModels();
       const byom = await status.getByomAccounts();
       const ids = new Set(store.availableModels(m.models, { gptConnected: gptConnected(byom) }).map((x) => x.id));
-      const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
-      const nicks = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : null;
+      const nicks = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(savedNicksSync) : null;
       const v = store.validateTask(normalized, ids, nicks);
       if (!v.ok) throw new Error(v.errors.join(' '));
 
@@ -432,37 +512,41 @@ function registerIpc() {
         if (poolNick) {
           const conflict = findRunningByomPoolConflict(poolNick.byomAccountId, normalized.id, nicks);
           if (conflict) throw new Error(conflict);
-          const useRes = await accounts.chatgptAction('use', poolNick.byomAccountId);
-          if (!useRes || !useRes.ok) {
-            throw new Error(`Không chuyển được nick ChatGPT "${poolNick.label || poolNick.id}": ${(useRes && useRes.output) || 'lỗi agy-byom'}`);
-          }
-          const verifyByom = await status.getByomAccounts();
-          const confirmed =
-            verifyByom &&
-            verifyByom.ok &&
-            Array.isArray(verifyByom.accounts) &&
-            verifyByom.accounts.some(
-              (acc) => acc.id === poolNick.byomAccountId && acc.active === true && (!acc.status || acc.status === 'connected')
-            );
-          if (!confirmed) {
-            throw new Error(`Không xác nhận được nick ChatGPT "${poolNick.label || poolNick.id}" đang active trong agy-byom.`);
-          }
+          const prevLock = activePoolLocks.get(normalized.id) || null;
           activePoolLocks.set(normalized.id, {
             byomAccountId: poolNick.byomAccountId,
             title: normalized.title,
             lockedAt: Date.now(),
           });
+          try {
+            const useRes = await accounts.chatgptAction('use', poolNick.byomAccountId);
+            if (!useRes || !useRes.ok) {
+              throw new Error(`Không chuyển được nick ChatGPT "${poolNick.label || poolNick.id}": ${(useRes && useRes.output) || 'lỗi agy-byom'}`);
+            }
+            const verifyByom = await status.getByomAccounts();
+            const confirmed =
+              verifyByom &&
+              verifyByom.ok &&
+              Array.isArray(verifyByom.accounts) &&
+              verifyByom.accounts.some(
+                (acc) => acc.id === poolNick.byomAccountId && acc.active === true && (!acc.status || acc.status === 'connected')
+              );
+            if (!confirmed) {
+              throw new Error(`Không xác nhận được nick ChatGPT "${poolNick.label || poolNick.id}" đang active trong agy-byom.`);
+            }
+          } catch (err) {
+            if (prevLock) activePoolLocks.set(normalized.id, prevLock);
+            else activePoolLocks.delete(normalized.id);
+            throw err;
+          }
         }
       }
       return {
         ok: true,
         prompt: prompt.buildTaskPrompt(normalized, store.FILES.models, nicks),
       };
-    };
-    const p = prepareDispatchChain.then(runPrep, runPrep);
-    prepareDispatchChain = p.catch(() => {});
-    return p;
-  });
+    })
+  );
   handleIpc('project:choose', async (_e, current) => {
     const r = await dialog.showOpenDialog({ properties: ['openDirectory'], defaultPath: current || undefined });
     return r.canceled ? null : r.filePaths[0] || null;
@@ -489,33 +573,36 @@ function registerIpc() {
   handleIpc('acct:loginChatGPT', () => accounts.loginChatGPT());
   handleIpc('acct:loginCodex', () => accounts.loginCodex());
   handleIpc('acct:openAntigravity', () => accounts.openAntigravity());
-  handleIpc('acct:chatgptAction', async (_e, action, id) => {
-    if (action === 'use' || action === 'disable' || action === 'logout') {
-      const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
-      const catalog = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : [];
-      if (action === 'use') {
-        const conflict = findRunningByomPoolConflict(id, null, catalog);
-        if (conflict) throw new Error(conflict);
-      } else {
-        for (const [, lockInfo] of activePoolLocks.entries()) {
-          if (lockInfo.byomAccountId === id) {
-            throw new Error(`Không thể ${action} nick ChatGPT đang chạy việc "${lockInfo.title || id}".`);
+  handleIpc('acct:chatgptAction', (_e, action, id) =>
+    withPoolLock(async () => {
+      if (action === 'use' || action === 'disable' || action === 'logout') {
+        const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
+        const catalog = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : [];
+        if (action === 'use') {
+          const conflict = findRunningByomPoolConflict(id, null, catalog);
+          if (conflict) throw new Error(conflict);
+        } else {
+          pruneStalePoolLocks(store.loadTasks());
+          for (const [, lockInfo] of activePoolLocks.entries()) {
+            if (lockInfo.byomAccountId === id) {
+              throw new Error(`Không thể ${action} nick ChatGPT đang chạy việc "${lockInfo.title || id}".`);
+            }
           }
-        }
-        const nickById = new Map((Array.isArray(catalog) ? catalog : []).map((n) => [n.id, n]));
-        for (const task of store.loadTasks()) {
-          if (!task || task.status !== 'running') continue;
-          for (const a of Array.isArray(task.agents) ? task.agents : []) {
-            const n = a && a.nickId ? nickById.get(a.nickId) : null;
-            if (n && n.authMode === 'byom-chatgpt' && n.byomAccountId === id) {
-              throw new Error(`Không thể ${action} nick ChatGPT đang chạy việc "${task.title || task.id}".`);
+          const nickById = new Map((Array.isArray(catalog) ? catalog : []).map((n) => [n.id, n]));
+          for (const task of store.loadTasks()) {
+            if (!task || task.status !== 'running') continue;
+            for (const a of Array.isArray(task.agents) ? task.agents : []) {
+              const n = a && a.nickId ? nickById.get(a.nickId) : null;
+              if (n && n.authMode === 'byom-chatgpt' && n.byomAccountId === id) {
+                throw new Error(`Không thể ${action} nick ChatGPT đang chạy việc "${task.title || task.id}".`);
+              }
             }
           }
         }
       }
-    }
-    return accounts.chatgptAction(action, id);
-  });
+      return accounts.chatgptAction(action, id);
+    })
+  );
   handleIpc('acct:addProvider', (_e, args) => accounts.addApiProvider(args));
   handleIpc('acct:presets', () => accounts.PRESETS);
   handleIpc('acct:loginGitHub', () => accounts.loginGitHub());
