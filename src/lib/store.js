@@ -8,12 +8,17 @@ const DATA_DIR = process.env.AGY_TEAM_DATA || path.join(os.homedir(), '.agy-team
 const FILES = {
   tasks: path.join(DATA_DIR, 'tasks.json'),
   models: path.join(DATA_DIR, 'models.json'),
+  nicks: path.join(DATA_DIR, 'nicks.json'),
 };
 const STATUSES = ['todo', 'running', 'done'];
 const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 
-function ensureDir() {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+const NICK_PROVIDERS = ['antigravity', 'chatgpt', 'claude', 'codex'];
+const NICK_AUTH_MODES = ['ag-default', 'ag-adc', 'byom-chatgpt', 'byom-api', 'codex-home', 'ag-windows-user'];
+const NICK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+
+function ensureDir(dir = DATA_DIR) {
+  fs.mkdirSync(dir, { recursive: true });
 }
 
 function readJson(file, fallback) {
@@ -24,11 +29,120 @@ function readJson(file, fallback) {
   }
 }
 
+function makeTmpPath(file) {
+  return `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+}
+
+function isRetryableRenameError(err) {
+  return Boolean(err && (err.code === 'EPERM' || err.code === 'EACCES' || err.code === 'EBUSY'));
+}
+
+function sleepSync(ms) {
+  if (ms <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // short fallback spin if Atomics.wait is unavailable
+    }
+  }
+}
+
 function writeJson(file, data) {
   ensureDir();
-  const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmp, file);
+  ensureDir(path.dirname(file));
+  const tmp = makeTmpPath(file);
+  const payload = JSON.stringify(data, null, 2) + '\n';
+  fs.writeFileSync(tmp, payload, 'utf8');
+  let lastErr = null;
+  for (let attempt = 0; attempt <= 4; attempt++) {
+    try {
+      fs.renameSync(tmp, file);
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+      if (isRetryableRenameError(err)) {
+        if (attempt < 4) {
+          sleepSync(12 * (attempt + 1));
+          continue;
+        }
+      } else {
+        try {
+          fs.unlinkSync(tmp);
+        } catch {
+          // ignore cleanup failure
+        }
+        throw err;
+      }
+    }
+  }
+  if (lastErr) {
+    try {
+      fs.copyFileSync(tmp, file);
+    } finally {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+  }
+}
+
+const writeLocks = new Map();
+
+function writeJsonAsync(file, data) {
+  const key = path.resolve(file);
+  const prev = writeLocks.get(key) || Promise.resolve();
+  const runWrite = async () => {
+    await fs.promises.mkdir(DATA_DIR, { recursive: true });
+    await fs.promises.mkdir(path.dirname(key), { recursive: true });
+    const tmp = makeTmpPath(key);
+    const payload = JSON.stringify(data, null, 2) + '\n';
+    await fs.promises.writeFile(tmp, payload, 'utf8');
+    let lastErr = null;
+    for (let attempt = 0; attempt <= 4; attempt++) {
+      try {
+        await fs.promises.rename(tmp, key);
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (isRetryableRenameError(err)) {
+          if (attempt < 4) {
+            await new Promise((r) => setTimeout(r, 15 * (attempt + 1)));
+            continue;
+          }
+        } else {
+          try {
+            await fs.promises.unlink(tmp);
+          } catch {
+            // ignore cleanup failure
+          }
+          throw err;
+        }
+      }
+    }
+    if (lastErr) {
+      try {
+        await fs.promises.copyFile(tmp, key);
+      } finally {
+        try {
+          await fs.promises.unlink(tmp);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    }
+  };
+  const next = prev.then(runWrite, runWrite);
+  const tracked = next.finally(() => {
+    if (writeLocks.get(key) === tracked) writeLocks.delete(key);
+  });
+  writeLocks.set(key, tracked);
+  return next;
 }
 
 function providerOf(id) {
@@ -80,6 +194,196 @@ function availableModels(models, { gptConnected = true } = {}) {
   });
 }
 
+/* ---------- multi-nick profiles ---------- */
+
+function nickProfileDir(nickId) {
+  const id = typeof nickId === 'string' ? nickId.trim() : '';
+  if (!NICK_ID_RE.test(id)) {
+    throw new Error(`Nick ID không hợp lệ: ${nickId}`);
+  }
+  const dir = path.join(DATA_DIR, 'nicks', id);
+  const resolvedData = path.resolve(DATA_DIR);
+  const resolvedNicksRoot = path.resolve(DATA_DIR, 'nicks');
+  const resolvedDir = path.resolve(dir);
+  if (!resolvedDir.startsWith(resolvedData + path.sep) || !resolvedDir.startsWith(resolvedNicksRoot + path.sep)) {
+    throw new Error('Đường dẫn profile nick nằm ngoài DATA_DIR');
+  }
+  return dir;
+}
+
+function generateNickId(prefix = 'nick') {
+  const cleanPrefix = String(prefix || 'nick')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/-+/g, '-')
+    .slice(0, 20) || 'nick';
+  const suffix = `${Date.now().toString(36).slice(-4)}${Math.random().toString(36).slice(2, 6)}`;
+  return `${cleanPrefix}-${suffix}`.slice(0, 40);
+}
+
+function inferNickProvider(nick, authMode) {
+  if (nick && NICK_PROVIDERS.includes(nick.provider)) return nick.provider;
+  const hint = `${(nick && nick.preset) || ''} ${(nick && nick.defaultModel) || ''} ${((nick && nick.modelIds) || []).join(' ')}`.toLowerCase();
+  if (authMode === 'codex-home') return 'codex';
+  if (authMode === 'byom-chatgpt') return 'chatgpt';
+  if (authMode === 'byom-api') {
+    if (hint.includes('claude') || hint.includes('anthropic') || hint.includes('opus') || hint.includes('sonnet')) return 'claude';
+    if (hint.includes('openai') || hint.includes('gpt')) return 'chatgpt';
+    return 'antigravity';
+  }
+  return 'antigravity';
+}
+
+function normalizeNick(nick, { allowAutoId = true } = {}) {
+  const src = nick && typeof nick === 'object' ? nick : {};
+  let id = src.id != null ? String(src.id).trim().toLowerCase() : '';
+  if (id) {
+    if (!NICK_ID_RE.test(id)) {
+      throw new Error(`Nick ID không hợp lệ: ${src.id}`);
+    }
+  } else if (allowAutoId) {
+    id = generateNickId(src.authMode || src.label || 'nick');
+  } else {
+    throw new Error('Thiếu Nick ID');
+  }
+
+  let authMode = src.authMode != null && String(src.authMode).trim() !== '' ? String(src.authMode).trim() : 'codex-home';
+  if (!NICK_AUTH_MODES.includes(authMode)) {
+    throw new Error(`Chế độ xác thực nick không hợp lệ: ${authMode}`);
+  }
+
+  const provider = inferNickProvider(src, authMode);
+  const label = String(src.label || id).trim() || id;
+
+  let profileDir = null;
+  if (src.profileDir != null && String(src.profileDir).trim() !== '') {
+    profileDir = String(src.profileDir).trim();
+  } else if (authMode === 'codex-home' || authMode === 'ag-adc') {
+    profileDir = nickProfileDir(id);
+  }
+
+  let modelIds = [];
+  if (Array.isArray(src.modelIds)) {
+    modelIds = src.modelIds.map((m) => String(m || '').trim()).filter(Boolean);
+  } else if (src.defaultModel != null && String(src.defaultModel).trim() !== '') {
+    modelIds = [String(src.defaultModel).trim()];
+  }
+
+  const byomProviderId =
+    src.byomProviderId != null && String(src.byomProviderId).trim() !== ''
+      ? String(src.byomProviderId).trim()
+      : authMode === 'byom-api' && src.preset
+      ? String(src.preset).trim()
+      : null;
+
+  const now = new Date().toISOString();
+  // Whitelist-only object: never persist apiKey, token, password, secret, or credentials.
+  return {
+    id,
+    label,
+    provider,
+    authMode,
+    profileDir,
+    byomAccountId: src.byomAccountId != null && String(src.byomAccountId).trim() !== '' ? String(src.byomAccountId).trim() : null,
+    byomProviderId,
+    gcpProject: src.gcpProject != null && String(src.gcpProject).trim() !== '' ? String(src.gcpProject).trim() : null,
+    modelIds,
+    email: src.email != null && String(src.email).trim() !== '' ? String(src.email).trim() : null,
+    createdAt: src.createdAt || now,
+    updatedAt: now,
+  };
+}
+
+function loadNicks() {
+  const json = readJson(FILES.nicks, { nicks: [] });
+  const rawList = Array.isArray(json) ? json : Array.isArray(json && json.nicks) ? json.nicks : [];
+  const out = [];
+  for (const item of rawList) {
+    try {
+      const normalized = normalizeNick(item, { allowAutoId: false });
+      normalized.updatedAt = (item && item.updatedAt) || normalized.createdAt;
+      out.push(normalized);
+    } catch {
+      // skip malformed persisted entries
+    }
+  }
+  return out;
+}
+
+function saveNicks(nicks) {
+  const clean = (Array.isArray(nicks) ? nicks : []).map((n) => {
+    const normalized = normalizeNick(n, { allowAutoId: true });
+    if (n && n.updatedAt) normalized.updatedAt = n.updatedAt;
+    return normalized;
+  });
+  writeJson(FILES.nicks, { version: 1, nicks: clean });
+  return clean;
+}
+
+function upsertNick(nick) {
+  const nicks = loadNicks();
+  const incomingId = nick && nick.id != null && String(nick.id).trim() !== '' ? String(nick.id).trim().toLowerCase() : null;
+  const existingIdx = incomingId ? nicks.findIndex((x) => x.id === incomingId) : -1;
+  const existing = existingIdx >= 0 ? nicks[existingIdx] : null;
+  const normalized = normalizeNick(
+    {
+      ...(existing || {}),
+      ...(nick || {}),
+      createdAt: (nick && nick.createdAt) || (existing && existing.createdAt) || undefined,
+    },
+    { allowAutoId: true }
+  );
+  if (existingIdx >= 0) nicks[existingIdx] = normalized;
+  else nicks.push(normalized);
+  saveNicks(nicks);
+  return normalized;
+}
+
+function deleteNick(id) {
+  const cleanId = String(id || '').trim();
+  if (cleanId === 'ag-default') {
+    throw new Error('Không thể xoá nick mặc định ag-default.');
+  }
+  saveNicks(loadNicks().filter((n) => n.id !== cleanId));
+  return true;
+}
+
+function filterQuotaAvailableModels(models) {
+  return (Array.isArray(models) ? models : [])
+    .map((m) => ({
+      ...m,
+      provider: m.provider || providerOf(m.id),
+      quotaPercent: m.quotaPercent !== undefined ? m.quotaPercent : parsePercent(m.quotaRemaining),
+      weeklyPercent: m.weeklyPercent !== undefined ? m.weeklyPercent : parsePercent(m.weeklyRemaining),
+    }))
+    .filter((m) => {
+      if (m.quotaPercent !== null && m.quotaPercent <= 0) return false;
+      if (m.weeklyPercent != null && m.weeklyPercent <= 0) return false;
+      return true;
+    });
+}
+
+function availableNickModels(catalogNicks) {
+  const list =
+    catalogNicks instanceof Map
+      ? [...catalogNicks.values()]
+      : Array.isArray(catalogNicks)
+      ? catalogNicks
+      : [];
+  return list
+    .filter((n) => Boolean(n && n.loggedIn && n.canPin))
+    .map((n) => {
+      const baseModels = Array.isArray(n.models) ? n.models : Array.isArray(n.availableModels) ? n.availableModels : [];
+      const filtered = filterQuotaAvailableModels(baseModels);
+      return {
+        ...n,
+        models: filtered,
+        availableModels: filtered,
+      };
+    });
+}
+
 /* ---------- tasks ---------- */
 
 function newId() {
@@ -91,11 +395,18 @@ function agentName(provider, index) {
 }
 
 function normalizeAgent(a, i) {
-  const model = String(a.model || '').trim();
+  const src = a && typeof a === 'object' ? a : {};
+  const model = String(src.model || '').trim();
   const provider = providerOf(model);
-  let name = String(a.name || '').trim().toLowerCase();
+  let name = String(src.name || '').trim().toLowerCase();
   if (!NAME_RE.test(name)) name = agentName(provider, i);
-  return { name, model, mission: String(a.mission || '').trim() };
+  const rawNick = src.nickId != null ? String(src.nickId).trim() : '';
+  return {
+    name,
+    model,
+    mission: String(src.mission || '').trim(),
+    nickId: rawNick ? rawNick : null,
+  };
 }
 
 function uniqueAgentNames(agents) {
@@ -104,9 +415,15 @@ function uniqueAgentNames(agents) {
     let name = a.name;
     if (seen.has(name)) {
       let n = seen.get(name) + 1;
-      while (seen.has(`${a.name}-${n}`)) n++;
+      let suffix = `-${n}`;
+      let candidate = `${a.name.slice(0, 24 - suffix.length)}${suffix}`;
+      while (seen.has(candidate)) {
+        n++;
+        suffix = `-${n}`;
+        candidate = `${a.name.slice(0, 24 - suffix.length)}${suffix}`;
+      }
       seen.set(a.name, n);
-      name = `${a.name}-${n}`.slice(0, 24);
+      name = candidate;
     }
     seen.set(name, seen.get(name) || 1);
     return { ...a, name };
@@ -114,32 +431,114 @@ function uniqueAgentNames(agents) {
 }
 
 function normalizeTask(t) {
-  const agents = uniqueAgentNames((Array.isArray(t.agents) ? t.agents : []).map(normalizeAgent));
+  const src = t && typeof t === 'object' ? t : {};
+  const agents = uniqueAgentNames((Array.isArray(src.agents) ? src.agents : []).map(normalizeAgent));
   return {
-    id: t.id || newId(),
-    title: String(t.title || '').trim(),
-    project: String(t.project || '').trim(),
-    goal: String(t.goal || '').trim(),
+    id: src.id || newId(),
+    title: String(src.title || '').trim(),
+    project: String(src.project || '').trim(),
+    goal: String(src.goal || '').trim(),
     agents,
-    codexReview: t.codexReview !== false,
-    status: STATUSES.includes(t.status) ? t.status : 'todo',
-    conversationId: t.conversationId || null,
-    createdAt: t.createdAt || new Date().toISOString(),
+    codexReview: src.codexReview !== false,
+    status: STATUSES.includes(src.status) ? src.status : 'todo',
+    conversationId: src.conversationId || null,
+    createdAt: src.createdAt || new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
 }
 
-function validateTask(t, availableIds = null) {
+function toNickMap(nickCatalog) {
+  if (!nickCatalog) return null;
+  if (nickCatalog instanceof Map) return nickCatalog;
+  if (Array.isArray(nickCatalog)) {
+    return new Map(nickCatalog.filter((n) => n && n.id).map((n) => [n.id, n]));
+  }
+  if (typeof nickCatalog === 'object') {
+    return new Map(Object.entries(nickCatalog));
+  }
+  return null;
+}
+
+function validateTask(t, availableIds = null, nickCatalog = null) {
   const errors = [];
   if (!t.title) errors.push('Đặt tên cho việc.');
-  if (!t.project) errors.push('Chọn thư mục app / project.');
-  else if (!fs.existsSync(t.project)) errors.push('Thư mục project không tồn tại.');
-  if (!t.agents.length) errors.push('Thêm ít nhất 1 agent.');
-  t.agents.forEach((a, i) => {
-    if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
-    else if (availableIds && !availableIds.has(a.model)) errors.push(`Agent ${i + 1}: ${a.model} đang hết lượt hoặc chưa đăng nhập.`);
+  if (!t.project) {
+    errors.push('Chọn thư mục app / project.');
+  } else if (!fs.existsSync(t.project)) {
+    errors.push('Thư mục project không tồn tại.');
+  } else {
+    try {
+      if (!fs.statSync(t.project).isDirectory()) {
+        errors.push('Đường dẫn project phải là thư mục.');
+      }
+    } catch {
+      errors.push('Thư mục project không tồn tại.');
+    }
+  }
+
+  const agents = Array.isArray(t.agents) ? t.agents : [];
+  if (!agents.length) errors.push('Thêm ít nhất 1 agent.');
+
+  const nickMap = toNickMap(nickCatalog);
+  const hasAnyNickId = agents.some((a) => Boolean(a && a.nickId));
+  const useNickValidation = nickMap !== null || hasAnyNickId;
+  const byomPoolAccounts = new Set();
+
+  agents.forEach((a, i) => {
+    if (!useNickValidation) {
+      if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
+      else if (availableIds && !availableIds.has(a.model)) errors.push(`Agent ${i + 1}: ${a.model} đang hết lượt hoặc chưa đăng nhập.`);
+      if (!a.mission) errors.push(`Agent ${i + 1}: chưa ghi nhiệm vụ.`);
+      return;
+    }
+
+    if (!a.nickId) {
+      if (nickMap !== null) {
+        errors.push(`Agent ${i + 1}: chưa chọn nick.`);
+      } else if (a.model && availableIds && !availableIds.has(a.model)) {
+        errors.push(`Agent ${i + 1}: ${a.model} đang hết lượt hoặc chưa đăng nhập.`);
+      }
+      if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
+      if (!a.mission) errors.push(`Agent ${i + 1}: chưa ghi nhiệm vụ.`);
+      return;
+    }
+
+    const nick = nickMap ? nickMap.get(a.nickId) : null;
+    if (!nick) {
+      errors.push(`Agent ${i + 1}: nick "${a.nickId}" không tồn tại.`);
+      if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
+    } else {
+      if (nick.authMode === 'byom-chatgpt') {
+        byomPoolAccounts.add(nick.byomAccountId || nick.id);
+      }
+      if (!nick.loggedIn) {
+        errors.push(`Agent ${i + 1}: nick "${nick.label}" chưa đăng nhập.`);
+        if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
+      } else if (!nick.canPin) {
+        errors.push(`Agent ${i + 1}: không thể ghim nick "${nick.label}" (${nick.pinReason || 'backend không xác nhận cô lập được'}).`);
+        if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
+      } else if (!a.model) {
+        errors.push(`Agent ${i + 1}: chưa chọn model.`);
+      } else {
+        const rawAvail = Array.isArray(nick.availableModels)
+          ? nick.availableModels
+          : filterQuotaAvailableModels(nick.models || []);
+        const availSet = new Set(rawAvail.map((m) => (typeof m === 'string' ? m : m && m.id)).filter(Boolean));
+        if (!availSet.has(a.model)) {
+          errors.push(`Agent ${i + 1}: model ${a.model} không khả dụng hoặc đã hết lượt trên nick "${nick.label}".`);
+        }
+      }
+    }
+
     if (!a.mission) errors.push(`Agent ${i + 1}: chưa ghi nhiệm vụ.`);
   });
+
+  if (byomPoolAccounts.size >= 2) {
+    errors.push(
+      'Không thể giao việc cùng lượt cho 2 nick ChatGPT khác nhau trong pool agy-byom (pool chỉ active cố định 1 nick mỗi lượt). Hãy dùng nick codex-home độc lập cho nick GPT thứ 2 trở đi.'
+    );
+  }
+
   return { ok: errors.length === 0, errors };
 }
 
@@ -173,10 +572,19 @@ module.exports = {
   FILES,
   STATUSES,
   NAME_RE,
+  NICK_PROVIDERS,
+  NICK_AUTH_MODES,
+  NICK_ID_RE,
   providerOf,
   parsePercent,
   loadModels,
   availableModels,
+  nickProfileDir,
+  loadNicks,
+  saveNicks,
+  upsertNick,
+  deleteNick,
+  availableNickModels,
   normalizeTask,
   validateTask,
   loadTasks,
@@ -184,4 +592,5 @@ module.exports = {
   upsertTask,
   deleteTask,
   writeJson,
+  writeJsonAsync,
 };
