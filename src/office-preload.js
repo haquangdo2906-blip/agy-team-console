@@ -55,6 +55,7 @@ function installOfficeInputGuard(win, initialOptions) {
   let lockEnteredAt = 0;
   let lockSkipRemaining = 0;
   let avgLockedSpeed = 0;
+  const activeScenePointerIds = new Set();
   const wrappedPlayers = typeof WeakSet === 'function' ? new WeakSet() : null;
 
   const now = () =>
@@ -142,11 +143,31 @@ function installOfficeInputGuard(win, initialOptions) {
     if (el.style.userSelect !== 'none') el.style.userSelect = 'none';
   }
 
+  function releaseAllSceneCaptures(specificId) {
+    const scene = doc && typeof doc.getElementById === 'function' ? doc.getElementById('scene') : null;
+    const ids = specificId !== undefined ? [specificId, ...activeScenePointerIds] : [...activeScenePointerIds];
+    for (const pid of ids) {
+      if (pid === undefined || pid === null) continue;
+      if (scene && typeof scene.releasePointerCapture === 'function') {
+        try {
+          if (typeof scene.hasPointerCapture !== 'function' || scene.hasPointerCapture(pid)) {
+            scene.releasePointerCapture(pid);
+          }
+        } catch {
+          // Ignore
+        }
+      }
+      activeScenePointerIds.delete(pid);
+    }
+  }
+
   function resetOfficeInput(resetOpts) {
     const ro = resetOpts && typeof resetOpts === 'object' ? resetOpts : {};
+    releaseAllSceneCaptures();
     const player = getPlayer();
     if (player) {
       player.drag = null;
+      player.lockPending = false;
       if (typeof player.clearKeys === 'function') player.clearKeys();
       else if (player.keys && typeof player.keys.clear === 'function') player.keys.clear();
       player.escDownAt = 0;
@@ -239,7 +260,12 @@ function installOfficeInputGuard(win, initialOptions) {
         player.lockFailed = true;
         player.lockPending = false;
       }
-      if (!isSceneCanvas(e.target)) return;
+      if (!isSceneCanvas(e.target)) {
+        if ((!doc || !doc.pointerLockElement) && player && player.drag) {
+          player.drag = null;
+        }
+        return;
+      }
       applySceneCanvasStyles(e.target);
       if (!doc || !doc.pointerLockElement) {
         if (e.pointerType === 'mouse' && typeof e.button === 'number' && e.button !== 0 && e.button !== 2) {
@@ -250,6 +276,7 @@ function installOfficeInputGuard(win, initialOptions) {
         if (typeof e.target.setPointerCapture === 'function' && e.pointerId !== undefined) {
           try {
             e.target.setPointerCapture(e.pointerId);
+            activeScenePointerIds.add(e.pointerId);
           } catch {
             // Ignore synthetic events without active pointerId
           }
@@ -268,6 +295,7 @@ function installOfficeInputGuard(win, initialOptions) {
       } catch {
         // Ignore
       }
+      activeScenePointerIds.delete(e.pointerId);
     }
   };
 
@@ -275,13 +303,25 @@ function installOfficeInputGuard(win, initialOptions) {
     'pointerup',
     (e) => {
       releaseCanvasCapture(e);
-      if (e && isSceneCanvas(e.target) && e.button === 2) {
+      releaseAllSceneCaptures(e && e.pointerId);
+      if (!e || !isSceneCanvas(e.target)) {
+        if (!doc || !doc.pointerLockElement) {
+          resetOfficeInput({ exitLock: false });
+        }
+        return;
+      }
+      if (e.button === 2) {
         const p = getPlayer();
         if (p && p.drag && (Number(p.drag.moved) || 0) <= 5) {
           p.drag.moved = 99;
         }
       }
-      if (e && (!e.pointerType || e.pointerType === 'mouse') && e.buttons === 0) {
+      if ((!e.pointerType || e.pointerType === 'mouse') && e.buttons === 0) {
+        Promise.resolve().then(() => {
+          const p = getPlayer();
+          if (p) p.drag = null;
+        });
+      } else if (e.pointerType && e.pointerType !== 'mouse') {
         Promise.resolve().then(() => {
           const p = getPlayer();
           if (p) p.drag = null;
@@ -292,11 +332,30 @@ function installOfficeInputGuard(win, initialOptions) {
   );
 
   win.addEventListener(
+    'mouseup',
+    (e) => {
+      if ((!e || !isSceneCanvas(e.target)) && (!doc || !doc.pointerLockElement)) {
+        resetOfficeInput({ exitLock: false });
+      }
+    },
+    true
+  );
+
+  win.addEventListener(
+    'mouseout',
+    (e) => {
+      if (e && !e.relatedTarget && !e.toElement && (!doc || !doc.pointerLockElement)) {
+        resetOfficeInput({ exitLock: false });
+      }
+    },
+    true
+  );
+
+  win.addEventListener(
     'pointercancel',
     (e) => {
       releaseCanvasCapture(e);
-      const p = getPlayer();
-      if (p) p.drag = null;
+      resetOfficeInput({ exitLock: false });
     },
     true
   );
@@ -305,8 +364,7 @@ function installOfficeInputGuard(win, initialOptions) {
     'lostpointercapture',
     () => {
       if (!doc || !doc.pointerLockElement) {
-        const p = getPlayer();
-        if (p) p.drag = null;
+        resetOfficeInput({ exitLock: false });
       }
     },
     true
@@ -317,8 +375,7 @@ function installOfficeInputGuard(win, initialOptions) {
       'pointerleave',
       () => {
         if (!doc.pointerLockElement) {
-          const p = getPlayer();
-          if (p) p.drag = null;
+          resetOfficeInput({ exitLock: false });
         }
       },
       true
@@ -458,6 +515,16 @@ function installOfficeInputGuard(win, initialOptions) {
   );
 
   win.addEventListener('blur', () => resetOfficeInput({ exitLock: false }), true);
+  win.addEventListener('resize', () => resetOfficeInput({ exitLock: false }), true);
+  win.addEventListener(
+    'focus',
+    () => {
+      if (!doc || !doc.pointerLockElement) {
+        resetOfficeInput({ exitLock: false });
+      }
+    },
+    true
+  );
   win.addEventListener(
     'keydown',
     (e) => {

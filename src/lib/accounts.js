@@ -101,6 +101,74 @@ const AG_ALT_EXE = path.join(LOCALAPPDATA, 'Antigravity', 'Antigravity.exe');
 const AG_PF_EXE = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Antigravity', 'Antigravity.exe');
 const AG_BYOM_CMD = path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'agy-byom', 'launch-antigravity.cmd');
 
+const COCKPIT_TOOLS_URL = 'https://github.com/jlcodes99/cockpit-tools';
+const VERIFY_GOOGLE_URL = 'https://accounts.google.com/AccountChooser';
+
+function openExternalSafe(url) {
+  try {
+    const electron = require('electron');
+    if (electron && electron.shell && typeof electron.shell.openExternal === 'function') {
+      return Promise.resolve(electron.shell.openExternal(url));
+    }
+  } catch {
+    // Fallback no-op when invoked outside Electron runtime (e.g. unit tests)
+  }
+  return Promise.resolve();
+}
+
+function resolveCockpitToolsExe() {
+  const localAppData = process.env.LOCALAPPDATA || LOCALAPPDATA;
+  const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+  const candidates = [
+    path.join(localAppData, 'Cockpit Tools', 'Cockpit Tools.exe'),
+    path.join(localAppData, 'Programs', 'Cockpit Tools', 'Cockpit Tools.exe'),
+    path.join(localAppData, 'Programs', 'cockpit-tools', 'Cockpit Tools.exe'),
+    path.join(programFiles, 'Cockpit Tools', 'Cockpit Tools.exe'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (candidate && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // ignore inaccessible candidate
+    }
+  }
+  return null;
+}
+
+async function openCockpitTools() {
+  const exe = resolveCockpitToolsExe();
+  if (exe) {
+    openApp(exe);
+    return { ok: true, installed: true, hint: 'Đã mở Cockpit Tools.' };
+  }
+  await openExternalSafe(COCKPIT_TOOLS_URL);
+  return {
+    ok: true,
+    installed: false,
+    hint: 'Chưa thấy file chạy Cockpit Tools, đã mở trang dự án trên trình duyệt.',
+  };
+}
+
+async function verifyNickWeb(nick) {
+  if (nick !== undefined && nick !== null && typeof nick !== 'object') {
+    throw new Error('Hồ sơ nick không hợp lệ');
+  }
+  let isolatedOpened = false;
+  if (nick && nick.authMode === 'ag-profile' && (resolveAntigravityExe() || fs.existsSync(ANTIGRAVITY_CMD))) {
+    openIsolatedAntigravity(nick);
+    isolatedOpened = true;
+  }
+  await openExternalSafe(VERIFY_GOOGLE_URL);
+  return {
+    ok: true,
+    isolatedOpened,
+    url: VERIFY_GOOGLE_URL,
+    hint: 'Đã mở xác minh tài khoản Google trên trình duyệt & cửa sổ độc lập.',
+  };
+}
+
 function resolveAntigravityExe() {
   for (const candidate of [AG_APP, AG_ALT_EXE, AG_IDE_EXE, AG_PF_EXE]) {
     if (candidate && fs.existsSync(candidate)) return candidate;
@@ -321,10 +389,12 @@ function resolveProfileDir(nick) {
   const realRoot = fs.realpathSync(nicksRoot);
 
   let candidate = null;
-  if (nick.profileDir && typeof nick.profileDir === 'string' && !/[\x00\r\n]/.test(nick.profileDir)) {
-    candidate = path.resolve(nick.profileDir);
-  } else if (nick.id && typeof nick.id === 'string' && NICK_ID_RE.test(nick.id)) {
-    candidate = path.resolve(nicksRoot, nick.id);
+  const rawProfileDir = typeof nick.profileDir === 'string' ? nick.profileDir.trim() : '';
+  const rawNickId = typeof nick.id === 'string' ? nick.id.trim() : '';
+  if (rawProfileDir && !/[\x00\r\n]/.test(rawProfileDir)) {
+    candidate = path.resolve(rawProfileDir);
+  } else if (rawNickId && NICK_ID_RE.test(rawNickId)) {
+    candidate = path.resolve(nicksRoot, rawNickId);
   }
   if (!candidate) throw new Error('Thư mục profile của nick không hợp lệ');
 
@@ -362,9 +432,12 @@ async function loginNick(nick) {
     }
     case 'ag-profile': {
       const r = openIsolatedAntigravity(nick);
+      const accountDisplay = String(nick.email || nick.label || nick.id || '').trim();
       return {
         ...r,
-        hint: 'Đã mở cửa sổ Antigravity #2 độc lập. Đăng nhập Google acc thứ 2 trong cửa sổ đó để chạy song song cùng Acc #1.',
+        hint: accountDisplay
+          ? `Đã mở cửa sổ Antigravity độc lập cho ${accountDisplay}. Đăng nhập đúng Google (${accountDisplay}) trong cửa sổ đó để chạy song song cùng Acc #1.`
+          : 'Đã mở cửa sổ Antigravity #2 độc lập. Đăng nhập Google acc thứ 2 trong cửa sổ đó để chạy song song cùng Acc #1.',
       };
     }
     case 'ag-adc': {
@@ -413,6 +486,7 @@ async function loginNick(nick) {
 
 module.exports = {
   PRESETS,
+  VERIFY_GOOGLE_URL,
   openConsole,
   loginChatGPT,
   loginCodex,
@@ -421,6 +495,10 @@ module.exports = {
   openAgentApp,
   openIsolatedAntigravity,
   resolveAntigravityExe,
+  resolveCockpitToolsExe,
+  openCockpitTools,
+  verifyNickWeb,
+  resolveProfileDir,
   chatgptAction,
   addApiProvider,
   surfaceLogin,
