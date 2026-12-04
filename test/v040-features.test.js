@@ -221,11 +221,10 @@ test('dual parallel accounts: 2 Antigravity (Gemini) accounts and 2 Codex accoun
     capturedAt: new Date().toISOString(),
     models: [
       { id: 'gemini-4-hydrogen-high', displayName: 'Gemini 4 Hydrogen (High)', quotaRemaining: '80%' },
-      { id: 'byom/ag-gemini-2-pro', displayName: 'Gemini 2.5 Pro (Acc 2)', quotaRemaining: null },
     ],
   };
 
-  // Save AG Slot #2 (isolated window ag-profile) + Codex Slot #2 (isolated CODEX_HOME) + Gemini #2 API
+  // Save AG Slot #2 (isolated window ag-profile) + Codex Slot #2 (isolated CODEX_HOME) + Google Cloud ADC
   const agSlot2 = store.upsertNick({
     id: 'ag-slot-2',
     label: 'Antigravity #2 (Song song)',
@@ -238,15 +237,18 @@ test('dual parallel accounts: 2 Antigravity (Gemini) accounts and 2 Codex accoun
     provider: 'codex',
     authMode: 'codex-home',
   });
-  store.upsertNick({
-    id: 'ag-gemini-2',
-    label: 'Gemini #2 API',
+  const adcSlot = store.upsertNick({
+    id: 'ag-adc-2',
+    label: 'Gemini #2 ADC',
     provider: 'antigravity',
-    authMode: 'byom-api',
-    modelIds: ['byom/ag-gemini-2-pro'],
+    authMode: 'ag-adc',
+    gcpProject: 'demo-project-2',
   });
+  fs.mkdirSync(adcSlot.profileDir, { recursive: true });
+  fs.writeFileSync(path.join(adcSlot.profileDir, 'application_default_credentials.json'), '{}', 'utf8');
 
-  // Legacy 'default' authMode normalizes cleanly to 'ag-default' and built-in 'codex-default' cannot be deleted
+  // Legacy 'default' authMode normalizes cleanly to 'ag-default', 'codex' normalizes to 'gpt', and built-in 'codex-default' cannot be deleted
+  assert.strictEqual(cxSlot2.provider, 'gpt');
   const migrated = store.upsertNick({ id: 'legacy-ag', label: 'Legacy', authMode: 'default' });
   assert.strictEqual(migrated.authMode, 'ag-default');
   assert.throws(() => store.deleteNick('codex-default'), /codex-default|mặc định/i);
@@ -256,19 +258,20 @@ test('dual parallel accounts: 2 Antigravity (Gemini) accounts and 2 Codex accoun
     codexDefaultLoggedIn: true,
     checkAgProfileLogin: async (dir) => dir === agSlot2.profileDir,
     checkCodexLogin: async (dir) => dir === cxSlot2.profileDir,
+    checkAdcQuota: async () => null,
   });
 
   const ag1 = cat.find((n) => n.id === 'ag-default');
   const ag2 = cat.find((n) => n.id === 'ag-slot-2');
-  const agApi2 = cat.find((n) => n.id === 'ag-gemini-2');
+  const agAdc2 = cat.find((n) => n.id === 'ag-adc-2');
   const cx1 = cat.find((n) => n.id === 'codex-default');
   const cx2 = cat.find((n) => n.id === 'codex-slot-2');
 
   assert.ok(ag1 && ag1.canPin, 'Antigravity #1 pinnable');
   assert.ok(ag2 && ag2.canPin, 'Antigravity #2 (ag-profile) pinnable');
-  assert.ok(agApi2 && agApi2.canPin, 'Gemini #2 (byom-api) pinnable');
-  assert.ok(cx1 && cx1.canPin, 'Codex #1 (codex-default) pinnable');
-  assert.ok(cx2 && cx2.canPin, 'Codex #2 (codex-home) pinnable');
+  assert.ok(agAdc2 && agAdc2.canPin, 'Gemini #2 (ag-adc) pinnable');
+  assert.ok(cx1 && cx1.canPin && cx1.provider === 'gpt', 'GPT · Codex #1 (codex-default) pinnable');
+  assert.ok(cx2 && cx2.canPin && cx2.provider === 'gpt', 'GPT · Codex #2 (codex-home) pinnable');
 
   // 1) Parallel 2 Codex accounts in the same task
   const dualCodexTask = store.normalizeTask({

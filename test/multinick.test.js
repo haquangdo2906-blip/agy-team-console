@@ -20,19 +20,19 @@ const swarm = require('../src/lib/swarm');
 
 const PROJ_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-proj-mn-'));
 
-test('multi-nick CRUD strips secrets and protects ag-default', () => {
+test('multi-nick CRUD strips secrets, normalizes codex->gpt, rejects legacy BYOM, and protects ag-default', () => {
   const saved = store.upsertNick({
-    id: 'nick-b-gemini',
-    label: 'Nick B Gemini',
-    provider: 'antigravity',
-    authMode: 'byom-api',
-    byomProviderId: 'nick-b-gemini',
-    modelIds: ['byom/gemini-4-neon-high'],
+    id: 'nick-b-codex',
+    label: 'Nick B GPT Codex',
+    provider: 'codex',
+    authMode: 'codex-home',
+    email: 'worker.b@example.com',
     apiKey: 'secret-should-never-persist',
     token: 'tok-should-never-persist',
     password: 'pw-should-never-persist',
   });
-  assert.strictEqual(saved.id, 'nick-b-gemini');
+  assert.strictEqual(saved.id, 'nick-b-codex');
+  assert.strictEqual(saved.provider, 'gpt');
   assert.strictEqual(saved.apiKey, undefined);
   assert.strictEqual(saved.token, undefined);
   assert.strictEqual(saved.password, undefined);
@@ -40,9 +40,10 @@ test('multi-nick CRUD strips secrets and protects ag-default', () => {
   const rawOnDisk = fs.readFileSync(store.FILES.nicks, 'utf8');
   assert.doesNotMatch(rawOnDisk, /secret-should-never-persist|tok-should-never-persist|pw-should-never-persist/);
 
+  assert.throws(() => store.upsertNick({ id: 'legacy-byom', authMode: 'byom-api' }), /không hợp lệ|ngừng hỗ trợ/i);
   assert.throws(() => store.deleteNick('ag-default'), /ag-default|mặc định/i);
-  store.deleteNick('nick-b-gemini');
-  assert.ok(!store.loadNicks().some((n) => n.id === 'nick-b-gemini'));
+  store.deleteNick('nick-b-codex');
+  assert.ok(!store.loadNicks().some((n) => n.id === 'nick-b-codex'));
 });
 
 test('uniqueAgentNames preserves -2 suffix even on 24-character agent names', () => {
@@ -61,7 +62,7 @@ test('uniqueAgentNames preserves -2 suffix even on 24-character agent names', ()
   assert.notStrictEqual(t.agents[0].name, t.agents[1].name);
 });
 
-test('validateTask enforces per-nick pinning, model quota, directory check, and pool conflict', () => {
+test('validateTask enforces per-nick pinning, model quota, exhausted state, and directory check', () => {
   const catalog = [
     {
       id: 'nick-a',
@@ -70,6 +71,7 @@ test('validateTask enforces per-nick pinning, model quota, directory check, and 
       authMode: 'ag-default',
       loggedIn: true,
       canPin: true,
+      readyState: 'ready',
       availableModels: [{ id: 'gemini-4-carbon-high', displayName: 'Gemini 4 Carbon (High)' }],
     },
     {
@@ -81,6 +83,7 @@ test('validateTask enforces per-nick pinning, model quota, directory check, and 
       gcpProject: 'demo-gcp',
       loggedIn: true,
       canPin: true,
+      readyState: 'ready',
       availableModels: [{ id: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)' }],
     },
     {
@@ -94,24 +97,14 @@ test('validateTask enforces per-nick pinning, model quota, directory check, and 
       availableModels: [{ id: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)' }],
     },
     {
-      id: 'gpt-pool-1',
-      label: 'GPT Pool 1',
-      provider: 'chatgpt',
-      authMode: 'byom-chatgpt',
-      byomAccountId: 'acc-1',
+      id: 'cx-exhausted',
+      label: 'GPT Codex Exhausted',
+      provider: 'gpt',
+      authMode: 'codex-default',
       loggedIn: true,
-      canPin: true,
-      availableModels: [{ id: 'byom/gpt-6.2-sol-high', displayName: 'GPT-6.2-Sol (High)' }],
-    },
-    {
-      id: 'gpt-pool-2',
-      label: 'GPT Pool 2',
-      provider: 'chatgpt',
-      authMode: 'byom-chatgpt',
-      byomAccountId: 'acc-2',
-      loggedIn: true,
-      canPin: true,
-      availableModels: [{ id: 'byom/gpt-6.2-sol-medium', displayName: 'GPT-6.2-Sol (Medium)' }],
+      canPin: false,
+      readyState: 'exhausted',
+      availableModels: [],
     },
   ];
 
@@ -127,13 +120,14 @@ test('validateTask enforces per-nick pinning, model quota, directory check, and 
   const okRes = store.validateTask(validTask, null, catalog);
   assert.strictEqual(okRes.ok, true, okRes.errors.join('; '));
 
-  // Prompt carries both nicks and ADC isolation instructions
+  // Prompt carries both nicks and ADC isolation instructions with zero BYOM references
   const promptText = prompt.buildTaskPrompt(validTask, 'models.json', catalog);
   assert.match(promptText, /Nick A/);
   assert.match(promptText, /Nick B/);
   assert.match(promptText, /gemini-4-carbon-high/);
   assert.match(promptText, /gemini-4-neon-high/);
   assert.match(promptText, /CLOUDSDK_CONFIG/);
+  assert.doesNotMatch(promptText, /byom/i);
 
   // Reject unpinnable nick
   const badPin = store.normalizeTask({
@@ -145,18 +139,15 @@ test('validateTask enforces per-nick pinning, model quota, directory check, and 
   assert.strictEqual(badPinRes.ok, false);
   assert.match(badPinRes.errors.join('\n'), /ghim|Dùng chung keyring/i);
 
-  // Reject conflicting shared-pool ChatGPT nicks in same task
-  const poolConflict = store.normalizeTask({
-    title: 'Pool conflict',
+  // Reject exhausted GPT · Codex nick
+  const exhaustedTask = store.normalizeTask({
+    title: 'Exhausted GPT Codex',
     project: PROJ_DIR,
-    agents: [
-      { nickId: 'gpt-pool-1', model: 'byom/gpt-6.2-sol-high', mission: 'Task 1' },
-      { nickId: 'gpt-pool-2', model: 'byom/gpt-6.2-sol-medium', mission: 'Task 2' },
-    ],
+    agents: [{ nickId: 'cx-exhausted', model: 'gpt-5.3-codex', mission: 'Task 1' }],
   });
-  const conflictRes = store.validateTask(poolConflict, null, catalog);
-  assert.strictEqual(conflictRes.ok, false);
-  assert.match(conflictRes.errors.join('\n'), /pool|codex-home/i);
+  const exhaustedRes = store.validateTask(exhaustedTask, null, catalog);
+  assert.strictEqual(exhaustedRes.ok, false);
+  assert.match(exhaustedRes.errors.join('\n'), /hết lượt/i);
 
   // Reject file path passed instead of directory for project
   const filePath = path.join(PROJ_DIR, 'not-a-dir.txt');
@@ -232,35 +223,44 @@ test('antigravity.callLs blocks HTTP redirects so CSRF token never leaves loopba
   }
 });
 
-test('resolveNickCatalog marks duplicate byom-api route IDs unpinnable and prompt emits AGY_EXECUTION_MANIFEST', async () => {
-  const payload = {
-    capturedAt: new Date().toISOString(),
-    models: [
-      { id: 'byom/shared-route', displayName: 'Shared Route', quotaRemaining: null },
-      { id: 'byom/unique-route', displayName: 'Unique Route', quotaRemaining: null },
-    ],
-  };
+test('resolveNickCatalog marks duplicate profileDirs unpinnable, strips legacy byom, and prompt emits AGY_EXECUTION_MANIFEST', async () => {
+  const sharedDir = store.nickProfileDir('shared-cx-dir');
+  fs.mkdirSync(sharedDir, { recursive: true });
+  fs.writeFileSync(path.join(sharedDir, 'auth.json'), JSON.stringify({ email: 'dup@example.com' }), 'utf8');
+
+  const uniqueDir = store.nickProfileDir('unique-cx-dir');
+  fs.mkdirSync(uniqueDir, { recursive: true });
+  fs.writeFileSync(path.join(uniqueDir, 'auth.json'), JSON.stringify({ email: 'unique@example.com', plan_type: 'pro' }), 'utf8');
+
   const saved = [
-    { id: 'api-one', label: 'API One', provider: 'antigravity', authMode: 'byom-api', modelIds: ['byom/shared-route'] },
-    { id: 'api-two', label: 'API Two', provider: 'antigravity', authMode: 'byom-api', modelIds: ['byom/shared-route'] },
-    { id: 'api-three', label: 'API Three', provider: 'antigravity', authMode: 'byom-api', modelIds: ['byom/unique-route'] },
+    { id: 'cx-one', label: 'CX One', provider: 'codex', authMode: 'codex-home', profileDir: sharedDir },
+    { id: 'cx-two', label: 'CX Two', provider: 'codex', authMode: 'codex-home', profileDir: sharedDir },
+    { id: 'cx-three', label: 'CX Three', provider: 'codex', authMode: 'codex-home', profileDir: uniqueDir },
+    { id: 'legacy-byom', label: 'BDDevLab (BYOM)', provider: 'chatgpt', authMode: 'byom-api', modelIds: ['byom/shared-route'] },
   ];
-  const cat = await status.resolveNickCatalog(saved, payload);
-  const n1 = cat.find((n) => n.id === 'api-one');
-  const n2 = cat.find((n) => n.id === 'api-two');
-  const n3 = cat.find((n) => n.id === 'api-three');
+  const cat = await status.resolveNickCatalog(saved, { capturedAt: new Date().toISOString(), models: [] }, {
+    codexExe: null,
+  });
+  assert.ok(!cat.some((n) => n.id === 'legacy-byom' || /bddevlab/i.test(n.label)));
+
+  const n1 = cat.find((n) => n.id === 'cx-one');
+  const n2 = cat.find((n) => n.id === 'cx-two');
+  const n3 = cat.find((n) => n.id === 'cx-three');
   assert.strictEqual(n1.canPin, false);
   assert.strictEqual(n2.canPin, false);
   assert.strictEqual(n3.canPin, true);
+  assert.strictEqual(n3.provider, 'gpt');
+  assert.strictEqual(n3.planTier, 'PRO');
 
   const t = store.normalizeTask({
     title: 'Manifest check',
     project: PROJ_DIR,
-    agents: [{ name: 'w1', nickId: 'api-three', model: 'byom/unique-route', mission: 'Test manifest' }],
+    agents: [{ name: 'w1', nickId: 'cx-three', model: 'gpt-5.4', mission: 'Test manifest' }],
   });
   const text = prompt.buildTaskPrompt(t, 'models.json', cat);
   assert.match(text, /AGY_EXECUTION_MANIFEST/);
-  assert.match(text, /"nickId":\s*"api-three"/);
+  assert.match(text, /"nickId":\s*"cx-three"/);
+  assert.doesNotMatch(text, /byom/i);
 
   const sanitized = status.parseByomAccounts({
     accounts: [],
@@ -269,56 +269,35 @@ test('resolveNickCatalog marks duplicate byom-api route IDs unpinnable and promp
   assert.strictEqual(sanitized.pool.leakedSecret, undefined);
 });
 
-test('round 2 guards: effort variants, gpt-prefixed API route isolation, mixed launchMechanism, office floor guard', async () => {
-  const payload = {
-    capturedAt: new Date().toISOString(),
-    models: [
-      { id: 'byom/gpt-custom-api-high', displayName: 'Custom GPT API (High)', quotaRemaining: null },
-      { id: 'byom/gpt-6.2-sol-medium', displayName: 'GPT-6.2-Sol (Medium)', quotaRemaining: null },
-    ],
-  };
-  const saved = [
-    { id: 'gpt-custom', label: 'Custom GPT Key', provider: 'chatgpt', authMode: 'byom-api', modelIds: ['byom/gpt-custom-api'] },
-  ];
-  const cat = await status.resolveNickCatalog(saved, payload);
-  const apiNick = cat.find((n) => n.id === 'gpt-custom');
-  assert.ok(apiNick && apiNick.canPin, 'byom-api matches -high effort variant');
-  assert.ok(apiNick.availableModels.some((m) => m.id === 'byom/gpt-custom-api-high'));
-
-  // Any discovered byom-chatgpt pool nick must NOT claim byom/gpt-custom-api-high
-  for (const poolNick of cat.filter((n) => n.authMode === 'byom-chatgpt')) {
-    assert.ok(!poolNick.models.some((m) => m.id === 'byom/gpt-custom-api-high'));
-  }
-
-  // Mixed execution mechanisms in prompt manifest + read-only pre-flight (no chatgpt use mutation)
+test('mixed execution mechanisms in prompt manifest (4 clean mechanisms), office floor guard, and safe nick path guard', async () => {
   const mixedCatalog = [
     { id: 'ag-default', label: 'AG Main', provider: 'antigravity', authMode: 'ag-default', loggedIn: true, canPin: true, availableModels: [{ id: 'gemini-4-carbon-high' }] },
-    { id: 'cx-b', label: 'Codex B', provider: 'codex', authMode: 'codex-home', profileDir: path.join(os.tmpdir(), 'cx-b'), loggedIn: true, canPin: true, availableModels: [{ id: 'gpt-6.2-sol-high' }] },
+    { id: 'ag-win2', label: 'AG Win 2', provider: 'antigravity', authMode: 'ag-profile', profileDir: path.join(os.tmpdir(), 'ag-w2'), loggedIn: true, canPin: true, availableModels: [{ id: 'claude-sonnet-5-5-high' }] },
+    { id: 'cx-main', label: 'Codex Main', provider: 'gpt', authMode: 'codex-default', loggedIn: true, canPin: true, availableModels: [{ id: 'gpt-5.3-codex' }] },
+    { id: 'cx-b', label: 'Codex B', provider: 'gpt', authMode: 'codex-home', profileDir: path.join(os.tmpdir(), 'cx-b'), loggedIn: true, canPin: true, availableModels: [{ id: 'gpt-5.4' }] },
     { id: 'adc-c', label: 'ADC C', provider: 'antigravity', authMode: 'ag-adc', profileDir: path.join(os.tmpdir(), 'adc-c'), gcpProject: 'proj-c', loggedIn: true, canPin: true, availableModels: [{ id: 'gemini-4-neon-high' }] },
-    { id: 'gpt-p', label: 'GPT Pool', provider: 'chatgpt', authMode: 'byom-chatgpt', byomAccountId: 'acc-p', loggedIn: true, canPin: true, availableModels: [{ id: 'byom/gpt-6.2-sol-medium' }] },
   ];
   const mixedTask = store.normalizeTask({
     title: 'Mixed runtimes',
     project: PROJ_DIR,
     agents: [
       { name: 'a1', nickId: 'ag-default', model: 'gemini-4-carbon-high', mission: 'm1' },
-      { name: 'a2', nickId: 'cx-b', model: 'gpt-6.2-sol-high', mission: 'm2' },
-      { name: 'a3', nickId: 'adc-c', model: 'gemini-4-neon-high', mission: 'm3' },
-      { name: 'a4', nickId: 'gpt-p', model: 'byom/gpt-6.2-sol-medium', mission: 'm4' },
+      { name: 'a2', nickId: 'ag-win2', model: 'claude-sonnet-5-5-high', mission: 'm2' },
+      { name: 'a3', nickId: 'cx-main', model: 'gpt-5.3-codex', mission: 'm3' },
+      { name: 'a4', nickId: 'cx-b', model: 'gpt-5.4', mission: 'm4' },
+      { name: 'a5', nickId: 'adc-c', model: 'gemini-4-neon-high', mission: 'm5' },
     ],
   });
   const pText = prompt.buildTaskPrompt(mixedTask, 'models.json', mixedCatalog);
   assert.match(pText, /"launchMechanism":\s*"swarm_worker"/);
+  assert.match(pText, /"launchMechanism":\s*"ag_isolated_instance"/);
+  assert.match(pText, /"launchMechanism":\s*"codex_cli_default"/);
   assert.match(pText, /"launchMechanism":\s*"codex_cli_isolated"/);
   assert.match(pText, /"launchMechanism":\s*"agy_adc_isolated"/);
-  assert.doesNotMatch(pText, /chatgpt use --account/);
+  assert.doesNotMatch(pText, /byom/i);
 
-  // Office auto-login floor guard returns false when not started by app
   assert.strictEqual(office.canAutoLoginFloor(PROJ_DIR), false);
 
-  // Safe nick path rejects escaping outside root
   const nicksRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nicks-root-'));
   assert.throws(() => store.verifySafeNickPath(nicksRoot, path.join(nicksRoot, '..', 'outside-dir')));
 });
-
-
