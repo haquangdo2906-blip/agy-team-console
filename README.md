@@ -10,7 +10,7 @@ Bảng điều phối đa tài khoản & đa mô hình (**GPT · Gemini · Claud
 
 - **Trang chủ sản phẩm & tải về:** <https://haquangdo2906-blip.github.io/agy-team-console/>
 - **Link tải trực tiếp bản đóng gói (`.zip`, ~151.4 MB):** [**Tải AGY-Team-Console-win32-x64.zip**](https://github.com/haquangdo2906-blip/agy-team-console/releases/latest/download/AGY-Team-Console-win32-x64.zip)
-- **SHA-256:** `21bfed0855fada43d23d061b79397eb85607851bc80e633873bbcc004b19c442`
+- **SHA-256:** `73432c95530a937655122f6d9e8566a09a81098dee30dc9302d87016649757d5`
 - **Tất cả bản phát hành:** <https://github.com/haquangdo2906-blip/agy-team-console/releases/latest>
 
 > Giải nén gói `.zip` và mở `AGY Team Console.exe`. Nếu muốn nút **Chốt giao việc** tự mở thẳng cuộc trò chuyện mới trong Antigravity qua loopback LS, chạy `powershell -File launch-from-antigravity.ps1` ngay trong terminal của Antigravity.
