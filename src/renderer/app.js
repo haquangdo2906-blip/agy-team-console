@@ -16,6 +16,8 @@ const S = {
   status: null,
   ag: { connected: false },
   current: null, // task being edited (copy)
+  drawerToken: 0,
+  editRev: 0,
   dirty: false,
   dispatching: false,
   saving: false,
@@ -117,22 +119,18 @@ function pinnableNicks() {
   return S.nicks.filter((n) => n && n.loggedIn && n.canPin);
 }
 
-function inferNickForModel(modelId) {
+function unambiguousNickForModel(modelId) {
   if (!modelId) return null;
   const pinnable = pinnableNicks();
-  return (
-    pinnable.find((n) => nickAvailableModels(n).some((m) => m.id === modelId)) ||
-    pinnable.find((n) => (n.models || []).some((m) => m.id === modelId)) ||
-    S.nicks.find((n) => (n.models || []).some((m) => m.id === modelId)) ||
-    null
-  );
+  const byAvail = pinnable.filter((n) => nickAvailableModels(n).some((m) => m.id === modelId));
+  if (byAvail.length === 1) return byAvail[0];
+  if (byAvail.length > 1) return null;
+  const byKnown = pinnable.filter((n) => (n.models || []).some((m) => m.id === modelId));
+  if (byKnown.length === 1) return byKnown[0];
+  return null;
 }
 
-function defaultNickId(preferredModel = '') {
-  if (preferredModel) {
-    const inferred = inferNickForModel(preferredModel);
-    if (inferred) return inferred.id;
-  }
+function defaultFirstNickId() {
   const pinnable = pinnableNicks();
   const withQuota = pinnable.find((n) => nickAvailableModels(n).length > 0);
   if (withQuota) return withQuota.id;
@@ -411,8 +409,15 @@ function renderBoard() {
 }
 
 function agentChipInfo(a) {
-  const nick = findNick(a.nickId) || inferNickForModel(a.model);
-  const nickPart = a.nickId ? shortNickLabel(nick || a.nickId) : nick ? shortNickLabel(nick) : '';
+  const explicitNick = findNick(a.nickId);
+  const nick = explicitNick || (!a.nickId ? unambiguousNickForModel(a.model) : null);
+  let nickPart = '';
+  if (a.nickId) {
+    const validPin = Boolean(explicitNick && explicitNick.loggedIn && explicitNick.canPin);
+    nickPart = `${validPin ? '' : '⚠ '}${shortNickLabel(explicitNick || a.nickId)}`;
+  } else if (nick) {
+    nickPart = shortNickLabel(nick);
+  }
   const modelPart = displayName(a.model, nick) || '?';
   const colorKey = a.model ? providerOf(a.model) : nickColorKey(nick);
   return {
@@ -449,7 +454,9 @@ function taskCard(t) {
 
 /* ---------- drawer ---------- */
 function setDirty(flag) {
-  S.dirty = Boolean(flag);
+  const next = Boolean(flag);
+  if (next) S.editRev += 1;
+  S.dirty = next;
   const pill = $('#d-dirty');
   if (pill) pill.hidden = !S.dirty;
 }
@@ -475,7 +482,7 @@ function blankTask() {
     title: '',
     project: '',
     goal: '',
-    agents: [{ name: '', nickId: defaultNickId(), model: '', mission: '' }],
+    agents: [{ name: '', nickId: defaultFirstNickId(), model: '', mission: '' }],
     codexReview: true,
     status: 'todo',
     conversationId: null,
@@ -484,9 +491,50 @@ function blankTask() {
 
 function ensureAgentNickDefaults(task) {
   if (!task || !Array.isArray(task.agents)) return;
+  const isSavedTask = Boolean(task.id);
   task.agents.forEach((a) => {
-    if (!a.nickId) a.nickId = defaultNickId(a.model);
+    if (a.nickId) return;
+    if (isSavedTask) {
+      const sole = unambiguousNickForModel(a.model);
+      a.nickId = sole ? sole.id : '';
+    } else if (!a.model) {
+      a.nickId = defaultFirstNickId();
+    } else {
+      const sole = unambiguousNickForModel(a.model);
+      a.nickId = sole ? sole.id : '';
+    }
   });
+}
+
+function applySavedToCurrent(saved) {
+  if (!S.current || !saved) return;
+  S.current.id = saved.id;
+  S.current.title = saved.title || '';
+  S.current.project = saved.project || '';
+  S.current.goal = saved.goal || '';
+  S.current.codexReview = saved.codexReview !== false;
+  S.current.status = saved.status || 'todo';
+  S.current.conversationId = saved.conversationId || null;
+  S.current.createdAt = saved.createdAt || S.current.createdAt;
+  S.current.updatedAt = saved.updatedAt || S.current.updatedAt;
+  const nextAgents = Array.isArray(saved.agents) ? saved.agents : [];
+  if (Array.isArray(S.current.agents) && S.current.agents.length === nextAgents.length) {
+    nextAgents.forEach((sa, idx) => {
+      const target = S.current.agents[idx];
+      target.name = sa.name || '';
+      target.nickId = sa.nickId || '';
+      target.model = sa.model || '';
+      target.mission = sa.mission || '';
+    });
+  } else {
+    S.current.agents = nextAgents.map((sa) => ({
+      name: sa.name || '',
+      nickId: sa.nickId || '',
+      model: sa.model || '',
+      mission: sa.mission || '',
+    }));
+  }
+  ensureAgentNickDefaults(S.current);
 }
 
 function availSummaryText() {
@@ -502,6 +550,7 @@ function availSummaryText() {
 }
 
 function openDrawer(id) {
+  S.drawerToken += 1;
   const found = id ? S.tasks.find((x) => x.id === id) : null;
   const base = found || blankTask();
   S.current = JSON.parse(JSON.stringify(base));
@@ -516,6 +565,7 @@ function openDrawer(id) {
 }
 
 function closeDrawer() {
+  S.drawerToken += 1;
   $('#drawer').hidden = true;
   S.current = null;
   setDirty(false);
@@ -543,19 +593,36 @@ function fillDrawer() {
   setupChat();
 }
 
-function readDrawer() {
+function syncDrawerScalars() {
   const t = S.current;
   if (!t) return;
   t.title = $('#d-title').value.trim();
   t.project = $('#d-project').value.trim();
   t.goal = $('#d-goal').value.trim();
   t.codexReview = $('#d-codex').checked;
-  t.agents = (t.agents || []).map((a) => ({
-    name: a.name || '',
-    nickId: a.nickId || null,
-    model: a.model || '',
-    mission: a.mission || '',
-  }));
+}
+
+function snapshotTaskFromDrawer() {
+  if (!S.current) return null;
+  syncDrawerScalars();
+  const t = S.current;
+  return {
+    id: t.id || null,
+    title: t.title,
+    project: t.project,
+    goal: t.goal,
+    codexReview: Boolean(t.codexReview),
+    status: t.status || 'todo',
+    conversationId: t.conversationId || null,
+    createdAt: t.createdAt || undefined,
+    updatedAt: t.updatedAt || undefined,
+    agents: (Array.isArray(t.agents) ? t.agents : []).map((a) => ({
+      name: String(a.name || '').trim(),
+      nickId: a.nickId ? String(a.nickId).trim() : null,
+      model: String(a.model || '').trim(),
+      mission: String(a.mission || '').trim(),
+    })),
+  };
 }
 
 function nickSelect(agent, onPick) {
@@ -564,7 +631,8 @@ function nickSelect(agent, onPick) {
   if (!pinnable.length) {
     sel.append(h('option', { value: '' }, '— chưa có nick ghim được —'));
   } else {
-    sel.append(h('option', { value: '' }, '— chọn nick —'));
+    const placeholder = !agent.nickId && agent.model ? '— chọn nick cho model này —' : '— chọn nick —';
+    sel.append(h('option', { value: '' }, placeholder));
     pinnable.forEach((n) => {
       const cnt = nickAvailableModels(n).length;
       sel.append(
@@ -578,8 +646,8 @@ function nickSelect(agent, onPick) {
   }
   if (agent.nickId && !pinnable.some((n) => n.id === agent.nickId)) {
     const stale = findNick(agent.nickId);
-    const extra = stale && stale.label && stale.label !== agent.nickId ? ` · ${stale.label}` : '';
-    sel.append(h('option', { value: agent.nickId }, `⚠ ${agent.nickId} (chưa đăng nhập / không ghim được${extra})`));
+    const suffix = stale && stale.label && stale.label !== agent.nickId ? ` (${stale.label})` : '';
+    sel.append(h('option', { value: agent.nickId }, `⚠ Mất ghim nick (${agent.nickId}) — cần chọn lại${suffix}`));
   }
   sel.value = agent.nickId || '';
   return sel;
@@ -612,7 +680,8 @@ function modelSelect(agent, nick, onPick) {
   }
 
   if (agent.model && !sourceAvail.some((m) => m.id === agent.model)) {
-    sel.append(h('option', { value: agent.model }, `⚠ ${displayName(agent.model, nick)} · hết lượt / chưa khả dụng trên nick này`));
+    const warnDetail = S.nicks.length && !nick ? 'chọn nick ở trên để kiểm tra lượt' : 'hết lượt / chưa khả dụng trên nick này';
+    sel.append(h('option', { value: agent.model }, `⚠ ${displayName(agent.model, nick)} · ${warnDetail}`));
   }
   sel.value = agent.model || '';
   return sel;
@@ -742,29 +811,53 @@ function renderAgents() {
   );
 }
 
-async function saveCurrent() {
-  if (!S.current) return null;
-  const reqRef = S.current;
-  const reqId = S.current.id;
-  readDrawer();
-  const saved = await api.saveTask(reqRef);
-  if (S.current === reqRef || (reqId && S.current && S.current.id === reqId)) {
-    S.current = JSON.parse(JSON.stringify(saved));
-    ensureAgentNickDefaults(S.current);
-    setDirty(false);
-  }
+function renderErrors(errors) {
+  const list = Array.isArray(errors) ? errors.filter(Boolean) : [];
+  $('#d-errors').replaceChildren(...(list.length ? [h('div', { class: 'msg' }, h('ul', {}, list.map((e) => h('li', {}, e))))] : []));
+}
+
+async function saveSnapshot(snap, reqToken, origIdRef, snapRev) {
+  const saved = await api.saveTask(snap);
   await loadTasks();
+  const stillSame = Boolean(S.current) && S.drawerToken === reqToken && S.current.id === origIdRef.id;
+  if (stillSame) {
+    if (!origIdRef.id) {
+      S.current.id = saved.id;
+      origIdRef.id = saved.id;
+    }
+    if (S.editRev === snapRev) {
+      applySavedToCurrent(saved);
+      setDirty(false);
+    }
+  }
   return saved;
+}
+
+async function validateSnapshot(snap, reqToken, origIdRef) {
+  const v = await api.validateTask(snap);
+  if (S.current && S.drawerToken === reqToken && S.current.id === origIdRef.id) {
+    renderErrors(v.ok ? [] : v.errors);
+  }
+  return v.ok;
 }
 
 async function saveDraft() {
   if (S.saving || S.dispatching || !S.current) return;
+  const reqToken = S.drawerToken;
+  const origIdRef = { id: S.current.id };
+  const snapRev = S.editRev;
+  const snap = snapshotTaskFromDrawer();
+  if (!snap) return;
+
   S.saving = true;
   const btn = $('#d-save');
   btn.disabled = true;
   try {
-    await saveCurrent();
-    fillDrawer();
+    await saveSnapshot(snap, reqToken, origIdRef, snapRev);
+    if (S.current && S.drawerToken === reqToken && S.current.id === origIdRef.id) {
+      if (S.editRev === snapRev) fillDrawer();
+      else $('#d-delete').hidden = !S.current.id;
+    }
     toast('Đã lưu việc');
   } catch (e) {
     toast(e.message || 'Không lưu được việc');
@@ -774,24 +867,26 @@ async function saveDraft() {
   }
 }
 
-async function validateCurrent() {
-  if (!S.current) return false;
-  readDrawer();
-  const v = await api.validateTask(S.current);
-  $('#d-errors').replaceChildren(...(v.ok ? [] : [h('div', { class: 'msg' }, h('ul', {}, v.errors.map((e) => h('li', {}, e))))]));
-  return v.ok;
-}
-
 async function copyPrompt() {
   if (S.saving || S.dispatching || !S.current) return;
+  const reqToken = S.drawerToken;
+  const origIdRef = { id: S.current.id };
+  const snapRev = S.editRev;
+  const snap = snapshotTaskFromDrawer();
+  if (!snap) return;
+
   S.saving = true;
   const btn = $('#d-copy');
   btn.disabled = true;
   try {
-    if (!(await validateCurrent())) return;
-    const t = await saveCurrent();
-    await api.copy(await api.taskPrompt(t));
-    if (S.current && S.current.id === t.id) fillDrawer();
+    if (!(await validateSnapshot(snap, reqToken, origIdRef))) return;
+    const saved = await saveSnapshot(snap, reqToken, origIdRef, snapRev);
+    if (S.current && S.drawerToken === reqToken && S.current.id === origIdRef.id) {
+      if (S.editRev === snapRev) fillDrawer();
+      else $('#d-delete').hidden = !S.current.id;
+    }
+    const promptText = await api.taskPrompt(saved);
+    await api.copy(promptText);
     toast('Đã copy prompt. Dán vào chat Antigravity.');
   } catch (e) {
     toast(e.message || 'Không copy được prompt');
@@ -803,19 +898,30 @@ async function copyPrompt() {
 
 async function dispatch() {
   if (S.dispatching || S.saving || !S.current) return;
+  const reqToken = S.drawerToken;
+  const origIdRef = { id: S.current.id };
+  const snapRev = S.editRev;
+  const snap = snapshotTaskFromDrawer();
+  if (!snap) return;
+  const isStillCurrent = () => Boolean(S.current) && S.drawerToken === reqToken && S.current.id === origIdRef.id;
+
   S.dispatching = true;
   const btn = $('#d-dispatch');
   btn.disabled = true;
   try {
-    if (!(await validateCurrent())) return;
-    const t = await saveCurrent();
-    if (!t) return;
-    const dispatchedId = t.id;
-    const text = await api.taskPrompt(t);
+    if (!(await validateSnapshot(snap, reqToken, origIdRef))) return;
+    const saved = await saveSnapshot(snap, reqToken, origIdRef, snapRev);
+    const prep =
+      typeof api.prepareDispatch === 'function'
+        ? await api.prepareDispatch(saved)
+        : { prompt: await api.taskPrompt(saved) };
+    const text = prep && typeof prep.prompt === 'string' ? prep.prompt : String(prep || '');
+
+    const runningTask = JSON.parse(JSON.stringify(saved));
     if (S.ag.connected) {
       try {
-        const r = await api.agCreate({ title: `Việc: ${t.title}`, model: 'gemini-4-hydrogen-high', prompt: text });
-        t.conversationId = r.id;
+        const r = await api.agCreate({ title: `Việc: ${runningTask.title}`, model: 'gemini-4-hydrogen-high', prompt: text });
+        runningTask.conversationId = r.id;
         toast('Đã mở chat mới trong Antigravity');
       } catch (e) {
         await api.copy(text);
@@ -825,16 +931,25 @@ async function dispatch() {
       await api.copy(text);
       toast('Đã copy prompt. Dán vào chat Antigravity; gắn phiên swarm ở dưới khi nó chạy.');
     }
-    t.status = 'running';
-    const updated = await api.saveTask(t);
+    runningTask.status = 'running';
+    const updated = await api.saveTask(runningTask);
     await loadTasks();
-    if (S.current && S.current.id === dispatchedId) {
-      S.current = JSON.parse(JSON.stringify(updated));
-      ensureAgentNickDefaults(S.current);
-      setDirty(false);
-      fillDrawer();
+    if (isStillCurrent()) {
+      if (S.editRev === snapRev) {
+        applySavedToCurrent(updated);
+        setDirty(false);
+        fillDrawer();
+      } else {
+        S.current.status = updated.status;
+        S.current.conversationId = updated.conversationId;
+        $('#d-status').textContent = S.current.status === 'done' ? 'Mở lại' : 'Đánh dấu xong';
+        $('#d-status').hidden = !S.current.id || S.current.status === 'todo';
+        $('#d-delete').hidden = !S.current.id;
+        setupChat();
+      }
     }
   } catch (e) {
+    if (isStillCurrent()) renderErrors([e.message || 'Lỗi khi giao việc']);
     toast(e.message || 'Lỗi khi giao việc');
   } finally {
     S.dispatching = false;
@@ -844,13 +959,23 @@ async function dispatch() {
 
 async function toggleDone() {
   if (S.saving || S.dispatching || !S.current) return;
+  const reqToken = S.drawerToken;
+  const origIdRef = { id: S.current.id };
+  const snapRev = S.editRev;
+  const snap = snapshotTaskFromDrawer();
+  if (!snap) return;
+  snap.status = snap.status === 'done' ? 'running' : 'done';
+
   S.saving = true;
   try {
-    readDrawer();
-    const targetId = S.current.id;
-    S.current.status = S.current.status === 'done' ? 'running' : 'done';
-    await saveCurrent();
-    if (S.current && S.current.id === targetId) fillDrawer();
+    await saveSnapshot(snap, reqToken, origIdRef, snapRev);
+    if (S.current && S.drawerToken === reqToken && S.current.id === origIdRef.id) {
+      if (S.editRev === snapRev) fillDrawer();
+      else {
+        S.current.status = snap.status;
+        $('#d-status').textContent = S.current.status === 'done' ? 'Mở lại' : 'Đánh dấu xong';
+      }
+    }
   } catch (e) {
     toast(e.message);
   } finally {
@@ -1235,7 +1360,6 @@ function initNickForm() {
     try {
       const id = makeNickId('api', label);
       const provider = preset === 'anthropic' ? 'claude' : preset === 'openai' ? 'chatgpt' : 'antigravity';
-      const modelIds = defaultModel.startsWith('byom/') ? [defaultModel] : [`byom/${defaultModel}`, defaultModel];
       if (typeof api.saveNick === 'function') {
         const cat = await api.saveNick({
           id,
@@ -1245,7 +1369,6 @@ function initNickForm() {
           preset,
           defaultModel,
           byomProviderId: id,
-          modelIds,
           apiKey,
         });
         applyNickCatalog(cat);
@@ -1679,7 +1802,7 @@ async function init() {
   $('#d-codex').addEventListener('change', () => setDirty(true));
   $('#d-add-agent').addEventListener('click', () => {
     if (!S.current) return;
-    S.current.agents.push({ name: '', nickId: defaultNickId(), model: '', mission: '' });
+    S.current.agents.push({ name: '', nickId: defaultFirstNickId(), model: '', mission: '' });
     setDirty(true);
     renderAgents();
   });
@@ -1696,12 +1819,29 @@ async function init() {
   $('#d-status').addEventListener('click', toggleDone);
   $('#d-delete').addEventListener('click', deleteCurrent);
   $('#d-link').addEventListener('change', async (e) => {
-    if (!e.target.value || !S.current) return;
-    readDrawer();
-    const targetId = S.current.id;
-    S.current.conversationId = e.target.value;
-    await saveCurrent();
-    if (S.current && S.current.id === targetId) fillDrawer();
+    const chosen = e.target.value;
+    if (!chosen || !S.current || S.saving || S.dispatching) return;
+    const reqToken = S.drawerToken;
+    const origIdRef = { id: S.current.id };
+    const snapRev = S.editRev;
+    const snap = snapshotTaskFromDrawer();
+    if (!snap) return;
+    snap.conversationId = chosen;
+    S.saving = true;
+    try {
+      await saveSnapshot(snap, reqToken, origIdRef, snapRev);
+      if (S.current && S.drawerToken === reqToken && S.current.id === origIdRef.id) {
+        if (S.editRev === snapRev) fillDrawer();
+        else {
+          S.current.conversationId = chosen;
+          setupChat();
+        }
+      }
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      S.saving = false;
+    }
   });
   $('#btn-refresh-models').addEventListener('click', refreshModels);
   $('#office-toggle').addEventListener('click', toggleOffice);
