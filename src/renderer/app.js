@@ -110,6 +110,180 @@ function h(tag, attrs = {}, ...kids) {
   return el;
 }
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const ICON_SHAPES = {
+  plus: [['path', { d: 'M8 3.2V12.8M3.2 8H12.8' }]],
+  play: [['path', { d: 'M4.6 3.2L12.8 8L4.6 12.8V3.2Z' }]],
+  refresh: [
+    ['path', { d: 'M13.2 8A5.2 5.2 0 1 1 11.7 4.3' }],
+    ['path', { d: 'M13.2 2.8V5.6H10.4' }],
+  ],
+  copy: [
+    ['rect', { x: '5.5', y: '5.5', width: '7.5', height: '7.5', rx: '1.5' }],
+    ['path', { d: 'M10.5 5.5V3.8C10.5 3.36 10.14 3 9.7 3H3.8C3.36 3 3 3.36 3 3.8V9.7C3 10.14 3.36 10.5 3.8 10.5H5.5' }],
+  ],
+  trash: [
+    ['path', { d: 'M2.8 4.5H13.2' }],
+    ['path', { d: 'M6.2 4.5V3.2C6.2 2.87 6.47 2.6 6.8 2.6H9.2C9.53 2.6 9.8 2.87 9.8 3.2V4.5' }],
+    ['path', { d: 'M4.2 4.5L4.8 12.6C4.84 13.16 5.3 13.6 5.86 13.6H10.14C10.7 13.6 11.16 13.16 11.2 12.6L11.8 4.5' }],
+    ['path', { d: 'M6.8 7.2V11M9.2 7.2V11' }],
+  ],
+  close: [['path', { d: 'M4 4L12 12M12 4L4 12' }]],
+  search: [
+    ['circle', { cx: '7.2', cy: '7.2', r: '4.2' }],
+    ['path', { d: 'M10.3 10.3L13.2 13.2' }],
+  ],
+  sliders: [
+    ['path', { d: 'M2.5 4.5H5.2M8 4.5H13.5M2.5 8H9.2M12 8H13.5M2.5 11.5H4.2M7 11.5H13.5' }],
+    ['circle', { cx: '6.6', cy: '4.5', r: '1.4' }],
+    ['circle', { cx: '10.6', cy: '8', r: '1.4' }],
+    ['circle', { cx: '5.6', cy: '11.5', r: '1.4' }],
+  ],
+  cursor: [
+    ['path', { d: 'M3.4 2.6L12.6 7.1L8.3 8.5L6.8 12.8L3.4 2.6Z' }],
+    ['path', { d: 'M8.5 8.7L12.4 12.6' }],
+  ],
+  external: [
+    ['path', { d: 'M9.5 2.8H13.2V6.5M13 3L7.5 8.5' }],
+    ['path', { d: 'M6.8 4H4.2C3.54 4 3 4.54 3 5.2V11.8C3 12.46 3.54 13 4.2 13H10.8C11.46 13 12 12.46 12 11.8V9.2' }],
+  ],
+  folder: [
+    ['path', { d: 'M2.4 4.6C2.4 3.94 2.94 3.4 3.6 3.4H6.3L7.7 5H12.4C13.06 5 13.6 5.54 13.6 6.2V11.6C13.6 12.26 13.06 12.8 12.4 12.8H3.6C2.94 12.8 2.4 12.26 2.4 11.6V4.6Z' }],
+  ],
+  chat: [
+    ['path', { d: 'M3 3.8C3 3.14 3.54 2.6 4.2 2.6H11.8C12.46 2.6 13 3.14 13 3.8V9.6C13 10.26 12.46 10.8 11.8 10.8H6.6L3.6 13.2V10.8H4.2C3.54 10.8 3 10.26 3 9.6V3.8Z' }],
+  ],
+  check: [['path', { d: 'M3.2 8.4L6.4 11.6L12.8 4.6' }]],
+  alert: [
+    ['path', { d: 'M8 2.6L13.8 12.8H2.2L8 2.6Z' }],
+    ['path', { d: 'M8 6.4V9.2M8 11.1H8.01' }],
+  ],
+  bolt: [['path', { d: 'M8.8 2.2L3.8 8.8H8L7.2 13.8L12.2 7.2H8L8.8 2.2Z' }]],
+  palette: [
+    ['path', { d: 'M8 2.4a5.6 5.6 0 1 0 0 11.2c.83 0 1.4-.57 1.4-1.32 0-.35-.13-.66-.35-.9-.21-.24-.33-.53-.33-.86 0-.73.6-1.32 1.35-1.32h1.53A2.4 2.4 0 0 0 14 6.8C14 4.37 11.31 2.4 8 2.4Z' }],
+    ['circle', { cx: '5.6', cy: '6.6', r: '0.75', fill: 'currentColor', stroke: 'none' }],
+    ['circle', { cx: '8', cy: '5.2', r: '0.75', fill: 'currentColor', stroke: 'none' }],
+    ['circle', { cx: '10.4', cy: '6.6', r: '0.75', fill: 'currentColor', stroke: 'none' }],
+  ],
+};
+
+function iconSvg(name, extraClass = '', size = 14) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('class', extraClass ? `svg-ic ${extraClass}` : 'svg-ic');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.6');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const shapes = ICON_SHAPES[name] || ICON_SHAPES.bolt;
+  for (const [tag, attrs] of shapes) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      node.setAttribute(k, v);
+    }
+    svg.appendChild(node);
+  }
+  return svg;
+}
+
+function setBtnContent(target, iconName, labelText) {
+  const el = typeof target === 'string' ? $(target) : target;
+  if (!el) return;
+  const kids = [];
+  if (iconName) kids.push(iconSvg(iconName));
+  if (labelText !== null && labelText !== undefined && labelText !== '') {
+    kids.push(h('span', { class: 'btn-label' }, String(labelText)));
+  }
+  el.replaceChildren(...kids);
+}
+
+function providerCssVar(key) {
+  switch (String(key || '').toLowerCase()) {
+    case 'gemini':
+    case 'antigravity':
+      return 'var(--gemini)';
+    case 'codex':
+      return 'var(--codex)';
+    case 'gpt':
+    case 'chatgpt':
+      return 'var(--gpt)';
+    case 'claude':
+      return 'var(--claude)';
+    case 'github':
+      return 'var(--github)';
+    default:
+      return 'var(--other)';
+  }
+}
+
+function agentProviderAttr(agent) {
+  if (!agent) return 'other';
+  const nick = findNick(agent.nickId);
+  const m = String(agent.model || '').toLowerCase();
+  if (m) {
+    if (m.includes('codex')) return 'codex';
+    if (m.includes('claude') || m.includes('opus') || m.includes('sonnet')) return 'claude';
+    if (m.includes('gpt')) return nick && nickPlatformKey(nick) === 'codex' ? 'codex' : 'chatgpt';
+    if (m.includes('gemini')) return 'antigravity';
+  }
+  if (nick) return nickPlatformKey(nick);
+  return 'other';
+}
+
+function nickMonogram(v) {
+  const rawEmail = (v && v.email ? String(v.email) : '').trim();
+  const rawTitle = (v && v.primaryTitle ? String(v.primaryTitle) : '').trim();
+  const source = rawEmail || rawTitle;
+  if (!source) return 'AG';
+  if (source.includes('@')) {
+    const local = source.split('@')[0] || '';
+    const parts = local.split(/[^A-Za-z0-9]+/).filter(Boolean);
+    if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+    if (parts.length === 1 && parts[0].length >= 2) return parts[0].slice(0, 2).toUpperCase();
+    if (parts.length === 1) return `${parts[0][0].toUpperCase()}1`;
+  }
+  const cleaned = source.replace(/\([^)]*\)/g, ' ').trim();
+  const words = cleaned.match(/[A-Za-zÀ-ỹ]+/g) || [];
+  if (words.length >= 2) {
+    return (words[0][0] + words[1][0]).toUpperCase();
+  }
+  if (words.length === 1) {
+    const w = words[0].toLowerCase();
+    if (w === 'codex') return 'CX';
+    if (w === 'antigravity') return 'AG';
+    if (w === 'chatgpt') return 'GP';
+    if (w === 'claude') return 'CL';
+    if (w === 'gemini') return 'GM';
+    return words[0].slice(0, 2).toUpperCase();
+  }
+  return source.slice(0, 2).toUpperCase();
+}
+
+let lastDrawerTrigger = null;
+let lastDrawerTriggerTaskId = null;
+let lastDrawerTriggerId = null;
+let closeThemePop = null;
+
+function isElementVisible(el) {
+  if (!el || !(el instanceof HTMLElement) || !el.isConnected) return false;
+  if (el.closest('[hidden]')) return false;
+  const cs = window.getComputedStyle(el);
+  if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+  return el.getClientRects().length > 0;
+}
+
+function getDrawerFocusableElements(drawer) {
+  if (!drawer || drawer.hidden) return [];
+  const nodes = drawer.querySelectorAll(
+    'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
+  );
+  return Array.from(nodes).filter((el) => isElementVisible(el));
+}
+
 function providerOf(id) {
   const s = String(id || '').toLowerCase();
   if (s.includes('gpt') || s.includes('codex')) return 'gpt';
@@ -731,14 +905,14 @@ function applyLangUI() {
     const el = $(sel);
     if (el) el.textContent = tx(genz, std);
   };
-  setTxt('#btn-lang', 'Vibe: GenZ', 'Vibe: Chuẩn');
+  setBtnContent('#btn-lang', 'sliders', tx('Vibe: GenZ', 'Vibe: Chuẩn'));
   setTxt('#tab-board', 'Việc', 'Việc');
   setTxt('#tab-office', 'Văn phòng', 'Văn phòng');
   setTxt('#tab-accounts', 'Tài khoản', 'Tài khoản');
-  setTxt('#btn-theme', 'Đổi màu', 'Giao diện');
+  setBtnContent('#btn-theme', 'palette', tx('Đổi màu', 'Giao diện'));
   setTxt('#lbl-theme-bg', 'Tông nền', 'Chế độ nền');
   setTxt('#lbl-theme-accent', 'Màu nhấn', 'Màu chủ đạo');
-  setTxt('#btn-new', '+ Lên kèo mới', '+ Việc mới');
+  setBtnContent('#btn-new', 'plus', tx('Lên kèo mới', 'Việc mới'));
 
   setTxt(
     '#board-hint',
@@ -749,10 +923,10 @@ function applyLangUI() {
   setTxt('[data-col-title="running"]', 'Đang cày', 'Đang chạy');
   setTxt('[data-col-title="done"]', 'Đã chốt', 'Hoàn thành');
 
-  setTxt('#office-floor-btn', 'Đổi floor', 'Đổi thư mục');
-  setTxt('#office-reload', 'Tải lại', 'Tải lại');
-  setTxt('#office-pw', 'Copy pass', 'Copy mật khẩu');
-  setTxt('#office-ext', 'Mở trình duyệt', 'Mở ngoài');
+  setBtnContent('#office-floor-btn', 'folder', tx('Đổi floor', 'Đổi thư mục'));
+  setBtnContent('#office-reload', 'refresh', tx('Tải lại', 'Tải lại'));
+  setBtnContent('#office-pw', 'copy', tx('Copy pass', 'Copy mật khẩu'));
+  setBtnContent('#office-ext', 'external', tx('Mở trình duyệt', 'Mở ngoài'));
   setTxt('#office-empty-title', 'Văn phòng 3D đang nghỉ', 'Agent Office đang tắt');
   setTxt(
     '#office-empty-desc',
@@ -766,8 +940,9 @@ function applyLangUI() {
     'Theo dõi trực tiếp Gmail, gói ULTRA/PRO/PLUS và lưới hạn mức 5h · tuần chuẩn Cockpit Tools. Bấm thẳng nick Sẵn sàng để chia Agent chạy song song.',
     'Theo dõi Gmail, gói dịch vụ và hạn mức 5h · tuần theo chuẩn Cockpit Tools. Bấm vào tài khoản Sẵn sàng để giao việc ngay.'
   );
-  setTxt('#ck-btn-add-nick', '+ Thêm nick', '+ Thêm nick');
-  setTxt('#btn-refresh-models', '↻ Làm mới', '↻ Làm mới');
+  setBtnContent('#ck-btn-add-nick', 'plus', tx('Thêm nick', 'Thêm nick'));
+  setBtnContent('#btn-refresh-models', 'refresh', tx('Làm mới', 'Làm mới'));
+  setBtnContent('#ck-btn-open-cockpit', 'external', 'Cockpit Tools');
   setTxt('#opt-sort-quota', 'Theo tổng hạn mức', 'Theo tổng hạn mức');
   setTxt('#opt-sort-ready', 'Ưu tiên nick Sẵn sàng', 'Ưu tiên nick Sẵn sàng');
   setTxt('#opt-sort-recent', 'Mới chuyển gần đây', 'Mới chuyển gần đây');
@@ -784,16 +959,25 @@ function applyLangUI() {
   );
   setTxt('#surface-title', 'Khu 3 · Kết Nối Bề Mặt Chung (IDE · App · CLI & GitHub)', 'Khu 3 · Kết Nối Bề Mặt Chung (IDE · App · CLI & GitHub)');
 
-  setTxt('#lbl-sec-goal', '1. Mục tiêu chốt hạ', '1. Mục tiêu công việc');
-  setTxt('#lbl-sec-conv', '2. Folder Conversations của Antigravity & Chọn Phiên Chat', '2. Thư mục Conversations AG & Chọn Chat');
+  setTxt('#lbl-sec-goal', 'Mục tiêu chốt hạ', 'Mục tiêu công việc');
+  setTxt('#lbl-sec-conv', 'Folder Conversations của Antigravity & Chọn Phiên Chat', 'Thư mục Conversations AG & Chọn Chat');
   setTxt('#lbl-proj-path', 'Đường dẫn (mặc định trỏ thẳng folder conversations hiện tại của Antigravity)', 'Đường dẫn thư mục conversations của Antigravity');
   setTxt('#d-mode-new', 'Tạo chat mới trong AG', 'Tạo cuộc trò chuyện mới');
   setTxt('#d-mode-existing', 'Chọn chat hiện có trong AG', 'Chọn cuộc trò chuyện sẵn có');
-  setTxt('#d-refresh-convs', 'Làm mới list chat', 'Làm mới danh sách');
-  setTxt('#lbl-sec-agents', '3. Đội hình Agent theo Nick (Ô vuông tự giãn nở)', '3. Phân công Agent theo Nick');
+  setBtnContent('#d-refresh-convs', 'refresh', tx('Làm mới list chat', 'Làm mới danh sách'));
+  setBtnContent('#d-open-ag', 'external', tx('Mở Antigravity', 'Mở Antigravity'));
+  setBtnContent('#d-reset-ag-dir', 'folder', 'Folder AG');
+  setBtnContent('#d-pick', 'folder', tx('Chọn folder', 'Chọn thư mục'));
+  setBtnContent('#d-pick-conv-file', 'chat', tx('Chọn file chat', 'Chọn file chat'));
+  setBtnContent('#d-add-agent', 'plus', tx('Thêm Agent', 'Thêm Agent'));
+  setBtnContent('#d-close', 'close', tx('Đóng', 'Đóng'));
+  setBtnContent('#d-copy', 'copy', 'Copy prompt');
+  setBtnContent('#d-delete', 'trash', tx('Xoá kèo', 'Xoá'));
+  setBtnContent('#nf-pool-btn', 'plus', tx('Thêm nick GPT vô pool agy-byom', 'Thêm tài khoản GPT vào pool agy-byom'));
+  setTxt('#lbl-sec-agents', 'Đội hình Agent theo Nick (Ô vuông tự giãn nở)', 'Phân công Agent theo Nick');
   setTxt('#lbl-tile-scale', 'Cỡ ô vuông', 'Cỡ ô vuông');
   setTxt('#lbl-codex-check', 'Ghép nhánh xong nhờ Codex soi lại code', 'Codex review sau khi ghép nhánh');
-  setTxt('#lbl-sec-chat', '4. Diễn biến trong phiên Chat / Swarm đã gắn', '4. Nội dung hội thoại / Swarm');
+  setTxt('#lbl-sec-chat', 'Diễn biến trong phiên Chat / Swarm đã gắn', 'Nội dung hội thoại / Swarm');
   setTxt('#d-save', 'Lưu nháp', 'Lưu');
 
   const searchEl = $('#ck-search');
@@ -828,11 +1012,15 @@ function syncOverlayBtn() {
   const on = Boolean(S.overlay && S.overlay.enabled);
   const paused = Boolean(on && S.overlay && S.overlay.visible === false);
   btn.classList.toggle('overlay-on', on && !paused);
-  btn.textContent = !on
-    ? tx('Con trỏ Live: Tắt', 'Con trỏ Live: Tắt')
-    : paused
-    ? tx('Con trỏ Live: Ẩn', 'Con trỏ Live: Tạm ẩn')
-    : tx('Con trỏ Live: Bật', 'Con trỏ Live: Bật');
+  setBtnContent(
+    btn,
+    'cursor',
+    !on
+      ? tx('Con trỏ Live: Tắt', 'Con trỏ Live: Tắt')
+      : paused
+      ? tx('Con trỏ Live: Ẩn', 'Con trỏ Live: Tạm ẩn')
+      : tx('Con trỏ Live: Bật', 'Con trỏ Live: Bật')
+  );
 }
 
 async function toggleLiveOverlay() {
@@ -945,10 +1133,13 @@ function syncOfficeMouseBtn() {
   const btn = $('#office-mouse-btn');
   if (!btn) return;
   const mode = (S.office && S.office.mouseMode) === 'fps' ? 'fps' : 'drag';
-  btn.textContent =
+  setBtnContent(
+    btn,
+    'cursor',
     mode === 'fps'
       ? tx('Chuột: Khóa tâm FPS', 'Chuột: Khóa tâm (FPS)')
-      : tx('Chuột: Kéo xoay mượt', 'Chuột: Kéo thả ổn định');
+      : tx('Chuột: Kéo xoay mượt', 'Chuột: Kéo thả ổn định')
+  );
 }
 
 async function enterOffice() {
@@ -963,11 +1154,15 @@ async function enterOffice() {
     ? `${tx('đang lên đèn', 'đang chạy')} · ${st.version}`
     : `${tx('đang tắt', 'đang dừng')} · ${st.version}`;
   state.classList.toggle('ok', st.running);
-  $('#office-toggle').textContent = st.running
-    ? st.startedByApp
-      ? tx('Tắt văn phòng', 'Dừng văn phòng')
-      : tx('Đang chạy ngoài', 'Chạy ngoài app')
-    : tx('Bật văn phòng', 'Bật văn phòng');
+  setBtnContent(
+    '#office-toggle',
+    st.running ? 'close' : 'play',
+    st.running
+      ? st.startedByApp
+        ? tx('Tắt văn phòng', 'Dừng văn phòng')
+        : tx('Đang chạy ngoài', 'Chạy ngoài app')
+      : tx('Bật văn phòng', 'Bật văn phòng')
+  );
   $('#office-toggle').disabled = !st.installed || (st.running && !st.startedByApp);
   ['#office-reload', '#office-ext'].forEach((s) => ($(s).disabled = !st.running));
   $('#office-pw').disabled = !st.hasPassword;
@@ -991,7 +1186,7 @@ async function toggleOffice() {
       const r = await api.officeStop();
       if (!r.ok) toast(r.error);
     } else {
-      btn.textContent = tx('Đang lên đèn...', 'Đang khởi động...');
+      setBtnContent(btn, 'refresh', tx('Đang lên đèn...', 'Đang khởi động...'));
       await api.officeStart();
       toast(tx('Văn phòng 3D đã lên sóng!', 'Đã bật văn phòng 3D'));
     }
@@ -1049,22 +1244,51 @@ function renderBoard() {
 
 function taskCard(t) {
   const chatBadge = t.conversationId ? tx('Chat có sẵn', 'Đã gắn chat') : tx('Chat mới', 'Tạo chat mới');
+  const agentsList = Array.isArray(t.agents) ? t.agents : [];
+  const provDots = agentsList.slice(0, 6).map((agItem) => {
+    const pKey = agentProviderAttr(agItem);
+    const dot = h('span', {
+      class: 'prov-dot',
+      'data-provider': pKey,
+      title: NICK_PROVIDER_LABEL[pKey] || pKey,
+    });
+    dot.style.setProperty('--c', providerCssVar(pKey));
+    return dot;
+  });
+  const provWrap = provDots.length ? h('span', { class: 'card-providers', 'aria-hidden': 'true' }, ...provDots) : null;
+  const activateCard = () => {
+    if (S.current && S.current.id === t.id && !$('#drawer-backdrop').hidden) return;
+    if (!confirmDiscardIfDirty()) return;
+    openDrawer(t.id);
+  };
+  const titleText = t.title || tx('Việc chưa đặt tên', '(chưa đặt tên)');
   return h(
     'div',
     {
-      class: `card ${S.current && S.current.id === t.id ? 'selected' : ''}`,
-      onclick: () => {
-        if (S.current && S.current.id === t.id && !$('#drawer-backdrop').hidden) return;
-        if (!confirmDiscardIfDirty()) return;
-        openDrawer(t.id);
+      class: `card ${S.current && S.current.id === t.id ? 'selected' : ''}`.trim(),
+      tabindex: '0',
+      role: 'button',
+      'data-task-id': t.id || '',
+      'aria-label': `${titleText} — ${statusLabel(t.status)}`,
+      onclick: activateCard,
+      onkeydown: (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          activateCard();
+        }
       },
     },
-    h('div', { class: 'card-top' }, h('span', { class: 'card-tag' }, statusLabel(t.status)), h('span', {}, fmtTime(t.updatedAt))),
-    h('div', { class: 'card-title' }, t.title || tx('Việc chưa đặt tên', '(chưa đặt tên)')),
+    h(
+      'div',
+      { class: 'card-top' },
+      h('span', { class: 'row' }, h('span', { class: 'card-status-dot', 'aria-hidden': 'true' }), h('span', { class: 'card-tag' }, statusLabel(t.status))),
+      h('span', { class: 'card-time' }, fmtTime(t.updatedAt))
+    ),
+    h('div', { class: 'card-title' }, titleText),
     h(
       'div',
       { class: 'card-foot' },
-      h('span', {}, `${t.agents.length} agent · ${chatBadge}`),
+      h('span', { class: 'row' }, provWrap, h('span', {}, `${agentsList.length} agent · ${chatBadge}`)),
       h('span', { class: 'card-open-hint' }, tx('Mở rộng', 'Mở rộng'))
     )
   );
@@ -1089,7 +1313,7 @@ function resetDeleteConfirm() {
   clearTimeout(S.timers.deleteConfirm);
   const btn = $('#d-delete');
   if (btn) {
-    btn.textContent = tx('Xoá kèo', 'Xoá');
+    setBtnContent(btn, 'trash', tx('Xoá kèo', 'Xoá'));
     btn.classList.remove('confirming');
   }
 }
@@ -1162,6 +1386,26 @@ function availSummaryText() {
 }
 
 function openDrawer(id, opts = {}) {
+  const drawerEl = $('#drawer');
+  const wasClosed = !drawerEl || drawerEl.hidden;
+  if (wasClosed) {
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLElement &&
+      active !== document.body &&
+      active !== document.documentElement &&
+      (!drawerEl || !drawerEl.contains(active))
+    ) {
+      lastDrawerTrigger = active;
+      const cardHost = active.closest('[data-task-id]');
+      lastDrawerTriggerTaskId = cardHost ? cardHost.dataset.taskId || null : null;
+      lastDrawerTriggerId = active.id || null;
+    } else {
+      lastDrawerTrigger = null;
+      lastDrawerTriggerTaskId = null;
+      lastDrawerTriggerId = null;
+    }
+  }
   S.drawerToken += 1;
   const found = id ? S.tasks.find((x) => x.id === id) : null;
   const base = found || blankTask(opts.initialNickId || '');
@@ -1178,11 +1422,12 @@ function openDrawer(id, opts = {}) {
   applyDrawerSize(S.drawerSize.width, S.drawerSize.height, { preset: S.drawerSize.preset, save: false });
   applyTileScale(S.tileScale, { save: false });
   $('#drawer-backdrop').hidden = false;
-  $('#drawer').hidden = false;
+  if (drawerEl) drawerEl.hidden = false;
   fillDrawer();
   loadAgConversations(S.current.project);
   renderBoard();
-  if (!id) $('#d-title').focus();
+  const titleInput = $('#d-title');
+  if (titleInput) titleInput.focus({ preventScroll: true });
 }
 
 function openTaskWithNick(nickId) {
@@ -1197,8 +1442,10 @@ function openTaskWithNick(nickId) {
 }
 
 function closeDrawer() {
+  const drawerEl = $('#drawer');
+  const wasOpen = Boolean(drawerEl && !drawerEl.hidden);
   S.drawerToken += 1;
-  $('#drawer').hidden = true;
+  if (drawerEl) drawerEl.hidden = true;
   $('#drawer-backdrop').hidden = true;
   S.current = null;
   setDirty(false);
@@ -1206,6 +1453,26 @@ function closeDrawer() {
   clearTimeout(S.timers.chat);
   renderBoard();
   if (S.view === 'office' && S.office && S.office.running && $('#theme-pop').hidden) placeOffice();
+  if (wasOpen) {
+    let target = null;
+    if (isElementVisible(lastDrawerTrigger) && !lastDrawerTrigger.disabled) {
+      target = lastDrawerTrigger;
+    } else if (lastDrawerTriggerTaskId) {
+      const cardMatch = Array.from(document.querySelectorAll('.card[data-task-id]')).find(
+        (c) => c.dataset.taskId === lastDrawerTriggerTaskId
+      );
+      if (isElementVisible(cardMatch)) target = cardMatch;
+    } else if (lastDrawerTriggerId) {
+      const byId = document.getElementById(lastDrawerTriggerId);
+      if (isElementVisible(byId) && !byId.disabled) target = byId;
+    }
+    lastDrawerTrigger = null;
+    lastDrawerTriggerTaskId = null;
+    lastDrawerTriggerId = null;
+    if (target) {
+      target.focus({ preventScroll: true });
+    }
+  }
 }
 
 function setChatMode(mode) {
@@ -1310,14 +1577,14 @@ function syncAg2CopyButton() {
   if (!agProfiles.length) return;
   if (agProfiles.length === 1) {
     const v = cockpitNickView(agProfiles[0]);
-    ag2Btn.textContent = tx('Copy riêng AG #2', 'Copy riêng AG #2');
+    setBtnContent(ag2Btn, 'copy', tx('Copy riêng AG #2', 'Copy riêng AG #2'));
     ag2Btn.title = tx(
       `Copy phần prompt dành riêng cho cửa sổ Antigravity độc lập (${v.primaryTitle})`,
       `Copy prompt riêng cho cửa sổ độc lập (${v.primaryTitle})`
     );
   } else {
     const names = agProfiles.map((n) => cockpitNickView(n).primaryTitle).join(', ');
-    ag2Btn.textContent = tx(`Copy riêng ${agProfiles.length} cửa sổ AG phụ`, `Copy riêng (${agProfiles.length} cửa sổ AG)`);
+    setBtnContent(ag2Btn, 'copy', tx(`Copy riêng ${agProfiles.length} cửa sổ AG phụ`, `Copy riêng (${agProfiles.length} cửa sổ AG)`));
     ag2Btn.title = tx(
       `Copy các khối prompt tách riêng cho ${agProfiles.length} cửa sổ Antigravity độc lập: ${names}`,
       `Copy prompt tách riêng cho từng cửa sổ độc lập: ${names}`
@@ -1339,7 +1606,11 @@ function fillDrawer() {
   renderAgents();
 
   const statusBtn = $('#d-status');
-  statusBtn.textContent = t.status === 'done' ? tx('Mở chạy lại', 'Mở lại') : tx('Chốt xong', 'Đánh dấu xong');
+  setBtnContent(
+    statusBtn,
+    t.status === 'done' ? 'refresh' : 'check',
+    t.status === 'done' ? tx('Mở chạy lại', 'Mở lại') : tx('Chốt xong', 'Đánh dấu xong')
+  );
   statusBtn.hidden = !t.id || t.status === 'todo';
 
   $('#d-delete').hidden = !t.id;
@@ -1350,13 +1621,16 @@ function fillDrawer() {
 
   const copyBtn = $('#d-copy');
   if (copyBtn && !copyBtn.classList.contains('copied')) {
-    copyBtn.textContent = 'Copy prompt';
+    setBtnContent(copyBtn, 'copy', 'Copy prompt');
   }
 
   const dispatchBtn = $('#d-dispatch');
   const isNewChat = t.chatMode !== 'existing' && !t.conversationId;
-  dispatchBtn.textContent =
-    S.ag.connected && isNewChat ? tx('Chốt giao việc (Mở chat AG)', 'Giao việc') : tx('Chốt giao việc (Copy)', 'Giao việc (copy)');
+  setBtnContent(
+    dispatchBtn,
+    'bolt',
+    S.ag.connected && isNewChat ? tx('Chốt giao việc (Mở chat AG)', 'Giao việc') : tx('Chốt giao việc (Copy)', 'Giao việc (copy)')
+  );
 
   setupChat();
 }
@@ -1481,7 +1755,7 @@ function renderReadyNicksQuickBar() {
         h('span', { class: 'dot-ready' }),
         h('span', { class: 'rn-email' }, v.primaryTitle),
         v.planTier ? planBadgeEl(v.planTier) : null,
-        assignedCount > 0 ? h('span', { class: 'rn-count' }, `×${assignedCount}`) : h('span', { class: 'muted small' }, '+')
+        assignedCount > 0 ? h('span', { class: 'rn-count' }, `x${assignedCount}`) : iconSvg('plus')
       );
     })
   );
@@ -1491,9 +1765,10 @@ function nickSelect(agent, onPick) {
   const views = S.nicks.map(cockpitNickView);
   const readyList = views.filter((v) => v.isReady);
   const notReadyList = views.filter((v) => !v.isReady);
-  const sel = h('select', {
+    const sel = h('select', {
     class: 'nick-select',
     title: 'Chọn Nick thực thi (Gmail / Hồ sơ) cho Agent này',
+    'aria-label': 'Chọn Nick thực thi (Gmail / Hồ sơ)',
     onchange: (e) => onPick(e.target.value),
   });
 
@@ -1540,6 +1815,7 @@ function modelSelect(agent, nick, onPick) {
   const sel = h('select', {
     class: 'model-select',
     title: 'Chọn Agent / Model thuộc Nick đã chọn',
+    'aria-label': 'Chọn Agent / Model',
     onchange: (e) => onPick(e.target.value),
   });
   const sourceAvail = S.nicks.length ? (nick ? nickAvailableModels(nick) : []) : S.available;
@@ -1610,6 +1886,7 @@ function renderAgents() {
       value: a.name || '',
       placeholder: autoName,
       title: 'Tên định danh Agent trên swarm (để trống sẽ tự đặt)',
+      'aria-label': 'Tên định danh Agent',
       oninput: (e) => {
         a.name = e.target.value;
         setDirty(true);
@@ -1628,13 +1905,23 @@ function renderAgents() {
         ? h('span', { class: 'agent-mini-quota' }, `${nv.availModels.length} model`)
         : null;
 
-    return h(
+    const provAttr = agentProviderAttr(a);
+    const provDot = h('span', {
+      class: 'agent-prov-dot',
+      'data-provider': provAttr,
+      'aria-hidden': 'true',
+    });
+    provDot.style.setProperty('--c', providerCssVar(p));
+
+    const removeTitle = tx('Xoá ô Agent này', 'Xoá Agent');
+    const agentTile = h(
       'div',
       { class: `agent p-${p}` },
-      // 1) Top header: @agent-name + plan/status badge + remove button
+      // 1) Top header: provider dot + @agent-name + plan/status badge + remove button
       h(
         'div',
         { class: 'agent-top' },
+        provDot,
         h('div', { class: 'agent-handle' }, h('span', { class: 'agent-at' }, '@'), nameInput),
         nv && nv.planTier ? planBadgeEl(nv.planTier) : null,
         h(
@@ -1642,7 +1929,8 @@ function renderAgents() {
           {
             type: 'button',
             class: 'icon-btn',
-            title: tx('Xoá ô Agent này', 'Xoá Agent'),
+            title: removeTitle,
+            'aria-label': removeTitle,
             onclick: () => {
               S.current.agents.splice(i, 1);
               setDirty(true);
@@ -1650,7 +1938,7 @@ function renderAgents() {
               syncAg2CopyButton();
             },
           },
-          '×'
+          iconSvg('close')
         )
       ),
       // 2) Nick selector + Gmail & Ready status subline
@@ -1704,7 +1992,8 @@ function renderAgents() {
                       ),
                       onclick: () => copySecondaryAgPrompt(nick.id),
                     },
-                    '⎘ Copy riêng'
+                    iconSvg('copy'),
+                    h('span', {}, 'Copy riêng')
                   )
                 : h('span', { class: 'muted', title: nick.pinReason || '' }, pinModeShort(nick))
             )
@@ -1750,6 +2039,7 @@ function renderAgents() {
       // 4) Auto-expanding mission textarea inside the square tile
       h('textarea', {
         class: 'agent-mission',
+        'aria-label': 'Nhiệm vụ riêng của Agent',
         placeholder: tx(
           'Nhiệm vụ riêng của Agent này (VD: Thiết kế giao diện bảng tài khoản)...',
           'Nhập nhiệm vụ riêng cho Agent này...'
@@ -1761,6 +2051,8 @@ function renderAgents() {
         },
       })
     );
+    agentTile.style.setProperty('--c', providerCssVar(p));
+    return agentTile;
   });
 
   const readyCount = pinnableNicks().length;
@@ -1772,8 +2064,8 @@ function renderAgents() {
       title: tx('Thêm một ô Agent vuông mới vào đội hình', 'Thêm ô Agent mới'),
       onclick: () => addAgentTile(),
     },
-    h('span', { class: 'add-tile-plus' }, '+'),
-    h('span', { class: 'add-tile-title' }, '+ Thêm ô Agent'),
+    h('span', { class: 'add-tile-plus', 'aria-hidden': 'true' }, iconSvg('plus', '', 18)),
+    h('span', { class: 'add-tile-title' }, tx('Thêm ô Agent', 'Thêm ô Agent')),
     h(
       'span',
       { class: 'add-tile-sub' },
@@ -1878,12 +2170,12 @@ async function copyPrompt() {
       fillDrawer();
     }
 
-    btn.textContent = tx('Đã copy xong!', 'Đã copy!');
+    setBtnContent(btn, 'check', tx('Đã copy xong!', 'Đã copy!'));
     btn.classList.add('copied');
     clearTimeout(S.timers.copyBtn);
     S.timers.copyBtn = setTimeout(() => {
       btn.classList.remove('copied');
-      btn.textContent = 'Copy prompt';
+      setBtnContent(btn, 'copy', 'Copy prompt');
     }, 2200);
 
     if (v && !v.ok && Array.isArray(v.errors) && v.errors.length) {
@@ -2046,7 +2338,7 @@ async function deleteCurrent() {
   if (S.confirmDeleteId !== targetId) {
     S.confirmDeleteId = targetId;
     const btn = $('#d-delete');
-    btn.textContent = tx('Chốt xoá?', 'Chắc chắn xoá?');
+    setBtnContent(btn, 'alert', tx('Chốt xoá?', 'Chắc chắn xoá?'));
     btn.classList.add('confirming');
     clearTimeout(S.timers.deleteConfirm);
     S.timers.deleteConfirm = setTimeout(() => {
@@ -2187,7 +2479,7 @@ function renderCockpitReadyBanner(views) {
         { class: 'ck-ready-strip-label' },
         readyViews.length
           ? tx('Nick sẵn sàng:', 'Tài khoản sẵn sàng:')
-          : tx('Chưa có nick sẵn sàng — bấm ▷ trên thẻ bên dưới để đăng nhập.', 'Chưa có tài khoản sẵn sàng.')
+          : tx('Chưa có nick sẵn sàng — bấm nút Mở trên thẻ bên dưới để đăng nhập.', 'Chưa có tài khoản sẵn sàng.')
       ),
       ...readyViews.map((v) =>
         v.isReady
@@ -2329,9 +2621,9 @@ function renderCockpitCard(v) {
   // Card body (3 cases per spec)
   let bodyContent = null;
   if (v.readyState === 'needs_verification') {
-    const verifyBtn = h('button', { type: 'button', class: 'btn primary small' }, 'Xác minh web');
+    const verifyBtn = h('button', { type: 'button', class: 'btn primary small' }, iconSvg('alert'), h('span', { class: 'btn-label' }, 'Xác minh web'));
     verifyBtn.addEventListener('click', () => handleVerifyNickWeb(n, verifyBtn));
-    const copyLinkBtn = h('button', { type: 'button', class: 'btn small' }, 'Sao chép liên kết xác minh');
+    const copyLinkBtn = h('button', { type: 'button', class: 'btn small' }, iconSvg('copy'), h('span', { class: 'btn-label' }, 'Sao chép liên kết xác minh'));
     copyLinkBtn.addEventListener('click', async () => {
       try {
         await writeClipboardReliable(v.verifyUrl || DEFAULT_VERIFY_URL);
@@ -2365,7 +2657,7 @@ function renderCockpitCard(v) {
         : h(
             'div',
             { class: 'muted small' },
-            n.pinReason || tx('Bấm nút ▷ ở góc dưới để đăng nhập và kích hoạt.', 'Bấm ▷ bên dưới để đăng nhập.')
+            n.pinReason || tx('Bấm nút Mở ở góc dưới thẻ để đăng nhập và kích hoạt.', 'Bấm nút Mở bên dưới để đăng nhập.')
           )
     );
   }
@@ -2377,36 +2669,42 @@ function renderCockpitCard(v) {
     ? `Lần làm mới: ${fmtDateTimeCockpit(v.lastRefreshedAt)}`
     : tx('Chưa có mốc làm mới', 'Chưa cập nhật');
 
+  const openActLabel = n.loggedIn ? tx('Mở / Kích hoạt hồ sơ này', 'Mở hoặc kích hoạt') : tx('Đăng nhập hồ sơ này', 'Đăng nhập');
   const openActBtn = h(
     'button',
     {
       type: 'button',
-      class: 'ck-act-btn',
-      title: n.loggedIn ? tx('Mở / Kích hoạt hồ sơ này', 'Mở hoặc kích hoạt') : tx('Đăng nhập hồ sơ này', 'Đăng nhập'),
+      class: 'ck-act-btn ck-icon-btn',
+      title: openActLabel,
+      'aria-label': openActLabel,
     },
-    '▷'
+    iconSvg('play')
   );
   openActBtn.addEventListener('click', () => handleLoginNick(n, openActBtn));
 
+  const refreshActLabel = tx('Làm mới hạn mức tài khoản', 'Làm mới hạn mức');
   const refreshActBtn = h(
     'button',
     {
       type: 'button',
-      class: 'ck-act-btn',
-      title: tx('Làm mới hạn mức tài khoản', 'Làm mới hạn mức'),
+      class: 'ck-act-btn ck-icon-btn',
+      title: refreshActLabel,
+      'aria-label': refreshActLabel,
     },
-    '↻'
+    iconSvg('refresh')
   );
   refreshActBtn.addEventListener('click', () => handleRefreshSingleNick(n, refreshActBtn));
 
+  const copyActLabel = tx('Sao chép Gmail / thông tin tài khoản', 'Sao chép thông tin tài khoản');
   const copyActBtn = h(
     'button',
     {
       type: 'button',
-      class: 'ck-act-btn',
-      title: tx('Sao chép Gmail / thông tin tài khoản', 'Sao chép thông tin tài khoản'),
+      class: 'ck-act-btn ck-icon-btn',
+      title: copyActLabel,
+      'aria-label': copyActLabel,
     },
-    '⎘'
+    iconSvg('copy')
   );
   copyActBtn.addEventListener('click', async () => {
     try {
@@ -2417,27 +2715,81 @@ function renderCockpitCard(v) {
     }
   });
 
+  let verifyOrExtBtn = null;
+  if (v.readyState === 'needs_verification') {
+    const verifyLabel = tx('Mở trang xác minh tài khoản trên trình duyệt', 'Xác minh tài khoản trên web');
+    verifyOrExtBtn = h(
+      'button',
+      {
+        type: 'button',
+        class: 'ck-act-btn ck-icon-btn warn',
+        title: verifyLabel,
+        'aria-label': verifyLabel,
+      },
+      iconSvg('alert')
+    );
+    verifyOrExtBtn.addEventListener('click', () => handleVerifyNickWeb(n, verifyOrExtBtn));
+  } else if (typeof api.openCockpit === 'function') {
+    const extLabel = tx('Mở trong Cockpit Tools', 'Mở Cockpit Tools');
+    verifyOrExtBtn = h(
+      'button',
+      {
+        type: 'button',
+        class: 'ck-act-btn ck-icon-btn',
+        title: extLabel,
+        'aria-label': extLabel,
+      },
+      iconSvg('external')
+    );
+    verifyOrExtBtn.addEventListener('click', async () => {
+      verifyOrExtBtn.disabled = true;
+      try {
+        const r = await api.openCockpit();
+        toast((r && r.hint) || tx('Đã mở Cockpit Tools.', 'Đã mở Cockpit Tools.'));
+      } catch (e) {
+        toast(e.message || 'Không mở được Cockpit Tools');
+      } finally {
+        verifyOrExtBtn.disabled = false;
+      }
+    });
+  }
+
   let deleteActBtn = null;
   if (!n.builtIn) {
     const confirming = S.confirmDeleteNickId === n.id;
+    const delLabel = tx('Xoá hồ sơ nick này', 'Xoá hồ sơ');
     deleteActBtn = h(
       'button',
       {
         type: 'button',
-        class: `ck-act-btn danger ${confirming ? 'confirming' : ''}`,
-        title: tx('Xoá hồ sơ nick này', 'Xoá hồ sơ'),
+        class: `ck-act-btn ck-icon-btn danger ${confirming ? 'confirming' : ''}`.trim(),
+        title: delLabel,
+        'aria-label': delLabel,
       },
-      confirming ? 'Xoá?' : '×'
+      confirming ? [iconSvg('trash'), h('span', { class: 'btn-label' }, 'Xoá?')] : iconSvg('trash')
     );
     deleteActBtn.addEventListener('click', () => handleDeleteNick(n, deleteActBtn));
   }
 
-  return h(
+  const providerColor = providerCssVar(v.platformKey);
+  const avatarEl = h(
+    'div',
+    {
+      class: 'ck-avatar',
+      'data-provider': v.platformKey,
+      'aria-hidden': 'true',
+    },
+    nickMonogram(v)
+  );
+  avatarEl.style.setProperty('--c', providerColor);
+
+  const cardEl = h(
     'article',
     { class: `ck-card p-${colorKey} ${currentClass} ${readyClass} ${offlineClass}`.trim() },
     h(
       'div',
       { class: 'ck-card-head' },
+      avatarEl,
       h(
         'div',
         { class: 'ck-ident' },
@@ -2459,7 +2811,8 @@ function renderCockpitCard(v) {
               class: 'ck-assign-btn',
               onclick: () => openTaskWithNick(n.id),
             },
-            'Giao việc bằng nick này'
+            iconSvg('bolt'),
+            h('span', {}, 'Giao việc bằng nick này')
           )
         : v.needsIsolatedInit
         ? h(
@@ -2469,7 +2822,8 @@ function renderCockpitCard(v) {
               class: 'ck-assign-btn init-win',
               onclick: (e) => handleLoginNick(n, e.currentTarget),
             },
-            'Mở & Ghim cửa sổ riêng'
+            iconSvg('external'),
+            h('span', {}, 'Mở & Ghim cửa sổ riêng')
           )
         : null
     ),
@@ -2478,9 +2832,11 @@ function renderCockpitCard(v) {
       'div',
       { class: 'ck-card-foot' },
       h('span', { class: 'ck-foot-time', title: timeText }, timeText),
-      h('div', { class: 'ck-foot-actions' }, openActBtn, refreshActBtn, copyActBtn, deleteActBtn)
+      h('div', { class: 'ck-foot-actions' }, openActBtn, refreshActBtn, copyActBtn, verifyOrExtBtn, deleteActBtn)
     )
   );
+  cardEl.style.setProperty('--c', providerColor);
+  return cardEl;
 }
 
 function renderCockpitOverview() {
@@ -3081,14 +3437,14 @@ function renderDualAccountsSection() {
 async function handleDeleteNick(n, btn) {
   if (S.confirmDeleteNickId !== n.id) {
     S.confirmDeleteNickId = n.id;
-    btn.textContent = 'Xoá?';
+    setBtnContent(btn, 'trash', 'Xoá?');
     btn.classList.add('confirming');
     clearTimeout(S.timers.deleteNickConfirm);
     S.timers.deleteNickConfirm = setTimeout(() => {
       if (S.confirmDeleteNickId === n.id) {
         S.confirmDeleteNickId = null;
         if (btn.isConnected) {
-          btn.textContent = '×';
+          btn.replaceChildren(iconSvg('trash'));
           btn.classList.remove('confirming');
         }
       }
@@ -3279,7 +3635,7 @@ function initNickForm() {
     btn.disabled = true;
     try {
       await api.loginChatGPT();
-      toast(tx('Đã mở trình duyệt đăng nhập ChatGPT. Xong bấm "↻ Làm mới" ở thanh trên.', 'Đã mở đăng nhập ChatGPT vào pool agy-byom.'));
+      toast(tx('Đã mở trình duyệt đăng nhập ChatGPT. Xong bấm "Làm mới" ở thanh trên.', 'Đã mở đăng nhập ChatGPT vào pool agy-byom.'));
       setTimeout(refreshStatus, 5000);
     } catch (e) {
       toast(e.message || 'Không mở được đăng nhập ChatGPT');
@@ -3642,6 +3998,13 @@ function initThemePicker() {
       else if (S.office && S.office.running && $('#drawer-backdrop').hidden) placeOffice();
     }
   };
+  closeThemePop = () => {
+    if (!pop.hidden) {
+      setPop(false);
+      const themeBtn = $('#btn-theme');
+      if (isElementVisible(themeBtn)) themeBtn.focus({ preventScroll: true });
+    }
+  };
   $('#btn-theme').addEventListener('click', (e) => {
     e.stopPropagation();
     setPop(pop.hidden);
@@ -3722,9 +4085,40 @@ async function init() {
     }
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !$('#drawer-backdrop').hidden) {
-      if (!confirmDiscardIfDirty()) return;
-      closeDrawer();
+    const themePop = $('#theme-pop');
+    const drawer = $('#drawer');
+    if (e.key === 'Escape') {
+      if (themePop && !themePop.hidden) {
+        e.preventDefault();
+        if (typeof closeThemePop === 'function') closeThemePop();
+        else themePop.hidden = true;
+        return;
+      }
+      if (drawer && !drawer.hidden) {
+        e.preventDefault();
+        if (!confirmDiscardIfDirty()) return;
+        closeDrawer();
+      }
+      return;
+    }
+    if (e.key === 'Tab' && drawer && !drawer.hidden) {
+      const focusables = getDrawerFocusableElements(drawer);
+      if (!focusables.length) {
+        e.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (e.shiftKey) {
+        if (active === first || !drawer.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !drawer.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
     }
   });
 
