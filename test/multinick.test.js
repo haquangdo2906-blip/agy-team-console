@@ -269,3 +269,56 @@ test('resolveNickCatalog marks duplicate byom-api route IDs unpinnable and promp
   assert.strictEqual(sanitized.pool.leakedSecret, undefined);
 });
 
+test('round 2 guards: effort variants, gpt-prefixed API route isolation, mixed launchMechanism, office floor guard', async () => {
+  const payload = {
+    capturedAt: new Date().toISOString(),
+    models: [
+      { id: 'byom/gpt-custom-api-high', displayName: 'Custom GPT API (High)', quotaRemaining: null },
+      { id: 'byom/gpt-6.2-sol-medium', displayName: 'GPT-6.2-Sol (Medium)', quotaRemaining: null },
+    ],
+  };
+  const saved = [
+    { id: 'gpt-custom', label: 'Custom GPT Key', provider: 'chatgpt', authMode: 'byom-api', modelIds: ['byom/gpt-custom-api'] },
+  ];
+  const cat = await status.resolveNickCatalog(saved, payload);
+  const apiNick = cat.find((n) => n.id === 'gpt-custom');
+  assert.ok(apiNick && apiNick.canPin, 'byom-api matches -high effort variant');
+  assert.ok(apiNick.availableModels.some((m) => m.id === 'byom/gpt-custom-api-high'));
+
+  // Any discovered byom-chatgpt pool nick must NOT claim byom/gpt-custom-api-high
+  for (const poolNick of cat.filter((n) => n.authMode === 'byom-chatgpt')) {
+    assert.ok(!poolNick.models.some((m) => m.id === 'byom/gpt-custom-api-high'));
+  }
+
+  // Mixed execution mechanisms in prompt manifest + read-only pre-flight (no chatgpt use mutation)
+  const mixedCatalog = [
+    { id: 'ag-default', label: 'AG Main', provider: 'antigravity', authMode: 'ag-default', loggedIn: true, canPin: true, availableModels: [{ id: 'gemini-4-carbon-high' }] },
+    { id: 'cx-b', label: 'Codex B', provider: 'codex', authMode: 'codex-home', profileDir: path.join(os.tmpdir(), 'cx-b'), loggedIn: true, canPin: true, availableModels: [{ id: 'gpt-6.2-sol-high' }] },
+    { id: 'adc-c', label: 'ADC C', provider: 'antigravity', authMode: 'ag-adc', profileDir: path.join(os.tmpdir(), 'adc-c'), gcpProject: 'proj-c', loggedIn: true, canPin: true, availableModels: [{ id: 'gemini-4-neon-high' }] },
+    { id: 'gpt-p', label: 'GPT Pool', provider: 'chatgpt', authMode: 'byom-chatgpt', byomAccountId: 'acc-p', loggedIn: true, canPin: true, availableModels: [{ id: 'byom/gpt-6.2-sol-medium' }] },
+  ];
+  const mixedTask = store.normalizeTask({
+    title: 'Mixed runtimes',
+    project: PROJ_DIR,
+    agents: [
+      { name: 'a1', nickId: 'ag-default', model: 'gemini-4-carbon-high', mission: 'm1' },
+      { name: 'a2', nickId: 'cx-b', model: 'gpt-6.2-sol-high', mission: 'm2' },
+      { name: 'a3', nickId: 'adc-c', model: 'gemini-4-neon-high', mission: 'm3' },
+      { name: 'a4', nickId: 'gpt-p', model: 'byom/gpt-6.2-sol-medium', mission: 'm4' },
+    ],
+  });
+  const pText = prompt.buildTaskPrompt(mixedTask, 'models.json', mixedCatalog);
+  assert.match(pText, /"launchMechanism":\s*"swarm_worker"/);
+  assert.match(pText, /"launchMechanism":\s*"codex_cli_isolated"/);
+  assert.match(pText, /"launchMechanism":\s*"agy_adc_isolated"/);
+  assert.doesNotMatch(pText, /chatgpt use --account/);
+
+  // Office auto-login floor guard returns false when not started by app
+  assert.strictEqual(office.canAutoLoginFloor(PROJ_DIR), false);
+
+  // Safe nick path rejects escaping outside root
+  const nicksRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nicks-root-'));
+  assert.throws(() => store.verifySafeNickPath(nicksRoot, path.join(nicksRoot, '..', 'outside-dir')));
+});
+
+
