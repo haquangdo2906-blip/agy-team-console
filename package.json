@@ -1,0 +1,18 @@
+{
+  "name": "agy-team-console",
+  "version": "0.2.0",
+  "license": "MIT",
+  "description": "Desktop console to configure multi-model Antigravity /swarm teams, check account status, and watch agent conversations.",
+  "main": "src/main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "selftest": "electron . --selftest",
+    "test": "node --test \"test/*.test.js\"",
+    "package": "electron-packager . \"AGY Team Console\" --platform=win32 --arch=x64 --out=dist --overwrite --asar --ignore=^/dist --ignore=^/test"
+  },
+  "devDependencies": {
+    "electron": "45.6.1",
+    "@electron/packager": "*"
+  }
+}

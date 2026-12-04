@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:;" />
+  <title>AGY Team Console</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="mark">AG</span> Team</div>
+    <nav class="tabs">
+      <button class="tab-btn" data-view="board">Việc</button>
+      <button class="tab-btn" data-view="office">Văn phòng</button>
+      <button class="tab-btn" data-view="accounts">Tài khoản</button>
+    </nav>
+    <div class="top-right">
+      <span id="conn" class="conn">…</span>
+      <div class="theme-wrap">
+        <button id="btn-theme" class="btn ghost" title="Màu sắc">🎨 Màu</button>
+        <div id="theme-pop" class="theme-pop" hidden>
+          <div class="label">Nền</div>
+          <div id="theme-modes" class="modes"></div>
+          <div class="label">Màu nhấn</div>
+          <div id="theme-accents" class="swatches"></div>
+        </div>
+      </div>
+      <button id="btn-new" class="btn primary">+ Việc mới</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <main>
+      <section id="view-board" class="view">
+        <div class="board">
+          <div class="col" data-status="todo"><div class="col-head">Chờ giao <span class="count"></span></div><div class="col-body"></div></div>
+          <div class="col" data-status="running"><div class="col-head">Đang chạy <span class="count"></span></div><div class="col-body"></div></div>
+          <div class="col" data-status="done"><div class="col-head">Xong <span class="count"></span></div><div class="col-body"></div></div>
+        </div>
+      </section>
+
+      <section id="view-office" class="view">
+        <div class="office-bar">
+          <span id="office-state" class="conn">…</span>
+          <span id="office-floor" class="mono small muted grow"></span>
+          <button id="office-floor-btn" class="btn small ghost">Đổi floor</button>
+          <button id="office-reload" class="btn small ghost">Tải lại</button>
+          <button id="office-pw" class="btn small ghost">Copy mật khẩu</button>
+          <button id="office-ext" class="btn small ghost">Mở trong trình duyệt</button>
+          <button id="office-toggle" class="btn small primary">Bật văn phòng</button>
+        </div>
+        <div id="office-host" class="office-host">
+          <div id="office-empty" class="office-empty">
+            <h1>Agent Office đang tắt</h1>
+            <p class="muted">Bấm "Bật văn phòng". Agent ở đây là worker của Agent Office (Codex CLI…), chạy riêng, không phải agent swarm của Antigravity.</p>
+            <pre id="office-log" class="mono small office-log"></pre>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-accounts" class="view">
+        <div class="acct-head">
+          <div>
+            <h1>Tài khoản</h1>
+            <p class="muted">Đăng nhập ở đây; model nào còn lượt sẽ hiện trong phần giao việc.</p>
+          </div>
+          <div class="row">
+            <span id="models-time" class="muted small"></span>
+            <button id="btn-refresh-models" class="btn">Cập nhật lượt dùng</button>
+          </div>
+        </div>
+        <div id="acct-grid" class="acct-grid"></div>
+      </section>
+    </main>
+
+    <aside id="drawer" class="drawer" hidden>
+      <div class="drawer-head">
+        <input id="d-title" class="title-input" placeholder="Tên việc" />
+        <button id="d-close" class="icon-btn" title="Đóng">×</button>
+      </div>
+      <div class="drawer-body">
+        <label class="field">App / project
+          <div class="row">
+            <input id="d-project" class="mono grow" placeholder="C:\path\to\project" />
+            <button id="d-pick" class="btn small">Chọn</button>
+          </div>
+        </label>
+        <label class="field">Mục tiêu
+          <textarea id="d-goal" rows="2" placeholder="Một câu mô tả kết quả cần có"></textarea>
+        </label>
+
+        <div class="section-head">
+          <span>Agent</span>
+          <span id="d-avail" class="muted small"></span>
+        </div>
+        <div id="d-agents"></div>
+        <button id="d-add-agent" class="btn ghost small">+ Thêm agent</button>
+
+        <label class="check"><input type="checkbox" id="d-codex" /> Codex review sau khi ghép</label>
+
+        <div id="d-errors"></div>
+
+        <div id="d-chat-wrap" hidden>
+          <div class="section-head"><span>Hội thoại</span><span id="d-run" class="muted small"></span></div>
+          <div id="d-chat" class="chat"></div>
+        </div>
+        <div id="d-link-wrap" class="field" hidden>
+          <span>Gắn phiên swarm đang chạy</span>
+          <select id="d-link"></select>
+        </div>
+      </div>
+      <div class="drawer-foot">
+        <button id="d-delete" class="btn ghost danger small">Xoá</button>
+        <div class="row">
+          <button id="d-status" class="btn small"></button>
+          <button id="d-copy" class="btn">Copy prompt</button>
+          <button id="d-dispatch" class="btn primary">Giao việc</button>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>
