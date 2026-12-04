@@ -7,6 +7,7 @@ const { fileURLToPath } = require('node:url');
 const { app, BrowserWindow, WebContentsView, ipcMain, dialog, clipboard, shell } = require('electron');
 
 const SELFTEST = process.argv.includes('--selftest');
+const DEV_MODE = process.argv.includes('--dev') && !SELFTEST;
 if (SELFTEST && !process.env.AGY_SELFTEST_REAL_ACCOUNTS) {
   process.env.AGY_SELFTEST_DEMO_ACCOUNTS = '1';
 }
@@ -19,10 +20,27 @@ const ag = require('./lib/antigravity');
 const accounts = require('./lib/accounts');
 const office = require('./lib/office');
 const officePreload = require('./office-preload');
+const { createOverlayController } = require('./lib/overlay');
 
 let mainWin = null;
 let officeView = null;
 let autoLoginInFlight = false;
+const devWatchers = [];
+const liveOverlay = createOverlayController({
+  getWatchDirs: () => {
+    const dirs = store
+      .loadTasks()
+      .map((t) => (t && typeof t.project === 'string' ? t.project : ''))
+      .filter(Boolean);
+    if (DEV_MODE) dirs.push(path.join(__dirname));
+    return dirs;
+  },
+  onStateChange: (st) => {
+    if (mainWin && !mainWin.isDestroyed() && mainWin.webContents && !mainWin.webContents.isDestroyed()) {
+      mainWin.webContents.send('overlay:changed', st);
+    }
+  },
+});
 const activePoolLocks = new Map();
 let poolMutexChain = Promise.resolve();
 
@@ -839,6 +857,48 @@ function registerIpc() {
     saveSettings({ officeFloor: r.filePaths[0] });
     return r.filePaths[0];
   });
+
+  handleIpc('overlay:status', () => liveOverlay.status());
+  handleIpc('overlay:toggle', (_e, forceEnable) => {
+    const st = liveOverlay.toggle(typeof forceEnable === 'boolean' ? forceEnable : undefined);
+    saveSettings({ liveOverlayEnabled: st.enabled });
+    return st;
+  });
+}
+
+function startDevLiveReload() {
+  if (!DEV_MODE) return;
+  const targets = [path.join(__dirname, 'renderer'), path.join(__dirname, 'overlay')];
+  let debounce = null;
+  for (const dir of targets) {
+    if (!fs.existsSync(dir)) continue;
+    try {
+      const w = fs.watch(dir, { recursive: true }, (_evt, filename) => {
+        if (!filename || String(filename).endsWith('.tmp')) return;
+        clearTimeout(debounce);
+        debounce = setTimeout(() => {
+          if (mainWin && !mainWin.isDestroyed()) {
+            mainWin.webContents.reloadIgnoringCache();
+          }
+          liveOverlay.reload();
+        }, 160);
+      });
+      devWatchers.push(w);
+    } catch {
+      // ignore if recursive watch unsupported
+    }
+  }
+}
+
+function stopDevLiveReload() {
+  while (devWatchers.length) {
+    const w = devWatchers.pop();
+    try {
+      w.close();
+    } catch {
+      // ignore
+    }
+  }
 }
 
 function createWindow() {
@@ -1050,17 +1110,28 @@ if (app && typeof app.whenReady === 'function') {
     }
     registerIpc();
     const win = createWindow();
-    if (SELFTEST) runSelftest(win);
+    if (SELFTEST) {
+      runSelftest(win);
+    } else {
+      startDevLiveReload();
+      if (loadSettings().liveOverlayEnabled) {
+        liveOverlay.start();
+      }
+    }
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });
   });
 
   app.on('before-quit', () => {
+    stopDevLiveReload();
+    liveOverlay.stop();
     office.stop();
   });
 
   app.on('window-all-closed', () => {
+    stopDevLiveReload();
+    liveOverlay.stop();
     office.stop();
     if (process.platform !== 'darwin') app.quit();
   });

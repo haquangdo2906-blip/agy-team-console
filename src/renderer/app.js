@@ -40,6 +40,7 @@ const S = {
   acctSort: 'quota',
   drawerSize: { width: 840, height: 680, preset: 'medium' },
   tileScale: 240,
+  overlay: { enabled: false, visible: false },
   lastSeq: 0,
   chatPollToken: 0,
   timers: {},
@@ -800,6 +801,7 @@ function applyLangUI() {
   }
 
   updateConnLabel();
+  syncOverlayBtn();
   setNickFormMode(S.nickMode);
   renderBoard();
   if (S.view === 'accounts') renderAccounts();
@@ -814,6 +816,39 @@ function updateConnLabel() {
     ? tx('AG đã nối dây', 'Antigravity đã kết nối')
     : tx('AG chế độ copy', 'Antigravity: chế độ copy');
   el.classList.toggle('ok', Boolean(S.ag.connected));
+}
+
+function syncOverlayBtn() {
+  const btn = $('#btn-overlay');
+  if (!btn) return;
+  const on = Boolean(S.overlay && S.overlay.enabled);
+  const paused = Boolean(on && S.overlay && S.overlay.visible === false);
+  btn.classList.toggle('overlay-on', on && !paused);
+  btn.textContent = !on
+    ? tx('Con trỏ Live: Tắt', 'Con trỏ Live: Tắt')
+    : paused
+    ? tx('Con trỏ Live: Ẩn', 'Con trỏ Live: Tạm ẩn')
+    : tx('Con trỏ Live: Bật', 'Con trỏ Live: Bật');
+}
+
+async function toggleLiveOverlay() {
+  if (typeof api.overlayToggle !== 'function') return;
+  const btn = $('#btn-overlay');
+  if (btn) btn.disabled = true;
+  try {
+    const st = await api.overlayToggle();
+    S.overlay = st || { enabled: false, visible: false };
+    syncOverlayBtn();
+    toast(
+      S.overlay.enabled
+        ? tx('Đã bật Con trỏ Agent xuyên thấu màn hình (Ctrl+Shift+O để ẩn/hiện)!', 'Đã bật lớp phủ con trỏ Agent trực tiếp (Ctrl+Shift+O để ẩn/hiện).')
+        : tx('Đã tắt Con trỏ Agent xuyên thấu màn hình.', 'Đã tắt lớp phủ con trỏ Agent.')
+    );
+  } catch (e) {
+    toast(e.message || 'Không bật được Con trỏ Live');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 /* ---------- presets & nick catalog ---------- */
@@ -3643,6 +3678,21 @@ async function init() {
   $('#d-delete').addEventListener('click', deleteCurrent);
 
   $('#btn-refresh-models').addEventListener('click', refreshModels);
+  if ($('#btn-overlay')) {
+    $('#btn-overlay').addEventListener('click', toggleLiveOverlay);
+  }
+  if (typeof api.onOverlayChanged === 'function') {
+    api.onOverlayChanged((st) => {
+      S.overlay = st || { enabled: false, visible: false };
+      syncOverlayBtn();
+    });
+  }
+  if (typeof api.overlayStatus === 'function') {
+    api.overlayStatus().then((st) => {
+      S.overlay = st || { enabled: false, visible: false };
+      syncOverlayBtn();
+    }).catch(() => {});
+  }
   $('#office-toggle').addEventListener('click', toggleOffice);
   $('#office-mouse-btn').addEventListener('click', toggleOfficeMouseMode);
   $('#office-reload').addEventListener('click', () => api.officeReload());

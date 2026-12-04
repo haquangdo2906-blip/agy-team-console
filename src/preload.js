@@ -53,4 +53,11 @@ contextBridge.exposeInMainWorld('api', {
   officeOpenExternal: invoke('office:openExternal'),
   officeCopyPassword: invoke('office:copyPassword'),
   officeChooseFloor: invoke('office:chooseFloor'),
+  overlayStatus: invoke('overlay:status'),
+  overlayToggle: invoke('overlay:toggle'),
+  onOverlayChanged: (cb) => {
+    const handler = (_e, st) => cb(st);
+    ipcRenderer.on('overlay:changed', handler);
+    return () => ipcRenderer.removeListener('overlay:changed', handler);
+  },
 });

@@ -1,12 +1,12 @@
-# AGY Team Console (v0.4.0)
+# AGY Team Console (v0.5.0)
 
-Bảng chia việc đa nick & đa model (**GPT · Gemini · Claude · Codex**) dành cho **Google Antigravity** `/swarm`: giao diện Việt hoá phong cách GenZ gọn gàng (ít icon/emote), bảng việc chia ô đều nhau phóng to khi bấm, hỗ trợ đăng nhập & chạy song song **2 tài khoản Antigravity (Gemini)** hoặc **2 tài khoản Codex**, trỏ thẳng thư mục `conversations` của Antigravity để chọn chat sẵn có hoặc tạo chat mới, và nhúng **Agent Office 3D** kèm bộ chống quay/trượt chuột.
+Bảng chia việc đa nick & đa model (**GPT · Gemini · Claude · Codex**) dành cho **Google Antigravity** `/swarm`: trang **Tổng quan tài khoản kiểu Cockpit Tools** (ghi rõ Gmail, gói `ULTRA`/`PRO`/`PLUS`/`FREE`, các nick **Sẵn sàng** và lưới hạn mức 2x2), chọn Agent theo Nick trong **lưới ô vuông tự giãn nở** theo bảng **Việc mới kéo giãn**, lớp phủ **Con trỏ Agent Live xuyên thấu màn hình**, trỏ thẳng thư mục `conversations` của Antigravity và nhúng **Agent Office 3D** chống quay/trượt chuột.
 
 > App chỉ đóng vai trò **hiển thị, chọn nick & model, chia việc và theo dõi**. Toàn bộ thực thi và phản hồi cuối cùng luôn diễn ra trong khung chat của **Antigravity**.
 
 ---
 
-## Tải ứng dụng (Windows x64 · v0.4.0)
+## Tải ứng dụng (Windows x64 · v0.5.0)
 
 - **Trang tải riêng (dành cho người có link):** <https://haquangdo2906-blip.github.io/agy-team-console/>
 - **Link tải trực tiếp bản đóng gói (`.zip`):** [**Tải AGY-Team-Console-win32-x64.zip**](https://github.com/haquangdo2906-blip/agy-team-console/releases/latest/download/AGY-Team-Console-win32-x64.zip)
@@ -17,15 +17,14 @@ Bảng chia việc đa nick & đa model (**GPT · Gemini · Claude · Codex**) d
 
 ---
 
-## Điểm mới ở bản v0.4.0
+## Điểm mới ở bản v0.5.0
 
 | Hạng mục | Chi tiết |
 |---|---|
-| **Việt hoá phong cách GenZ** | Giao diện tiếng Việt phong cách GenZ gãy gọn, hạn chế tối đa icon/emote rườm rà; có nút chuyển nhanh `Vibe: GenZ` / `Vibe: Chuẩn` ngay trên thanh đầu trang. |
-| **Bảng Việc ngăn vách & Ô đều nhau** | Ngăn tách rõ 3 cột (*Hàng đợi · Đang cày · Đã chốt*) bằng đường kẻ rõ nét; tất cả các ô có kích thước bằng nhau, mặc định thu gọn và **chỉ phóng to hiện chi tiết khi bấm vào ô**. |
-| **Song song 2 Acc Antigravity (Gemini) / 2 Acc Codex** | Trang **Tài khoản** dựng sẵn cặp đôi 2 slot độc lập cho cả **Antigravity (Gemini)** (*Acc #1 chính + Acc #2 qua Cửa sổ AG riêng `--user-data-dir`, API Key Gemini #2 hoặc Google ADC*) và **Codex** (*Acc #1 `~/.codex` + Acc #2 cô lập `CODEX_HOME`*), cho phép đăng nhập và chạy song song 2 nick cùng lúc. |
-| **Trỏ thẳng folder `conversations` của AG** | Đường dẫn mặc định dẫn thẳng tới `~/.gemini/antigravity/conversations`, cho phép **chọn cuộc hội thoại hiện có trong Antigravity** (kèm xem trước nội dung chat) hoặc **tạo chat mới**. |
-| **Sửa nút Copy Prompt & Chuột 3D** | Nút **Copy prompt** tự động điền giá trị mặc định hợp lệ, khôi phục liên kết nick cho các việc cũ và luôn copy tin cậy vào clipboard; tích hợp `office-preload.js` khóa dứt điểm lỗi chuột bị quay vòng hoặc trượt trong **Agent Office 3D**. |
+| **Tổng quan tài khoản kiểu Cockpit Tools** | Hiển thị rõ tên **Gmail / email**, gói `ULTRA` / `PRO` / `PLUS` / `FREE`, huy hiệu **Hiện tại** · **Sẵn sàng** · **Cần xác minh web**, thanh lọc nền tảng/tìm kiếm/sắp xếp theo tổng hạn mức và lưới hạn mức 2x2 (`Gemini · 5h`, `Gemini · Weekly`, `Claude · 5h`, `Claude · Weekly`). |
+| **Chọn Agent theo Nick & Ô vuông kéo giãn** | Bảng **Việc mới** có tay nắm kéo giãn tự do ngang/dọc; các ô chọn Agent thiết kế **hình vuông** (`aspect-ratio: 1/1`) tự động giãn nở và sắp cột theo kích thước bảng Việc mới, cho phép chọn nhanh Agent trực tiếp từ các Nick đang **Sẵn sàng**. |
+| **Con trỏ Agent Live & Live Reload (`--dev`)** | Nút **Con trỏ Live** trên thanh đầu trang (`Ctrl+Shift+O` ẩn/hiện) bật lớp phủ con trỏ đa sắc xuyên thấu màn hình báo thời gian thực từng agent đang sửa file nào; hỗ trợ `npm.cmd run dev` tự reload giao diện khi sửa mã. |
+| **Bảng Việc ngăn vách & Folder `conversations`** | Ngăn tách rõ 3 cột bằng đường kẻ, các ô bằng nhau chỉ phóng to khi bấm; trỏ thẳng `~/.gemini/antigravity/conversations` để chọn chat hiện có hoặc tạo chat mới, kèm nút **Copy prompt** tin cậy và chống quay/trượt chuột 3D. |
 
 ## Chạy từ mã nguồn & Kiểm thử
 
