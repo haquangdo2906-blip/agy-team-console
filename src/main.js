@@ -693,18 +693,21 @@ async function autoSwitchCockpitNickForTask(normalized, nicks, forceDirectSwitch
   }
   if (agNicksInTask.length === 0) return { switched: false, nicks };
 
-  // Auto-switch when user chose a single Cockpit Antigravity account that is not yet active (and not forced into secondary isolated window),
-  // OR when nick has `canSwitchAndPin && !nick.loggedIn`.
+  // Auto-switch ONLY when the task uses a single non-current Cockpit Antigravity account
+  // (never clobber active account if 2 different Antigravity accounts are paired in one task).
   const hasCurrentAgInTask = agNicksInTask.some((n) => Boolean(n.isCurrent));
-  const candidate = agNicksInTask.find((n) => {
-    if (!n.cockpitAccountId || n.isCurrent) return false;
-    if (n.canSwitchAndPin && !n.loggedIn) return true;
-    if (forceDirectSwitch === false) return false;
-    if ((n.cockpitReady === true || n.canSwitchAndPin) && !hasCurrentAgInTask && agNicksInTask.length === 1) {
-      return n.authMode !== 'ag-profile' || Boolean(n.builtIn) || /^ag-ck-/i.test(String(n.id || '')) || forceDirectSwitch === true;
-    }
-    return false;
-  });
+  const candidate =
+    agNicksInTask.length === 1 && !hasCurrentAgInTask
+      ? agNicksInTask.find((n) => {
+          if (!n.cockpitAccountId || n.isCurrent) return false;
+          if (forceDirectSwitch === false) return false;
+          if (n.canSwitchAndPin && !n.loggedIn) return true;
+          if (n.cockpitReady === true || n.canSwitchAndPin) {
+            return n.authMode !== 'ag-profile' || Boolean(n.builtIn) || /^ag-ck-/i.test(String(n.id || '')) || forceDirectSwitch === true;
+          }
+          return false;
+        })
+      : null;
 
   if (!candidate) return { switched: false, nicks };
 
@@ -715,9 +718,21 @@ async function autoSwitchCockpitNickForTask(normalized, nicks, forceDirectSwitch
   }
   const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
   const refreshedNicks = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : nicks;
+  const remappedTarget = Array.isArray(refreshedNicks)
+    ? refreshedNicks.find((rn) => rn && rn.cockpitAccountId === candidate.cockpitAccountId) ||
+      refreshedNicks.find((rn) => rn && rn.id === 'ag-default' && rn.isCurrent)
+    : null;
+  if (remappedTarget && remappedTarget.id && remappedTarget.id !== candidate.id) {
+    for (const agent of normalized.agents) {
+      if (agent && agent.nickId === candidate.id) {
+        agent.nickId = remappedTarget.id;
+      }
+    }
+  }
   return {
     switched: true,
     switchedTo: candidate.email || candidate.label || candidate.id,
+    remappedNickId: remappedTarget ? remappedTarget.id : candidate.id,
     nicks: refreshedNicks,
   };
 }
