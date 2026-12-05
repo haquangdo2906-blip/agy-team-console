@@ -2259,7 +2259,8 @@ async function quickDispatchTaskOnBoard(task, btn) {
     }
     const saved = await callBridge('saveTask', prepared);
     const res = await performAgDispatch(saved);
-    const hasSecWin = Boolean((res && res.hasSecondaryWindow) || analyzeTaskGoogleAccounts(saved).hasDualGoogle);
+    const winPlan = planTaskAgWindows(saved);
+    const hasSecWin = Boolean((res && res.hasSecondaryWindow) || winPlan.secondaryAgNicks.length > 0);
     await loadNickCatalog();
     await loadTasks();
     await loadAgConversations(saved.project);
@@ -2280,6 +2281,13 @@ async function quickDispatchTaskOnBoard(task, btn) {
             : tx('Đã kích hoạt & đẩy thẳng cuộc chat mới vào Antigravity!', 'Đã đẩy thẳng công việc vào cuộc trò chuyện mới trong Antigravity.')
         );
       }
+    } else if (!winPlan.acc1 && winPlan.secondaryAgNicks.length > 0) {
+      toast(
+        tx(
+          'Việc dùng cửa sổ Antigravity cô lập — đã copy sẵn prompt, hãy mở cửa sổ riêng & bấm "Copy riêng AG #2" để dán chạy!',
+          'Công việc gắn cửa sổ Antigravity cô lập — hãy mở cửa sổ riêng và dán prompt để chạy.'
+        )
+      );
     } else {
       toast(
         tx(
@@ -2847,6 +2855,25 @@ function renderConvSelector() {
   }
 }
 
+function isAgOauthWindowNick(nick) {
+  if (!nick || typeof nick !== 'object') return false;
+  const mode = String(nick.authMode || '').trim();
+  if (mode === 'ag-adc' || mode === 'codex-default' || mode === 'codex-home' || mode === 'ag-windows-user') {
+    return false;
+  }
+  if (mode === 'ag-default' || mode === 'ag-profile') return true;
+  if (nick.id && /^ag-ck-/i.test(String(nick.id))) return true;
+  const prov = String(nick.provider || '').trim().toLowerCase();
+  return prov === 'antigravity' || prov === 'gemini' || prov === 'claude';
+}
+
+function canUsePrimarySwarmWindow(nick) {
+  if (!nick || typeof nick !== 'object') return false;
+  if (nick.isCurrent === true) return true;
+  if (String(nick.id || '').trim() === 'ag-default') return true;
+  return Boolean(nick.canSwitchAndPin && nick.cockpitAccountId);
+}
+
 function planTaskAgWindows(task) {
   const result = {
     agNicks: [],
@@ -2858,36 +2885,34 @@ function planTaskAgWindows(task) {
   if (!task || !Array.isArray(task.agents)) return result;
 
   const seenIds = new Set();
-  const oauthAgNicks = [];
+  const orderedOauthNicks = [];
   for (const a of task.agents) {
     if (!a || !a.nickId) continue;
     const n = findNick(a.nickId);
-    if (!n || seenIds.has(n.id)) continue;
-    if (nickPlatformKey(n) !== 'antigravity') continue;
-    const am = String(n.authMode || 'ag-default').toLowerCase();
-    if (am !== 'ag-default' && am !== 'ag-profile') continue;
-    seenIds.add(n.id);
-    oauthAgNicks.push(n);
+    if (!isAgOauthWindowNick(n)) continue;
+    const nid = String(n.id || '').trim();
+    if (!nid || seenIds.has(nid)) continue;
+    seenIds.add(nid);
+    orderedOauthNicks.push(n);
   }
-  result.agNicks = oauthAgNicks;
+  result.agNicks = orderedOauthNicks;
 
-  if (!oauthAgNicks.length) return result;
+  if (!orderedOauthNicks.length) return result;
 
-  if (oauthAgNicks.length === 1) {
-    const only = oauthAgNicks[0];
-    result.acc1 = only;
-    result.singleCockpitNick = only;
-    return result;
-  }
-
+  const eligiblePrimary = orderedOauthNicks.filter((n) => canUsePrimarySwarmWindow(n));
   const primaryNick =
-    oauthAgNicks.find((n) => n.isCurrent === true) ||
-    oauthAgNicks.find((n) => n.id === 'ag-default') ||
-    oauthAgNicks[0];
+    eligiblePrimary.find((n) => n.isCurrent === true) ||
+    eligiblePrimary.find((n) => String(n.id || '').trim() === 'ag-default') ||
+    eligiblePrimary[0] ||
+    null;
 
-  result.hasDualGoogle = true;
+  const primarySwarmNickId = primaryNick ? String(primaryNick.id).trim() : null;
+  const secondaryAgNicks = orderedOauthNicks.filter((n) => String(n.id || '').trim() !== primarySwarmNickId);
+
   result.acc1 = primaryNick;
-  result.secondaryAgNicks = oauthAgNicks.filter((n) => n.id !== primaryNick.id);
+  result.secondaryAgNicks = secondaryAgNicks;
+  result.hasDualGoogle = Boolean(primaryNick && secondaryAgNicks.length > 0);
+  result.singleCockpitNick = primaryNick && secondaryAgNicks.length === 0 ? primaryNick : null;
   return result;
 }
 
@@ -2948,6 +2973,50 @@ function renderDualAgNotice() {
           tx(
             `${v1.primaryTitle} (Acc #1) sẽ ${acc1SwitchHint}; ${v2.primaryTitle}${extraSuffix} (Acc #2) chạy độc lập trên cửa sổ riêng (bấm Mở cửa sổ riêng & Copy riêng AG #2).`,
             `${v1.primaryTitle} (Acc #1) ${acc1SwitchHint}; ${v2.primaryTitle}${extraSuffix} (Acc #2) chạy trên cửa sổ riêng.`
+          )
+        )
+      ),
+      h('div', { class: 'dual-ag-actions' }, openSecBtn, copySecBtn)
+    );
+    return;
+  }
+
+  if (!info.acc1 && info.secondaryAgNicks.length > 0) {
+    const sec0 = info.secondaryAgNicks[0];
+    const v2 = cockpitNickView(sec0);
+    const extraSuffix = info.secondaryAgNicks.length > 1 ? ` (+${info.secondaryAgNicks.length - 1} cửa sổ phụ)` : '';
+    const openSecBtn = h('button', {
+      type: 'button',
+      class: 'btn small',
+      title: tx(`Mở ngay cửa sổ độc lập cho ${v2.primaryTitle}`, `Mở cửa sổ riêng cho ${v2.primaryTitle}`),
+    });
+    setBtnContent(openSecBtn, 'external', tx('Mở cửa sổ riêng', 'Mở cửa sổ riêng'));
+    openSecBtn.addEventListener('click', () => handleOpenNick(sec0, openSecBtn));
+
+    const copySecBtn = h('button', {
+      type: 'button',
+      class: 'btn small q-ag2-btn',
+      title: tx('Copy prompt riêng cho cửa sổ Antigravity độc lập', 'Copy prompt riêng cho cửa sổ độc lập'),
+    });
+    setBtnContent(copySecBtn, 'copy', 'Copy riêng AG #2');
+    copySecBtn.addEventListener('click', () =>
+      copySecondaryAgPrompt(info.secondaryAgNicks.length === 1 ? sec0.id : null)
+    );
+
+    noticeEl.className = 'dual-ag-notice is-dual';
+    noticeEl.hidden = false;
+    noticeEl.replaceChildren(
+      h(
+        'div',
+        { class: 'dual-ag-notice-body' },
+        iconSvg('window', 'dual-ag-ic', 15),
+        h(
+          'div',
+          { class: 'dual-ag-text' },
+          h('strong', {}, `${v2.primaryTitle}${extraSuffix}: `),
+          tx(
+            'Hồ sơ cửa sổ Antigravity cô lập (--user-data-dir riêng, không chuyển qua phiên chính) — bấm Mở cửa sổ riêng & Copy riêng AG #2 để chạy.',
+            'Hồ sơ chạy trên cửa sổ Antigravity độc lập — bấm Mở cửa sổ riêng và Copy riêng AG #2.'
           )
         )
       ),
@@ -3023,9 +3092,9 @@ function fillDrawer() {
   const t = S.current;
   if (!t) return;
   $('#d-status-pill').textContent = statusLabel(t.status);
-  $('#d-title').value = t.title;
+  $('#d-title').value = t.title || '';
   $('#d-project').value = t.project || S.ag.conversationsDir || '';
-  $('#d-goal').value = t.goal;
+  $('#d-goal').value = t.goal || '';
   $('#d-codex').checked = t.codexReview;
   $('#d-errors').replaceChildren();
   $('#d-avail').textContent = availSummaryText();
@@ -3802,7 +3871,8 @@ async function dispatch() {
     }
     const saved = await saveSnapshot(snap, reqToken, origIdRef, snapRev);
     const res = await performAgDispatch(saved);
-    const hasSecWin = Boolean((res && res.hasSecondaryWindow) || analyzeTaskGoogleAccounts(saved).hasDualGoogle);
+    const winPlan = planTaskAgWindows(saved);
+    const hasSecWin = Boolean((res && res.hasSecondaryWindow) || winPlan.secondaryAgNicks.length > 0);
     const updatedTask = (res && res.task) || {
       ...saved,
       status: 'running',
@@ -3831,6 +3901,13 @@ async function dispatch() {
             : tx('Đã tự tạo chat mới & đẩy thẳng prompt vào Antigravity!', 'Đã đẩy thẳng công việc vào chat mới trong Antigravity.')
         );
       }
+    } else if (!winPlan.acc1 && winPlan.secondaryAgNicks.length > 0) {
+      toast(
+        tx(
+          'Việc dùng cửa sổ Antigravity cô lập — hãy bấm "Mở cửa sổ riêng" & "Copy riêng AG #2" để dán chạy trên phiên riêng!',
+          'Công việc gắn cửa sổ Antigravity cô lập — hãy mở cửa sổ riêng và dán prompt riêng để chạy.'
+        )
+      );
     } else {
       toast(
         updatedTask.conversationId
@@ -5324,7 +5401,7 @@ async function renderAccounts() {
 
   const gh = st.gh || {};
   const ghCliLogged = Boolean(gh.loggedIn || ghSf.cli);
-  const ghIdeLogged = Boolean(ghSf.ide || gh.loggedIn);
+  const ghIdeLogged = Boolean(ghSf.ide);
   const ghSurfacesList = h(
     'div',
     { class: 'surfaces' },
