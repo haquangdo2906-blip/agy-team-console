@@ -49,8 +49,8 @@ function writeJson(file, data) {
   atomicStore.writeJson(file, data);
 }
 
-async function writeJsonAsync(file, data) {
-  await fs.promises.mkdir(DATA_DIR, { recursive: true });
+function writeJsonAsync(file, data) {
+  ensureDir();
   return atomicStore.writeJsonAsync(file, data);
 }
 
