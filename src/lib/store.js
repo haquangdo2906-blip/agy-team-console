@@ -668,8 +668,10 @@ function toNickMap(nickCatalog) {
 function isAntigravityNick(nick) {
   if (!nick || typeof nick !== 'object') return false;
   const mode = String(nick.authMode || '').trim();
-  if (mode === 'codex-default' || mode === 'codex-home') return false;
-  if (mode === 'ag-default' || mode === 'ag-profile' || mode === 'ag-adc' || mode === 'ag-windows-user') {
+  if (mode === 'ag-adc' || mode === 'codex-default' || mode === 'codex-home' || mode === 'ag-windows-user') {
+    return false;
+  }
+  if (mode === 'ag-default' || mode === 'ag-profile') {
     return true;
   }
   if (nick.id && /^ag-ck-/i.test(String(nick.id))) return true;

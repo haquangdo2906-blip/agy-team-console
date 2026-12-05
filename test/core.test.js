@@ -181,16 +181,23 @@ test('resolveAgIdeExe, resolveAgAgentExe, resolveAgCliExe strictly separate IDE 
   assert.strictEqual(status.resolveAgIdeExe(emptyLad, pfBoth), pfIde);
   assert.strictEqual(status.resolveAgAgentExe(emptyLad, pfBoth), pfAgent);
 
-  // CLI discovery: %LOCALAPPDATA%\agy\bin\agy.exe -> Programs\antigravity\bin\agy.exe -> PATH
+  // CLI discovery: %LOCALAPPDATA%\agy\bin\agy.exe -> Programs\antigravity\bin\agy.exe -> Programs\Antigravity IDE\bin\agy.exe -> quoted PATH
   const cliDirect = path.join(ladOnlyAgent, 'agy', 'bin', 'agy.exe');
   fs.mkdirSync(path.dirname(cliDirect), { recursive: true });
   fs.writeFileSync(cliDirect, 'MZ-cli', 'utf8');
   assert.strictEqual(status.resolveAgCliExe(ladOnlyAgent, ''), cliDirect);
 
-  const pathBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-path-cli-'));
+  const ladIdeCliOnly = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-lad-idecli-'));
+  const cliInsideIdeBin = path.join(ladIdeCliOnly, 'Programs', 'Antigravity IDE', 'bin', 'agy.exe');
+  fs.mkdirSync(path.dirname(cliInsideIdeBin), { recursive: true });
+  fs.writeFileSync(cliInsideIdeBin, 'MZ-ide-cli', 'utf8');
+  assert.strictEqual(status.resolveAgCliExe(ladIdeCliOnly, ''), cliInsideIdeBin);
+
+  const pathBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag path cli '));
   const cliInPath = path.join(pathBinDir, 'agy.exe');
   fs.writeFileSync(cliInPath, 'MZ-path-cli', 'utf8');
-  assert.strictEqual(status.resolveAgCliExe(emptyLad, pathBinDir), cliInPath);
+  const quotedPathEnv = [`"${pathBinDir}"`, '""'].join(path.delimiter);
+  assert.strictEqual(status.resolveAgCliExe(emptyLad, quotedPathEnv), cliInPath);
 
   const sfInstalled = status.buildSurfaces({
     ideSignedIn: true,

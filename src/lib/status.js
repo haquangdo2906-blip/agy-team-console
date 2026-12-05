@@ -145,6 +145,7 @@ function resolveAgCliExe(localAppData, pathEnv) {
       path.join(resolvedLad, 'agy', 'bin', 'agy.exe'),
       path.join(resolvedLad, 'Programs', 'antigravity', 'bin', 'agy.exe'),
       path.join(resolvedLad, 'Programs', 'Antigravity', 'bin', 'agy.exe'),
+      path.join(resolvedLad, 'Programs', 'Antigravity IDE', 'bin', 'agy.exe'),
     ];
     for (const candidate of directCandidates) {
       if (isExistingFile(candidate)) return candidate;
@@ -2146,29 +2147,30 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
     if (options.agDefaultVscdb !== undefined && localAgMeta && localAgMeta.email) {
       const targetEmail = localAgMeta.email.trim().toLowerCase();
       agCurrentCockpit = agCockpitAccounts.find((a) => !a.disabled && a.email && a.email.trim().toLowerCase() === targetEmail) || null;
-    } else if (hasLiveCockpitWs && agCockpitCurrentId) {
-      agCurrentCockpit =
-        agCockpitAccounts.find((a) => !a.disabled && a.isCurrent) ||
-        agCockpitAccounts.find((a) => !a.disabled && a.accountId === agCockpitCurrentId) ||
-        null;
-    } else if (cockpitCurrentJsonId) {
-      agCurrentCockpit =
-        agCockpitAccounts.find((a) => !a.disabled && a.accountId === cockpitCurrentJsonId) ||
-        (cockpitCurrentJsonEmail
-          ? agCockpitAccounts.find((a) => !a.disabled && a.email && a.email.trim().toLowerCase() === cockpitCurrentJsonEmail) || null
-          : null);
-    } else if (cockpitCurrentJsonEmail) {
-      agCurrentCockpit =
-        agCockpitAccounts.find((a) => !a.disabled && a.email && a.email.trim().toLowerCase() === cockpitCurrentJsonEmail) ||
-        null;
-    } else if (agCockpitCurrentId) {
-      agCurrentCockpit =
-        agCockpitAccounts.find((a) => !a.disabled && a.isCurrent) ||
-        agCockpitAccounts.find((a) => !a.disabled && a.accountId === agCockpitCurrentId) ||
-        null;
-    } else if (localAgMeta && localAgMeta.email) {
-      const targetEmail = localAgMeta.email.trim().toLowerCase();
-      agCurrentCockpit = agCockpitAccounts.find((a) => !a.disabled && a.email && a.email.trim().toLowerCase() === targetEmail) || null;
+    } else {
+      if (hasLiveCockpitWs && agCockpitCurrentId) {
+        agCurrentCockpit =
+          agCockpitAccounts.find((a) => !a.disabled && a.isCurrent) ||
+          agCockpitAccounts.find((a) => !a.disabled && a.accountId === agCockpitCurrentId) ||
+          null;
+      }
+      if (!agCurrentCockpit && cockpitCurrentJsonId) {
+        agCurrentCockpit = agCockpitAccounts.find((a) => !a.disabled && a.accountId === cockpitCurrentJsonId) || null;
+      }
+      if (!agCurrentCockpit && cockpitCurrentJsonEmail) {
+        agCurrentCockpit =
+          agCockpitAccounts.find((a) => !a.disabled && a.email && a.email.trim().toLowerCase() === cockpitCurrentJsonEmail) || null;
+      }
+      if (!agCurrentCockpit && agCockpitCurrentId) {
+        agCurrentCockpit =
+          agCockpitAccounts.find((a) => !a.disabled && a.isCurrent) ||
+          agCockpitAccounts.find((a) => !a.disabled && a.accountId === agCockpitCurrentId) ||
+          null;
+      }
+      if (!agCurrentCockpit && localAgMeta && localAgMeta.email) {
+        const targetEmail = localAgMeta.email.trim().toLowerCase();
+        agCurrentCockpit = agCockpitAccounts.find((a) => !a.disabled && a.email && a.email.trim().toLowerCase() === targetEmail) || null;
+      }
     }
   }
   const otherAgCockpit = agCockpitAccounts.filter((a) => a !== agCurrentCockpit);

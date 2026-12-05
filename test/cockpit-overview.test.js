@@ -1103,7 +1103,56 @@ test('current_account.json / account_index_state / WS current_account_id determi
     assert.ok(Number.isInteger(n.readyQuotaPct) && n.readyQuotaPct >= 0 && n.readyQuotaPct <= 100);
   }
 
-  // 3) Weekly-only measured quota (`gemini-5h` null, `gemini-weekly` 85%) yields readyQuotaPct = 85 (clamped 0..100, never 0)
+  // 3) Stale current_account.json pointing to deleted/disabled account when WS is down MUST fall through to valid SQLite account_index_state (`acc-alpha-0001`)!
+  fs.writeFileSync(
+    path.join(ckDir, 'current_account.json'),
+    JSON.stringify({
+      current_account_id: 'deleted-ghost-id-999',
+      email: 'deleted.ghost@example.com',
+    }),
+    'utf8'
+  );
+  const sqliteFallbackValid = await cockpit.getLiveCockpitAccounts({ cockpitDir: ckDir });
+  assert.strictEqual(sqliteFallbackValid.currentAccountId, 'acc-alpha-0001');
+  assert.strictEqual(sqliteFallbackValid.accounts.find((a) => a.id === 'acc-alpha-0001').is_current, true);
+
+  const catAfterDeletedCurJson = await status.resolveNickCatalog([], null, {
+    cockpitDir: ckDir,
+    agDefaultLoggedIn: true,
+    liveAccounts: sqliteFallbackValid,
+  });
+  const agDefRecovered = catAfterDeletedCurJson.find((n) => n.id === 'ag-default');
+  assert.strictEqual(agDefRecovered.source, 'cockpit');
+  assert.strictEqual(agDefRecovered.email, 'alpha.ultra@example.com');
+  assert.strictEqual(agDefRecovered.isCurrent, true);
+  assert.strictEqual(agDefRecovered.readyQuotaPct, 84);
+
+  // Also test when current_account.json points to a `disabled: true` account while SQLite current_id (`acc-alpha-0001`) is active
+  fs.writeFileSync(
+    path.join(ckDir, 'current_account.json'),
+    JSON.stringify({
+      current_account_id: 'acc-beta-0002',
+      email: 'beta.ultra@example.com',
+    }),
+    'utf8'
+  );
+  const catWhenBetaDisabled = await status.resolveNickCatalog([], null, {
+    cockpitDir: ckDir,
+    agDefaultLoggedIn: true,
+    liveAccounts: {
+      ok: true,
+      source: 'sqlite',
+      currentAccountId: 'acc-alpha-0001',
+      accounts: [
+        { id: 'acc-alpha-0001', email: 'alpha.ultra@example.com', is_current: true, disabled: false, subscription_tier: 'g1-ultra-tier' },
+        { id: 'acc-beta-0002', email: 'beta.ultra@example.com', is_current: false, disabled: true, subscription_tier: 'g1-ultra-tier' },
+      ],
+    },
+  });
+  assert.strictEqual(catWhenBetaDisabled.find((n) => n.id === 'ag-default').email, 'alpha.ultra@example.com');
+  assert.strictEqual(catWhenBetaDisabled.find((n) => n.id === 'ag-default').source, 'cockpit');
+
+  // 4) Weekly-only measured quota (`gemini-5h` null, `gemini-weekly` 85%) yields readyQuotaPct = 85 (clamped 0..100, never 0)
   const weeklyOnlyPct = status.computeReadyQuotaPct({
     readyState: 'ready',
     disabled: false,
