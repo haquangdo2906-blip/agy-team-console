@@ -240,7 +240,7 @@ test('Cockpit isolation & switch-pinning: cockpitReady enables canSwitchAndPin, 
   assert.ok(!agCurrent.availableModels.some((m) => /claude/i.test(m.id)), 'Claude with 3p-weekly=0% must be excluded from availableModels');
   assert.ok(agCurrent.availableModels.some((m) => /gemini-4-hydrogen-high/i.test(m.id)), 'Gemini with 84% remains available');
 
-  // 2) Beta has deterministic sha256 ID; with empty profileDir: loggedIn=false, canPin=false, BUT canSwitchAndPin=true & isReady=true!
+  // 2) Beta has deterministic sha256 ID; with empty profileDir: loggedIn=false, canPin=false, BUT canSwitchAndPin=true, canAutoSeedWindow=true & isReady=true!
   const betaEmpty = catEmpty.find((n) => n.id === expectedBetaId);
   assert.ok(betaEmpty, `Expected deterministic ID ${expectedBetaId}`);
   assert.strictEqual(betaEmpty.email, 'beta.ultra@example.com');
@@ -249,6 +249,7 @@ test('Cockpit isolation & switch-pinning: cockpitReady enables canSwitchAndPin, 
   assert.strictEqual(betaEmpty.loggedIn, false);
   assert.strictEqual(betaEmpty.canPin, false);
   assert.strictEqual(betaEmpty.canSwitchAndPin, true);
+  assert.strictEqual(betaEmpty.canAutoSeedWindow, true);
   assert.strictEqual(betaEmpty.canActivate, true);
   assert.strictEqual(betaEmpty.isReady, true);
   assert.strictEqual(betaEmpty.readyQuotaPct, 95);
@@ -266,10 +267,10 @@ test('Cockpit isolation & switch-pinning: cockpitReady enables canSwitchAndPin, 
   assert.match(switchPrompt, /"launchMechanism":\s*"swarm_worker"/);
   assert.strictEqual(prompt.buildSecondaryAgPrompt(switchDispatchTask, 'models.json', catEmpty), null);
 
-  // Pairing `ag-default` + unlogged Cockpit Beta (`distinctAgNickIds.size === 2`) forces Beta to `ag_isolated_instance`:
-  // validation MUST block dispatch until Beta's isolated profile is signed in, while planner still identifies secondary window & prompt!
+  // Pairing `ag-default` + Cockpit Beta (`cockpitReady: true`, `canAutoSeedWindow: true`) in Option 1:
+  // validation ALLOWS automatic parallel multi-window dispatch via OAuth token seeding!
   const dualUnloggedCockpitTask = store.normalizeTask({
-    title: 'Dual Google Accounts with Unlogged Cockpit Beta',
+    title: 'Dual Google Accounts with Auto-Seedable Cockpit Beta',
     project: projDir,
     agents: [
       { name: 'w-alpha', nickId: 'ag-default', model: 'gemini-4-hydrogen-high', mission: 'Main window task' },
@@ -277,8 +278,8 @@ test('Cockpit isolation & switch-pinning: cockpitReady enables canSwitchAndPin, 
     ],
   });
   const dualVal = store.validateTask(dualUnloggedCockpitTask, null, catEmpty);
-  assert.strictEqual(dualVal.ok, false);
-  assert.ok(dualVal.errors.some((e) => /cửa sổ phụ/.test(e)));
+  assert.strictEqual(dualVal.ok, true, dualVal.errors.join('; '));
+  assert.strictEqual(dualVal.distinctAgCount, 2);
   assert.strictEqual(dualVal.hasSecondaryAgWindow, true);
   const dualUnloggedPrompt = prompt.buildTaskPrompt(dualUnloggedCockpitTask, 'models.json', catEmpty);
   const dualManifest = JSON.parse(dualUnloggedPrompt.match(/AGY_EXECUTION_MANIFEST:\s*```json\s*([\s\S]*?)\s*```/)[1]);
@@ -287,6 +288,78 @@ test('Cockpit isolation & switch-pinning: cockpitReady enables canSwitchAndPin, 
   const betaSecPrompt = prompt.buildSecondaryAgPrompt(dualUnloggedCockpitTask, 'models.json', catEmpty);
   assert.ok(betaSecPrompt && betaSecPrompt.includes('@w-beta') && !betaSecPrompt.includes('@w-alpha'));
   assert.match(betaSecPrompt, /beta\.ultra@example\.com/);
+
+  // Negative guards: needs_verification, exhausted, and unlogged local profile without Cockpit MUST still be blocked!
+  const dualNeedsVerifyTask = store.normalizeTask({
+    title: 'Dual with Free Unverified',
+    project: projDir,
+    agents: [
+      { name: 'w-alpha', nickId: 'ag-default', model: 'gemini-4-hydrogen-high', mission: 'Main' },
+      { name: 'w-free', nickId: expectedFreeId, model: 'gemini-3-flash', mission: 'Blocked unverified' },
+    ],
+  });
+  const verifyBlocked = store.validateTask(dualNeedsVerifyTask, null, catEmpty);
+  assert.strictEqual(verifyBlocked.ok, false);
+  assert.ok(verifyBlocked.errors.some((e) => /xác minh web/.test(e)));
+
+  const exhaustedAndLocalCatalog = [
+    ...catEmpty,
+    {
+      ...betaEmpty,
+      id: 'ag-ck-exhausted',
+      email: 'exhausted.ck@example.com',
+      readyState: 'exhausted',
+      isReady: false,
+      canAutoSeedWindow: false,
+    },
+    {
+      id: 'ag-local-unlogged',
+      label: 'Local Unlogged AG',
+      email: 'local.unlogged@example.com',
+      provider: 'antigravity',
+      authMode: 'ag-profile',
+      profileDir: store.nickProfileDir('ag-local-unlogged'),
+      cockpitAccountId: null,
+      cockpitReady: false,
+      canAutoSeedWindow: false,
+      canSwitchAndPin: false,
+      readyState: 'ready',
+      isReady: false,
+      loggedIn: false,
+      canPin: false,
+      models: [{ id: 'gemini-4-hydrogen-high' }],
+      availableModels: [{ id: 'gemini-4-hydrogen-high' }],
+    },
+  ];
+  const exhaustedBlocked = store.validateTask(
+    store.normalizeTask({
+      title: 'Dual with Exhausted Cockpit',
+      project: projDir,
+      agents: [
+        { name: 'w-alpha', nickId: 'ag-default', model: 'gemini-4-hydrogen-high', mission: 'Main' },
+        { name: 'w-ex', nickId: 'ag-ck-exhausted', model: 'claude-opus-5-5-high', mission: 'Blocked exhausted' },
+      ],
+    }),
+    null,
+    exhaustedAndLocalCatalog
+  );
+  assert.strictEqual(exhaustedBlocked.ok, false);
+  assert.ok(exhaustedBlocked.errors.some((e) => /hết lượt/.test(e)));
+
+  const localUnloggedBlocked = store.validateTask(
+    store.normalizeTask({
+      title: 'Dual with Unlogged Local Profile',
+      project: projDir,
+      agents: [
+        { name: 'w-alpha', nickId: 'ag-default', model: 'gemini-4-hydrogen-high', mission: 'Main' },
+        { name: 'w-loc', nickId: 'ag-local-unlogged', model: 'gemini-4-hydrogen-high', mission: 'Blocked local' },
+      ],
+    }),
+    null,
+    exhaustedAndLocalCatalog
+  );
+  assert.strictEqual(localUnloggedBlocked.ok, false);
+  assert.ok(localUnloggedBlocked.errors.some((e) => /cửa sổ phụ/.test(e)));
 
   // 3) Free account without gemini-5h/gemini-weekly stays needs_verification with 0 models
   const agFree = catEmpty.find((n) => n.id === expectedFreeId);
@@ -326,6 +399,10 @@ test('Cockpit isolation & switch-pinning: cockpitReady enables canSwitchAndPin, 
   const wrongEmailValidation = store.validateTask(switchDispatchTask, null, catWrongEmail);
   assert.strictEqual(wrongEmailValidation.ok, false);
   assert.match(wrongEmailValidation.errors.join('\n'), /wrong\.person@example\.com/);
+
+  const wrongEmailDualValidation = store.validateTask(dualUnloggedCockpitTask, null, catWrongEmail);
+  assert.strictEqual(wrongEmailDualValidation.ok, false);
+  assert.match(wrongEmailDualValidation.errors.join('\n'), /wrong\.person@example\.com/);
 
   // Phase C: Beta's isolated profileDir is signed into the MATCHING email (`beta.ultra@example.com`) -> parallel ag_isolated_instance!
   writeVscdbAt(betaVscdbPath, {

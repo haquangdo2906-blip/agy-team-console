@@ -186,10 +186,34 @@ function matchesSelectorSimple(el, sel) {
   return el.tagName === sel.toUpperCase();
 }
 
+class MockCSSStyleSheet {
+  constructor() {
+    this.cssText = '';
+  }
+  replaceSync(txt) {
+    this.cssText = String(txt ?? '');
+  }
+}
+
+function resolveRendererScriptsFromHtml(rendererDir) {
+  const htmlPath = path.join(rendererDir, 'index.html');
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  const scripts = [];
+  const re = /<script\b[^>]*\bsrc="([^"]+)"[^>]*>/gi;
+  let m;
+  while ((m = re.exec(html)) !== null) {
+    const rel = String(m[1] || '').trim();
+    if (rel && !rel.startsWith('http')) {
+      scripts.push(rel);
+    }
+  }
+  return scripts.length ? scripts : ['app.js'];
+}
+
 function createRendererHarness(bridgeOverrides = {}) {
   const root = new MockElement('body');
   const ids = [
-    'tab-board', 'tab-office', 'tab-accounts', 'top-active-nick', 'conn',
+    'tab-board', 'tab-office', 'tab-accounts', 'top-active-nick', 'top-nick-email', 'conn',
     'top-open-ag-agent', 'top-open-ag-ide', 'top-open-ag-cli',
     'btn-overlay', 'btn-lang', 'btn-theme', 'theme-pop', 'theme-modes', 'theme-accents', 'btn-new',
     'view-board', 'view-office', 'view-accounts',
@@ -211,7 +235,13 @@ function createRendererHarness(bridgeOverrides = {}) {
     'd-delete', 'd-status', 'd-save', 'd-copy-ag2', 'd-copy', 'd-dispatch', 'toast',
   ];
   for (const id of ids) {
-    const tag = id.includes('search') || id === 'd-title' || id === 'd-project' ? 'input' : 'div';
+    const tag = id.includes('search') || id === 'd-title' || id === 'd-project' || id === 'd-tile-scale' || id === 'd-codex'
+      ? 'input'
+      : id === 'd-goal'
+      ? 'textarea'
+      : id === 'd-link' || id === 'ck-sort'
+      ? 'select'
+      : 'div';
     const el = new MockElement(tag);
     el.setAttribute('id', id);
     if (id === 'drawer-backdrop' || id === 'drawer' || id === 'theme-pop' || id === 'd-dual-ag-notice' || id === 'd-copy-ag2') {
@@ -241,6 +271,7 @@ function createRendererHarness(bridgeOverrides = {}) {
     documentElement,
     body: root,
     activeElement: root,
+    adoptedStyleSheets: [],
     createElement: (tag) => new MockElement(tag),
     createElementNS: (_ns, tag) => new MockElement(tag),
     createTextNode: (txt) => new MockTextNode(txt),
@@ -251,6 +282,7 @@ function createRendererHarness(bridgeOverrides = {}) {
     addEventListener: () => {},
   };
 
+  let stateEventListener = null;
   const defaultBridge = {
     statusAll: async () => ({
       surfaces: {
@@ -264,12 +296,19 @@ function createRendererHarness(bridgeOverrides = {}) {
     }),
     loadModels: async () => ({ models: [], available: [], capturedAt: '2026-12-05T07:00:00Z' }),
     nickCatalog: async () => ({ nicks: [], availableNickModels: [] }),
+    refreshNickQuota: async () => ({ nicks: [], availableNickModels: [] }),
     listTasks: async () => [],
     agInfo: async () => ({ connected: true, conversationsDir: '/tmp/conversations' }),
     agConversations: async () => ({ defaultConversationsDir: '/tmp/conversations', items: [] }),
     refreshModelsLive: async () => ({ count: 0 }),
     overlayStatus: async () => ({ enabled: false, visible: false }),
     onOverlayChanged: () => () => {},
+    onStateEvent: (cb) => {
+      stateEventListener = cb;
+      return () => {
+        if (stateEventListener === cb) stateEventListener = null;
+      };
+    },
     officeHide: () => {},
     ...bridgeOverrides,
   };
@@ -278,6 +317,7 @@ function createRendererHarness(bridgeOverrides = {}) {
     console,
     Node: MockNode,
     HTMLElement: MockElement,
+    CSSStyleSheet: MockCSSStyleSheet,
     document: documentMock,
     localStorage: {
       _m: new Map(),
@@ -294,6 +334,7 @@ function createRendererHarness(bridgeOverrides = {}) {
     ...sandbox,
     innerWidth: 1280,
     innerHeight: 800,
+    team: defaultBridge,
     agy: defaultBridge,
     api: defaultBridge,
     addEventListener: () => {},
@@ -302,11 +343,21 @@ function createRendererHarness(bridgeOverrides = {}) {
   };
   sandbox.api = defaultBridge;
 
-  const appJsPath = path.join(__dirname, '..', 'src', 'renderer', 'app.js');
-  const code = fs.readFileSync(appJsPath, 'utf8');
+  const rendererDir = path.join(__dirname, '..', 'src', 'renderer');
+  const scriptList = resolveRendererScriptsFromHtml(rendererDir);
   const ctx = vm.createContext(sandbox);
-  vm.runInContext(code, ctx, { filename: 'app.js' });
-  return { ctx, root, documentMock };
+  for (const rel of scriptList) {
+    const fullPath = path.join(rendererDir, rel);
+    const code = fs.readFileSync(fullPath, 'utf8');
+    vm.runInContext(code, ctx, { filename: rel });
+  }
+  return {
+    ctx,
+    root,
+    documentMock,
+    scriptList,
+    emitStateEvent: (evt) => stateEventListener && stateEventListener(evt),
+  };
 }
 
 test('renderAccounts separates GitHub CLI (gh.loggedIn) from Git trên IDE (surfaces.github.ide)', async () => {
@@ -465,4 +516,116 @@ test('planTaskAgWindows matches backend planTaskAgExecution for single isolated 
   assert.strictEqual(capturedSecArgs.specificId, 'agwin-local-only');
   assert.strictEqual(capturedSecArgs.taskSnap.agents.length, 2);
 });
+
+const hasModularUi = fs.existsSync(path.join(__dirname, '..', 'src', 'renderer', 'state', 'store.js'));
+
+test(
+  'modular v1.0.0 UI: store subscribe/dispatch, onStateEvent task:progress, Option 1 notice & CSSStyleSheet rules',
+  { skip: !hasModularUi ? 'modular UI modules not merged in this worktree' : false },
+  async () => {
+    const catalogNicks = [
+      {
+        id: 'ag-default',
+        label: 'AG Alpha',
+        email: 'alpha@example.com',
+        provider: 'antigravity',
+        authMode: 'ag-default',
+        cockpitAccountId: 'ck-a',
+        isCurrent: true,
+        cockpitReady: true,
+        canAutoSeedWindow: true,
+        canSwitchAndPin: true,
+        loggedIn: true,
+        canPin: true,
+        models: [{ id: 'gemini-4-hydrogen-high', displayName: 'Gemini 4 Hydrogen', quotaPercent: 90 }],
+        availableModels: [{ id: 'gemini-4-hydrogen-high', displayName: 'Gemini 4 Hydrogen', quotaPercent: 90 }],
+      },
+      {
+        id: 'ag-ck-beta',
+        label: 'AG Beta',
+        email: 'beta@example.com',
+        provider: 'antigravity',
+        authMode: 'ag-profile',
+        cockpitAccountId: 'ck-b',
+        isCurrent: false,
+        cockpitReady: true,
+        canAutoSeedWindow: true,
+        canSwitchAndPin: true,
+        loggedIn: false,
+        canPin: false,
+        models: [{ id: 'claude-opus-5-5-high', displayName: 'Claude Opus 5.5', quotaPercent: 85 }],
+        availableModels: [{ id: 'claude-opus-5-5-high', displayName: 'Claude Opus 5.5', quotaPercent: 85 }],
+      },
+    ];
+
+    const taskDual = {
+      id: 't-mod-1',
+      title: 'Initial Title',
+      status: 'running',
+      agents: [
+        { name: 'w1', nickId: 'ag-default', model: 'gemini-4-hydrogen-high', mission: 'M1' },
+        { name: 'w2', nickId: 'ag-ck-beta', model: 'claude-opus-5-5-high', mission: 'M2' },
+      ],
+      secondarySessions: [
+        { nickId: 'ag-ck-beta', email: 'beta@example.com', conversationId: 'conv-beta-1234', daemonPid: 4321, pushed: true },
+      ],
+    };
+
+    const { ctx, root, documentMock, scriptList, emitStateEvent } = createRendererHarness({
+      nickCatalog: async () => ({ nicks: catalogNicks, availableNickModels: catalogNicks }),
+      listTasks: async () => [taskDual],
+    });
+
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    assert.ok(scriptList.includes('i18n/messages.js'));
+    assert.ok(scriptList.includes('state/store.js'));
+    assert.ok(scriptList.includes('components/account-card.js'));
+    assert.ok(scriptList.includes('views/task-drawer.js'));
+
+    const modules = Array.from(vm.runInContext('window.__agySelftest.getModules()', ctx));
+    for (const modName of ['i18n', 'store', 'topbar', 'agentTile', 'accountCard', 'boardView', 'taskDrawer', 'accountsView', 'officeView', 'app']) {
+      assert.ok(modules.includes(modName), `Missing AGY.${modName}`);
+    }
+    assert.strictEqual(vm.runInContext('window.__agySelftest.version', ctx), '1.0.0');
+
+    // Store reactive subscribe & dispatch
+    const seenActions = vm.runInContext(`
+      (() => {
+        const log = [];
+        const off = AGY.store.subscribe((_s, meta) => log.push(meta.type));
+        AGY.store.dispatch({ type: 'SET_READY_MIN_PCT', readyMinPct: 60 });
+        off();
+        return { log, readyMinPct: AGY.store.state.readyMinPct };
+      })()
+    `, ctx);
+    assert.ok(seenActions.log.includes('SET_READY_MIN_PCT'));
+    assert.strictEqual(seenActions.readyMinPct, 60);
+
+    // Open drawer, simulate user editing title, then receive onStateEvent task:progress -> preserves title while updating status & secondarySessions!
+    vm.runInContext(`openDrawer('t-mod-1'); S.current.title = 'Unsaved User Draft';`, ctx);
+    emitStateEvent({
+      type: 'task:progress',
+      payload: {
+        taskId: 't-mod-1',
+        status: 'done',
+        secondarySessions: [
+          { nickId: 'ag-ck-beta', email: 'beta@example.com', conversationId: 'conv-beta-1234', daemonPid: 4321, pushed: true, status: 'done' },
+        ],
+      },
+    });
+    assert.strictEqual(vm.runInContext('S.current.title', ctx), 'Unsaved User Draft');
+    assert.strictEqual(vm.runInContext('S.current.status', ctx), 'done');
+
+    // Option 1 .dual-ag-notice + CSSStyleSheet dynamic rule (no inline style= on #drawer or #d-agents)
+    const noticeText = root.querySelector('#d-dual-ag-notice').textContent;
+    assert.match(noticeText, /Tự động đăng nhập sẵn & đẩy thẳng song song đa cửa sổ AG/);
+    assert.match(noticeText, /beta@example\.com/);
+    assert.strictEqual(root.querySelector('#drawer').getAttribute('style'), null);
+    assert.strictEqual(root.querySelector('#d-agents').getAttribute('style'), null);
+    assert.ok(documentMock.adoptedStyleSheets.length >= 1);
+    assert.match(documentMock.adoptedStyleSheets[0].cssText, /--agent-tile-min/);
+  }
+);
 

@@ -1,0 +1,710 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+
+if (!process.env.AGY_TEAM_DATA) {
+  process.env.AGY_TEAM_DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-team-v100-test-'));
+}
+
+function tryRequireModule(relPath) {
+  const resolved = path.resolve(__dirname, relPath);
+  const candidate = resolved.endsWith('.js') ? resolved : `${resolved}.js`;
+  if (!fs.existsSync(candidate)) return null;
+  return require(candidate);
+}
+
+const vscdbInjector = tryRequireModule('../src/providers/vscdb-injector');
+const cockpitWsClient = tryRequireModule('../src/providers/cockpit-ws-client');
+const codexManager = tryRequireModule('../src/providers/codex-manager');
+const eventBus = tryRequireModule('../src/core/event-bus');
+const lsDaemonRegistry = tryRequireModule('../src/providers/ls-daemon-registry');
+const multiDispatch = tryRequireModule('../src/orchestrator/multi-dispatch');
+const sessionWatcher = tryRequireModule('../src/orchestrator/session-watcher');
+const store = require('../src/lib/store');
+
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+function sendUnmaskedServerFrame(socket, obj) {
+  const payload = Buffer.from(JSON.stringify(obj), 'utf8');
+  let header;
+  if (payload.length < 126) {
+    header = Buffer.from([0x81, payload.length]);
+  } else {
+    header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 126;
+    header.writeUInt16BE(payload.length, 2);
+  }
+  socket.write(Buffer.concat([header, payload]));
+}
+
+function startLoopbackDaemonMock({ email, planTier = 'g1-ultra-tier', onCreateConversation = null, getRunStateFn = null }) {
+  const requests = [];
+  let convSeq = 1;
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      let body = {};
+      try {
+        body = raw ? JSON.parse(raw) : {};
+      } catch {
+        body = {};
+      }
+      requests.push({ url: req.url, headers: req.headers, body });
+
+      if (req.url === '/exa.language_server_pb.LanguageServerService/GetUserStatus') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            userStatus: {
+              email,
+              planStatus: { planInfo: { teamsTier: planTier } },
+            },
+          })
+        );
+        return;
+      }
+
+      if (req.url === '/product.v1.ConversationService/CreateConversation') {
+        const convId = `conv-${email.split('@')[0]}-${convSeq++}`;
+        if (typeof onCreateConversation === 'function') onCreateConversation(body, convId);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversation: { id: convId, title: body.title || 'Task' } }));
+        return;
+      }
+
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        const runState = typeof getRunStateFn === 'function' ? getRunStateFn(body) : 'RUN_STATE_IDLE';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ state: { runState, summary: 'ok' }, annotations: { title: 'Task' } }));
+        return;
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+  });
+
+  return {
+    server,
+    requests,
+    listen: () => new Promise((r) => server.listen(0, '127.0.0.1', () => r(server.address().port))),
+    close: () => new Promise((r) => server.close(() => r())),
+  };
+}
+
+test(
+  '1. vscdb-injector: Protobuf wire roundtrip and real DatabaseSync injection',
+  { skip: !vscdbInjector ? 'src/providers/vscdb-injector.js not merged in this worktree' : false },
+  () => {
+    // 1a) Varint roundtrip
+    for (const num of [0, 1, 127, 128, 300, 1796400000]) {
+      const enc = vscdbInjector.encodeVarint(num);
+      const dec = vscdbInjector.readVarint(enc, 0);
+      assert.strictEqual(dec.value, num);
+      assert.strictEqual(dec.nextOffset, enc.length);
+    }
+
+    // 1b) OAuthInfo + UnifiedTopicEntry roundtrip + removal
+    const expectedRefresh = '1//0g_CANARY_REFRESH_TOKEN_V100';
+    const oauthBuf = vscdbInjector.createOauthInfoWithMetadata('ya29.CANARY_ACCESS', expectedRefresh, 1796500000);
+    const entryA = vscdbInjector.createUnifiedTopicEntry('otherKey', Buffer.from('hello', 'utf8'));
+    const entryB = vscdbInjector.createUnifiedTopicEntry(
+      vscdbInjector.OAUTH_SENTINEL_KEY,
+      oauthBuf.toString('base64')
+    );
+    const combined = Buffer.concat([entryA, entryB]);
+    assert.strictEqual(vscdbInjector.extractRefreshTokenFromUnifiedOauthToken(combined), expectedRefresh);
+
+    const stripped = vscdbInjector.removeUnifiedTopicEntry(combined, vscdbInjector.OAUTH_SENTINEL_KEY);
+    assert.strictEqual(vscdbInjector.extractRefreshTokenFromUnifiedOauthToken(stripped), null);
+    assert.ok(stripped.length > 0 && stripped.length < combined.length);
+
+    // 1c) Real DatabaseSync injection + cleanup
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'v100-vscdb-'));
+    try {
+      const gmailDomain = ['gm', 'ail.com'].join('');
+      const personalGmail = `Personal.User@${gmailDomain}`;
+      const res = vscdbInjector.injectAccountToProfile(
+        tmpDir,
+        {
+          email: personalGmail,
+          name: 'Personal User',
+          accessToken: 'ya29.TEST_ACCESS_GMAIL',
+          refreshToken: expectedRefresh,
+          expiryTimestamp: 1796500000,
+          isGcpTos: true, // @gmail.com MUST force isGcpTos = false
+          subscriptionTier: 'g1-ultra-tier',
+        },
+        { copyTemplate: false }
+      );
+      assert.strictEqual(res.ok, true);
+      assert.strictEqual(res.email, personalGmail);
+      assert.strictEqual(res.isGcpTos, false);
+      assert.strictEqual(vscdbInjector.extractRefreshTokenFromVscdb(res.dbPath), expectedRefresh);
+
+      const db = new DatabaseSync(res.dbPath, { readOnly: true });
+      try {
+        const rows = db.prepare('SELECT key, value FROM ItemTable').all();
+        const byKey = new Map(rows.map((r) => [r.key, r.value]));
+        assert.strictEqual(String(byKey.get('antigravityOnboarding')), 'true');
+        assert.ok(byKey.has('antigravityUnifiedStateSync.oauthToken'));
+        assert.ok(byKey.has('antigravityUnifiedStateSync.userStatus'));
+        assert.ok(byKey.has('antigravityUnifiedStateSync.enterprisePreferences'));
+        const authStatus = JSON.parse(String(byKey.get('antigravityAuthStatus')));
+        assert.strictEqual(authStatus.email, personalGmail);
+      } finally {
+        db.close();
+      }
+
+      // Workspace/custom domain retains isGcpTos: true
+      const corpRes = vscdbInjector.injectAccountToProfile(
+        path.join(tmpDir, 'corp'),
+        {
+          email: 'corp.user@example.com',
+          name: 'Corp User',
+          accessToken: 'ya29.TEST_ACCESS_CORP',
+          refreshToken: expectedRefresh,
+          expiryTimestamp: 1796500000,
+          isGcpTos: true,
+          subscriptionTier: 'g1-pro-tier',
+        },
+        { copyTemplate: false }
+      );
+      assert.strictEqual(corpRes.ok, true);
+      assert.strictEqual(corpRes.isGcpTos, true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+);
+
+test(
+  '2. cockpit-ws-client: Persistent WS events, getAccountsWithTokens, and request.automation quota',
+  { skip: !cockpitWsClient || !eventBus ? 'src/providers/cockpit-ws-client.js not merged in this worktree' : false },
+  async () => {
+    const authToken = 'CANARY_PERSISTENT_WS_TOK';
+    const ckDir = fs.mkdtempSync(path.join(os.tmpdir(), 'v100-ckws-'));
+    const sockets = new Set();
+    const received = [];
+
+    const srv = http.createServer((_req, res) => {
+      res.writeHead(426);
+      res.end();
+    });
+    srv.on('upgrade', (req, socket) => {
+      if (req.headers.authorization !== `Bearer ${authToken}`) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      const accept = crypto
+        .createHash('sha1')
+        .update(req.headers['sec-websocket-key'] + WS_GUID)
+        .digest('base64');
+      socket.write(
+        [
+          'HTTP/1.1 101 Switching Protocols',
+          'Upgrade: websocket',
+          'Connection: Upgrade',
+          `Sec-WebSocket-Accept: ${accept}`,
+          '\r\n',
+        ].join('\r\n')
+      );
+      sendUnmaskedServerFrame(socket, { type: 'event.ready', payload: { version: '1.6.0' } });
+
+      let buf = Buffer.alloc(0);
+      socket.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.length >= 2) {
+          const opcode = buf[0] & 0x0f;
+          const masked = (buf[1] & 0x80) !== 0;
+          let len = buf[1] & 0x7f;
+          let off = 2;
+          if (len === 126) {
+            if (buf.length < 4) return;
+            len = buf.readUInt16BE(2);
+            off = 4;
+          }
+          const mask = masked ? buf.subarray(off, off + 4) : null;
+          if (masked) off += 4;
+          if (buf.length < off + len) return;
+          let payload = buf.subarray(off, off + len);
+          buf = buf.subarray(off + len);
+          if (opcode === 0x08) {
+            socket.end();
+            return;
+          }
+          if (opcode === 0x09) continue;
+          if (masked && mask) {
+            const out = Buffer.from(payload);
+            for (let i = 0; i < out.length; i++) out[i] ^= mask[i & 3];
+            payload = out;
+          }
+          if (opcode === 0x01) {
+            const msg = JSON.parse(payload.toString('utf8'));
+            received.push(msg);
+            if (msg.type === 'request.get_accounts_with_tokens') {
+              sendUnmaskedServerFrame(socket, {
+                type: 'response.accounts_with_tokens',
+                payload: {
+                  request_id: msg.payload.request_id,
+                  current_account_id: 'acc-alpha',
+                  accounts: [
+                    {
+                      id: 'acc-alpha',
+                      email: 'alpha@example.com',
+                      access_token: 'ya29.ALPHA_TOK',
+                      refresh_token: '1//ALPHA_REFRESH',
+                      is_current: true,
+                    },
+                    {
+                      id: 'acc-beta',
+                      email: 'beta@example.com',
+                      access_token: 'ya29.BETA_TOK',
+                      refresh_token: '1//BETA_REFRESH',
+                      is_current: false,
+                    },
+                  ],
+                },
+              });
+            } else if (msg.type === 'request.automation') {
+              sendUnmaskedServerFrame(socket, {
+                type: 'response.automation',
+                payload: {
+                  requestId: msg.payload.requestId,
+                  ok: true,
+                  command: msg.payload.command,
+                },
+              });
+            }
+          }
+        }
+      });
+    });
+
+    const port = await new Promise((r) => srv.listen(0, '127.0.0.1', () => r(srv.address().port)));
+    fs.writeFileSync(
+      path.join(ckDir, 'server.json'),
+      JSON.stringify({ ws_port: port, pid: process.pid, auth_token: authToken, version: '1.6.0' }),
+      'utf8'
+    );
+
+    const busEvents = [];
+    const offBus = eventBus.onStateEvent((ev) => busEvents.push(ev));
+    const client = new cockpitWsClient.PersistentCockpitWsClient({
+      cockpitDir: ckDir,
+      heartbeatMs: 30000,
+      reconnect: false,
+    });
+
+    try {
+      const connected = await client.connect();
+      assert.strictEqual(connected, true);
+
+      const tokRes = await client.getAccountsWithTokens();
+      assert.strictEqual(tokRes.ok, true);
+      assert.strictEqual(tokRes.accounts.length, 2);
+      assert.strictEqual(tokRes.accounts[1].refreshToken, '1//BETA_REFRESH');
+
+      const autoRes = await client.sendAutomation({
+        operation: 'quota',
+        platform: 'antigravity',
+        accountId: 'acc-beta',
+        refresh: true,
+      });
+      assert.strictEqual(autoRes.ok, true);
+      const sentAuto = received.find((m) => m.type === 'request.automation');
+      assert.ok(sentAuto);
+      assert.strictEqual(sentAuto.payload.version, 1);
+      assert.strictEqual(sentAuto.payload.authToken, authToken);
+      assert.strictEqual(sentAuto.payload.command.operation, 'quota');
+      assert.strictEqual(sentAuto.payload.command.refresh, true);
+
+      // Server pushes event.data_changed & event.account_switched
+      const serverSock = [...sockets][0];
+      assert.ok(serverSock);
+      sendUnmaskedServerFrame(serverSock, { type: 'event.data_changed', payload: { reason: 'quota_sync' } });
+      sendUnmaskedServerFrame(serverSock, {
+        type: 'event.account_switched',
+        payload: { account_id: 'acc-beta', current_account_id: 'acc-beta' },
+      });
+
+      await new Promise((r) => setTimeout(r, 80));
+      assert.ok(busEvents.some((e) => e.type === 'cockpit:changed' && e.payload.event === 'data_changed'));
+      assert.ok(busEvents.some((e) => e.type === 'cockpit:switched' && e.payload.account_id === 'acc-beta'));
+    } finally {
+      offBus();
+      client.close();
+      for (const s of sockets) s.destroy();
+      await new Promise((r) => srv.close(() => r()));
+      fs.rmSync(ckDir, { recursive: true, force: true });
+    }
+  }
+);
+
+test(
+  '3. codex-manager: rotated refresh_token vault protection & shared CODEX_HOME asset sync',
+  { skip: !codexManager ? 'src/providers/codex-manager.js not merged in this worktree' : false },
+  async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'v100-codex-'));
+    try {
+      const vaultDir = path.join(tmpRoot, 'vault');
+      const targetHome = path.join(tmpRoot, 'target-codex');
+      const profileA = path.join(tmpRoot, 'prof-a');
+      const profileB = path.join(tmpRoot, 'prof-b');
+      fs.mkdirSync(targetHome, { recursive: true });
+      fs.mkdirSync(profileA, { recursive: true });
+      fs.mkdirSync(profileB, { recursive: true });
+
+      const makeJwt = (email) =>
+        `hdr.${Buffer.from(JSON.stringify({ email, 'https://api.openai.com/auth': { chatgpt_plan_type: 'pro' } })).toString('base64url')}.sig`;
+
+      // Target currently holds rotated refresh_token for alpha@example.com with newer last_refresh
+      fs.writeFileSync(
+        path.join(targetHome, 'auth.json'),
+        JSON.stringify({
+          last_refresh: '2026-12-05T12:00:00Z',
+          tokens: {
+            id_token: makeJwt('alpha@example.com'),
+            access_token: 'AT_ROTATED_NEW',
+            refresh_token: 'RT_ROTATED_NEW',
+          },
+        }),
+        'utf8'
+      );
+
+      // Profile B auth.json
+      fs.writeFileSync(
+        path.join(profileB, 'auth.json'),
+        JSON.stringify({
+          last_refresh: '2026-12-05T10:00:00Z',
+          tokens: {
+            id_token: makeJwt('beta@example.com'),
+            access_token: 'AT_BETA',
+            refresh_token: 'RT_BETA',
+          },
+        }),
+        'utf8'
+      );
+
+      // Switch to B: must snapshot outgoing alpha (RT_ROTATED_NEW) into vault and back up auth.json.bak
+      const sw1 = await codexManager.switchCodexAuthAsync(profileB, targetHome, { vaultDir });
+      assert.strictEqual(sw1.ok, true);
+      assert.strictEqual(sw1.email, 'beta@example.com');
+      assert.strictEqual(sw1.backedUp, true);
+      const alphaSnap = codexManager.readCodexVaultSnapshot('alpha@example.com', { vaultDir });
+      assert.ok(alphaSnap);
+      assert.strictEqual(alphaSnap.auth.tokens.refresh_token, 'RT_ROTATED_NEW');
+
+      // Now switch back to stale Profile A (older last_refresh & stale refresh_token) -> vault MUST protect RT_ROTATED_NEW!
+      fs.writeFileSync(
+        path.join(profileA, 'auth.json'),
+        JSON.stringify({
+          last_refresh: '2026-12-05T08:00:00Z',
+          tokens: {
+            id_token: makeJwt('alpha@example.com'),
+            access_token: 'AT_STALE_OLD',
+            refresh_token: 'RT_STALE_OLD',
+          },
+        }),
+        'utf8'
+      );
+      const sw2 = await codexManager.switchCodexAuthAsync(profileA, targetHome, { vaultDir });
+      assert.strictEqual(sw2.ok, true);
+      assert.strictEqual(sw2.email, 'alpha@example.com');
+      const writtenAlpha = JSON.parse(fs.readFileSync(path.join(targetHome, 'auth.json'), 'utf8'));
+      assert.strictEqual(writtenAlpha.tokens.refresh_token, 'RT_ROTATED_NEW');
+      assert.strictEqual(writtenAlpha.tokens.access_token, 'AT_ROTATED_NEW');
+
+      // Shared asset sync: AGENTS.md, rules/, skills/ copied without overwriting auth.json or newer files
+      const defaultHome = path.join(tmpRoot, 'default-codex');
+      const isoHome = path.join(tmpRoot, 'isolated-codex');
+      fs.mkdirSync(path.join(defaultHome, 'rules'), { recursive: true });
+      fs.mkdirSync(path.join(defaultHome, 'skills', 'demo'), { recursive: true });
+      fs.mkdirSync(isoHome, { recursive: true });
+      fs.writeFileSync(path.join(defaultHome, 'AGENTS.md'), '# Shared Agents\n', 'utf8');
+      fs.writeFileSync(path.join(defaultHome, 'auth.json'), JSON.stringify({ secret: 'DO_NOT_COPY' }), 'utf8');
+      fs.writeFileSync(path.join(defaultHome, 'rules', 'r1.md'), 'rule 1', 'utf8');
+      fs.writeFileSync(path.join(defaultHome, 'skills', 'demo', 'SKILL.md'), 'skill 1', 'utf8');
+
+      // Pre-populate isoHome/auth.json + newer AGENTS.md
+      fs.writeFileSync(path.join(isoHome, 'auth.json'), JSON.stringify({ email: 'iso@example.com' }), 'utf8');
+      fs.writeFileSync(path.join(isoHome, 'AGENTS.md'), '# Newer Isolated Agents\n', 'utf8');
+      const future = new Date(Date.now() + 60000);
+      fs.utimesSync(path.join(isoHome, 'AGENTS.md'), future, future);
+
+      const syncRes = codexManager.ensureSharedCodexAssets(isoHome, defaultHome);
+      assert.strictEqual(syncRes.ok, true);
+      assert.strictEqual(JSON.parse(fs.readFileSync(path.join(isoHome, 'auth.json'), 'utf8')).email, 'iso@example.com');
+      assert.strictEqual(fs.readFileSync(path.join(isoHome, 'AGENTS.md'), 'utf8'), '# Newer Isolated Agents\n');
+      assert.strictEqual(fs.readFileSync(path.join(isoHome, 'rules', 'r1.md'), 'utf8'), 'rule 1');
+      assert.strictEqual(fs.readFileSync(path.join(isoHome, 'skills', 'demo', 'SKILL.md'), 'utf8'), 'skill 1');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }
+);
+
+test(
+  '4. multi-dispatch + ls-daemon-registry: one-click parallel dual-window OAuth seeding & RPC dispatch',
+  {
+    skip:
+      !multiDispatch || !lsDaemonRegistry || !vscdbInjector
+        ? 'orchestrator/multi-dispatch.js or providers not merged in this worktree'
+        : false,
+  },
+  async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'v100-dispatch-'));
+    const daemonDir = path.join(tmpRoot, 'daemon');
+    const projDir = path.join(tmpRoot, 'project');
+    const betaProfileDir = path.join(tmpRoot, 'beta-profile');
+    fs.mkdirSync(daemonDir, { recursive: true });
+    fs.mkdirSync(projDir, { recursive: true });
+    fs.mkdirSync(betaProfileDir, { recursive: true });
+
+    const alphaCalls = [];
+    const betaCalls = [];
+    const alphaSrv = startLoopbackDaemonMock({
+      email: 'alpha@example.com',
+      onCreateConversation: (b, id) => alphaCalls.push({ b, id }),
+    });
+    const betaSrv = startLoopbackDaemonMock({
+      email: 'beta@example.com',
+      onCreateConversation: (b, id) => betaCalls.push({ b, id }),
+    });
+
+    const alphaPort = await alphaSrv.listen();
+    const betaPort = await betaSrv.listen();
+
+    // Initially only alpha daemon is registered
+    fs.writeFileSync(
+      path.join(daemonDir, 'hub_alpha.json'),
+      JSON.stringify({ pid: process.pid, httpPort: alphaPort, csrfToken: 'csrf-alpha' }),
+      'utf8'
+    );
+
+    try {
+      const catalog = [
+        {
+          id: 'ag-default',
+          label: 'Alpha Main',
+          email: 'alpha@example.com',
+          provider: 'antigravity',
+          authMode: 'ag-default',
+          cockpitAccountId: 'ck-alpha',
+          isCurrent: true,
+          readyState: 'ready',
+          isReady: true,
+          cockpitReady: true,
+          canActivate: true,
+          canSwitchAndPin: true,
+          canAutoSeedWindow: true,
+          loggedIn: true,
+          canPin: true,
+          models: [{ id: 'gemini-4-hydrogen-high' }],
+          availableModels: [{ id: 'gemini-4-hydrogen-high' }],
+        },
+        {
+          id: 'ag-ck-beta',
+          label: 'Beta Secondary',
+          email: 'beta@example.com',
+          provider: 'antigravity',
+          authMode: 'ag-profile',
+          profileDir: betaProfileDir,
+          cockpitAccountId: 'ck-beta',
+          isCurrent: false,
+          readyState: 'ready',
+          isReady: true,
+          cockpitReady: true,
+          canActivate: true,
+          canSwitchAndPin: true,
+          canAutoSeedWindow: true,
+          loggedIn: false,
+          canPin: false,
+          models: [{ id: 'claude-opus-5-5-high' }],
+          availableModels: [{ id: 'claude-opus-5-5-high' }],
+        },
+      ];
+
+      let openedSecondaryNick = null;
+      const res = await multiDispatch.dispatchChatCore(
+        {
+          title: 'Parallel Dual Window Dispatch',
+          project: projDir,
+          agents: [
+            { name: 'lead-a', nickId: 'ag-default', model: 'gemini-4-hydrogen-high', mission: 'Build backend' },
+            { name: 'lead-b', nickId: 'ag-ck-beta', model: 'claude-opus-5-5-high', mission: 'Build UI' },
+          ],
+        },
+        {
+          selftest: true,
+          daemonDir,
+          env: {},
+          secondaryWaitTimeoutMs: 3000,
+          secondaryWaitPollMs: 50,
+          status: {
+            resolveNickCatalog: async () => catalog,
+            redactSecrets: (s) => String(s || ''),
+            getCodexStatus: async () => ({ loggedIn: false }),
+          },
+          store: {
+            ...store,
+            loadNicks: () => [],
+            loadModels: () => ({ models: [{ id: 'gemini-4-hydrogen-high' }, { id: 'claude-opus-5-5-high' }] }),
+            availableModels: (ms) => ms,
+          },
+          cockpit: {
+            switchCockpitAccount: async () => ({ ok: true }),
+          },
+          cockpitWsClient: {
+            getAccountsWithTokens: async () => ({
+              ok: true,
+              accounts: [
+                {
+                  id: 'ck-beta',
+                  email: 'beta@example.com',
+                  name: 'Beta Secondary',
+                  accessToken: 'ya29.BETA_ACCESS',
+                  refreshToken: '1//BETA_SEEDED_REFRESH',
+                  expiryTimestamp: 1796500000,
+                },
+              ],
+            }),
+          },
+          vscdbInjector: {
+            injectAccountToProfile: (dir, acct) => vscdbInjector.injectAccountToProfile(dir, acct, { copyTemplate: false }),
+          },
+          surfaceLauncher: {
+            openIsolatedAntigravity: (nick) => {
+              openedSecondaryNick = nick;
+              // Simulate isolated Antigravity window booting its daemon shortly after launch
+              setTimeout(() => {
+                fs.writeFileSync(
+                  path.join(daemonDir, 'hub_beta.json'),
+                  JSON.stringify({ pid: process.pid, httpPort: betaPort, csrfToken: 'csrf-beta' }),
+                  'utf8'
+                );
+              }, 30);
+            },
+            bringAgToFront: () => false,
+          },
+          lsDaemonRegistry,
+          ag: lsDaemonRegistry,
+        }
+      );
+
+      assert.strictEqual(res.ok, true);
+      assert.strictEqual(res.pushed, true);
+      assert.ok(res.conversationId && res.conversationId.startsWith('conv-alpha-'));
+      assert.strictEqual(res.hasSecondaryWindow, true);
+      assert.ok(openedSecondaryNick && openedSecondaryNick.id === 'ag-ck-beta');
+      assert.strictEqual(alphaCalls.length, 1);
+      assert.strictEqual(betaCalls.length, 1);
+
+      assert.ok(Array.isArray(res.secondarySessions) && res.secondarySessions.length === 1);
+      const sec = res.secondarySessions[0];
+      assert.strictEqual(sec.nickId, 'ag-ck-beta');
+      assert.strictEqual(sec.email, 'beta@example.com');
+      assert.strictEqual(sec.pushed, true);
+      assert.ok(sec.conversationId && sec.conversationId.startsWith('conv-beta-'));
+      assert.strictEqual(sec.daemonPid, process.pid);
+
+      const seededDbPath = path.join(betaProfileDir, 'User', 'globalStorage', 'state.vscdb');
+      assert.strictEqual(vscdbInjector.extractRefreshTokenFromVscdb(seededDbPath), '1//BETA_SEEDED_REFRESH');
+    } finally {
+      await alphaSrv.close();
+      await betaSrv.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }
+);
+
+test(
+  '5. session-watcher: RUNNING -> IDLE transitions task to done and stops .unref() timer cleanly',
+  { skip: !sessionWatcher || !lsDaemonRegistry ? 'src/orchestrator/session-watcher.js not merged in this worktree' : false },
+  async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'v100-watcher-'));
+    const daemonDir = path.join(tmpRoot, 'daemon');
+    const brainRoot = path.join(tmpRoot, 'brain');
+    fs.mkdirSync(daemonDir, { recursive: true });
+    fs.mkdirSync(brainRoot, { recursive: true });
+
+    let currentRunState = 'RUN_STATE_RUNNING';
+    const srv = startLoopbackDaemonMock({
+      email: 'watch@example.com',
+      getRunStateFn: () => currentRunState,
+    });
+    const port = await srv.listen();
+    fs.writeFileSync(
+      path.join(daemonDir, 'hub_watch.json'),
+      JSON.stringify({ pid: process.pid, httpPort: port, csrfToken: 'csrf-watch' }),
+      'utf8'
+    );
+
+    let fakeTask = {
+      id: 'task-watch-1',
+      title: 'Watched Task',
+      status: 'running',
+      conversationId: 'conv-watch-0001',
+      secondarySessions: [],
+    };
+    const emitted = [];
+    const watcher = sessionWatcher.createSessionWatcher({
+      daemonDir,
+      brainRoot,
+      env: {},
+      intervalMs: 60000,
+      lsDaemonRegistry,
+      swarm: {
+        DEFAULT_BRAIN_ROOT: brainRoot,
+        inspectSwarmProgress: () => ({ hasSwarm: false, lastSeq: 0, hasCoordinatorDone: false, activeMembers: 0 }),
+      },
+      store: {
+        loadTasks: () => [fakeTask],
+        upsertTask: (patch) => {
+          fakeTask = { ...fakeTask, ...patch };
+          return fakeTask;
+        },
+      },
+      onEvent: (ev) => emitted.push(ev),
+    });
+
+    try {
+      watcher.start();
+      assert.strictEqual(watcher.isRunning(), true);
+
+      // Poll 1: RUNNING -> task remains running
+      const u1 = await watcher.pollOnce();
+      assert.strictEqual(u1.length, 1);
+      assert.strictEqual(u1[0].status, 'running');
+      assert.strictEqual(fakeTask.status, 'running');
+
+      // Poll 2: IDLE -> auto-transitions task to done
+      currentRunState = 'RUN_STATE_IDLE';
+      const u2 = await watcher.pollOnce();
+      assert.strictEqual(u2.length, 1);
+      assert.strictEqual(u2[0].status, 'done');
+      assert.strictEqual(fakeTask.status, 'done');
+      assert.ok(emitted.some((e) => e.type === 'task:progress' && e.payload.status === 'done'));
+
+      watcher.stop();
+      assert.strictEqual(watcher.isRunning(), false);
+    } finally {
+      watcher.stop();
+      await srv.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }
+);
