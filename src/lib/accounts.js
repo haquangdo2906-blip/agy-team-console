@@ -8,7 +8,6 @@ const status = require('./status');
 const office = require('./office');
 
 const LOCALAPPDATA = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-const ANTIGRAVITY_CMD = path.join(LOCALAPPDATA, 'Programs', 'Antigravity IDE', 'bin', 'antigravity.cmd');
 
 const PRESETS = ['anthropic', 'openai', 'openrouter', 'deepseek', 'groq', 'together', 'fireworks', 'gemini', 'qwen', 'zai', 'kimi'];
 
@@ -20,8 +19,107 @@ const PROVIDER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,40}$/;
 const ALIAS_RE = /^[a-z0-9][a-z0-9._-]{0,60}$/;
 const NICK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 
+const DIRTY_DESKTOP_ENV_EXACT = new Set([
+  'ELECTRON_RUN_AS_NODE',
+  'ELECTRON_NO_ATTACH_CONSOLE',
+  'ELECTRON_NO_ASAR',
+  'ELECTRON_ENABLE_LOGGING',
+  'ELECTRON_ENABLE_STACK_DUMPING',
+  'NODE_OPTIONS',
+  'CHROME_CRASHPAD_PIPE_NAME',
+  'VSCODE_NLS_CONFIG',
+  'VSCODE_PID',
+  'VSCODE_CWD',
+  'VSCODE_CLI',
+  'VSCODE_CODE_CACHE_PATH',
+  'VSCODE_ESM_ENTRYPOINT',
+  'VSCODE_HANDLES_UNCAUGHT_ERRORS',
+  'VSCODE_CRASH_REPORTER_PROCESS_TYPE',
+  'ANTIGRAVITY_LS_ADDRESS',
+  'ANTIGRAVITY_CSRF_TOKEN',
+  'ANTIGRAVITY_CONVERSATION_ID',
+  'ANTIGRAVITY_PROJECT_ID',
+  'AGY_SELFTEST_DEMO_ACCOUNTS',
+  'AGY_TEAM_SELFTEST_OUT',
+]);
+
+function stripLegacyByomEnv(baseEnv = process.env) {
+  const clean = { ...baseEnv };
+  for (const key of Object.keys(clean)) {
+    const upper = key.toUpperCase();
+    if (upper === 'CLOUD_CODE_URL' || upper === 'GOOGLE_GEMINI_BASE_URL' || upper === 'AICODE_ENDPOINT_URL') {
+      if (typeof clean[key] === 'string' && clean[key].includes('127.0.0.1:24180')) {
+        delete clean[key];
+      }
+    } else if (upper === 'GEMINI_API_KEY' && clean[key] === 'agy-byom-local') {
+      delete clean[key];
+    }
+  }
+  return clean;
+}
+
+/**
+ * Strip inherited Electron / VSCode / Antigravity internal variables and legacy BYOM proxy vars
+ * before launching external Electron apps or interactive CLI consoles.
+ */
+function cleanDesktopLaunchEnv(extraEnv = null, baseEnv = process.env) {
+  const clean = stripLegacyByomEnv(baseEnv || {});
+  for (const key of Object.keys(clean)) {
+    const upper = key.toUpperCase();
+    if (DIRTY_DESKTOP_ENV_EXACT.has(upper) || upper.startsWith('VSCODE_IPC_HOOK')) {
+      delete clean[key];
+    }
+  }
+  if (extraEnv && typeof extraEnv === 'object') {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      if (v === undefined) delete clean[k];
+      else clean[k] = String(v);
+    }
+  }
+  return clean;
+}
+
+function resolveSafeDirectory(dir) {
+  if (typeof dir !== 'string') return null;
+  const trimmed = dir.trim();
+  if (!trimmed || EXE_UNSAFE_RE.test(trimmed) || /\.asar(?:[\\/]|$)/i.test(trimmed)) {
+    return null;
+  }
+  try {
+    const resolved = path.resolve(trimmed);
+    if (EXE_UNSAFE_RE.test(resolved) || /\.asar(?:[\\/]|$)/i.test(resolved)) {
+      return null;
+    }
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+      return resolved;
+    }
+  } catch {
+    // ignore inaccessible directory
+  }
+  return null;
+}
+
+function resolveWorkspaceProjectDir(dir) {
+  const resolved = resolveSafeDirectory(dir);
+  if (!resolved) return null;
+  const normalized = resolved.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+  if (normalized.endsWith('\\.gemini\\antigravity\\conversations')) {
+    return null;
+  }
+  return resolved;
+}
+
+function isFileSafe(candidate) {
+  if (!candidate || typeof candidate !== 'string') return false;
+  try {
+    return fs.existsSync(candidate) && fs.statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /** Open a visible console window running an interactive login or CLI session. */
-function openConsole(title, exe, args = [], extraEnv = null) {
+function openConsole(title, exe, args = [], extraEnv = null, cwd = null) {
   if (typeof title !== 'string' || !title.trim() || !TITLE_RE.test(title)) {
     throw new Error('Tiêu đề cửa sổ không hợp lệ');
   }
@@ -44,14 +142,22 @@ function openConsole(title, exe, args = [], extraEnv = null) {
   if (extraEnv !== null && typeof extraEnv !== 'object') {
     throw new Error('Biến môi trường không hợp lệ');
   }
-  const argPart = args.length ? ` ${args.join(' ')}` : '';
-  const cmdline = `/c start "${title}" cmd.exe /k ""${exe}"${argPart}"`;
-  const child = spawn('cmd.exe', [cmdline], {
+
+  const validCwd = resolveSafeDirectory(cwd);
+  const homeCwd = resolveSafeDirectory(os.homedir());
+  const safeCwd = validCwd || homeCwd || os.homedir();
+  const quotedArgs = args.map((a) => `"${a}"`).join(' ');
+  const innerCmd = `title ${title} & "${exe}"${quotedArgs ? ` ${quotedArgs}` : ''}`;
+  const startDirPart = validCwd || homeCwd ? ` /d "${validCwd || homeCwd}"` : '';
+  const outerCmd = `"start "${title}"${startDirPart} cmd.exe /d /s /k "${innerCmd}""`;
+
+  const child = spawn('cmd.exe', ['/d', '/s', '/c', outerCmd], {
     detached: true,
     stdio: 'ignore',
-    windowsHide: false,
+    windowsHide: true,
     windowsVerbatimArguments: true,
-    env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
+    cwd: safeCwd,
+    env: cleanDesktopLaunchEnv(extraEnv),
   });
   child.on('error', () => {});
   child.unref();
@@ -76,35 +182,109 @@ function loginGitCredential() {
   return openConsole('Dang nhap Git IDE', 'git', ['credential-manager', 'github', 'login']);
 }
 
-function stripLegacyByomEnv(baseEnv = process.env) {
-  const clean = { ...baseEnv };
-  for (const key of ['CLOUD_CODE_URL', 'GOOGLE_GEMINI_BASE_URL', 'AICODE_ENDPOINT_URL']) {
-    if (typeof clean[key] === 'string' && clean[key].includes('127.0.0.1:24180')) {
-      delete clean[key];
+function bringWindowToFrontWin32(processHints = []) {
+  if (process.platform !== 'win32') return false;
+  if (
+    process.argv.includes('--selftest') ||
+    process.env.NODE_TEST_CONTEXT ||
+    process.env.AGY_SELFTEST_DEMO_ACCOUNTS === '1'
+  ) {
+    return false;
+  }
+  const hints = (Array.isArray(processHints) ? processHints : [processHints])
+    .filter((h) => typeof h === 'string' && TITLE_RE.test(h.trim()))
+    .map((h) => h.trim());
+  if (!hints.length) return false;
+
+  const psArray = hints.map((h) => `'${h.replace(/'/g, "''")}'`).join(',');
+  const psScript = [
+    `$hints = @(${psArray})`,
+    `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class AgyWin32Fg { [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow); [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd); }' -ErrorAction SilentlyContinue`,
+    `$ws = New-Object -ComObject WScript.Shell`,
+    `for ($attempt = 0; $attempt -lt 5; $attempt++) {`,
+    `  $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and $_.ProcessName -ne 'AGY Team Console' }`,
+    `  foreach ($h in $hints) {`,
+    `    $m = $null`,
+    `    if ($h -eq 'Antigravity IDE') {`,
+    `      $m = $procs | Where-Object { $_.ProcessName -eq 'Antigravity IDE' -or ($_.Path -and $_.Path -like '*\\Antigravity IDE\\*') } | Select-Object -First 1`,
+    `    } elseif ($h -eq 'Antigravity') {`,
+    `      $m = $procs | Where-Object { $_.ProcessName -eq 'Antigravity' -and (-not $_.Path -or $_.Path -notlike '*\\Antigravity IDE\\*') } | Select-Object -First 1`,
+    `    } else {`,
+    `      $m = $procs | Where-Object { $_.ProcessName -eq $h -or $_.MainWindowTitle -like "*$h*" } | Select-Object -First 1`,
+    `    }`,
+    `    if ($m) {`,
+    `      if ([AgyWin32Fg]::IsIconic($m.MainWindowHandle)) { [void][AgyWin32Fg]::ShowWindowAsync($m.MainWindowHandle, 9) } else { [void][AgyWin32Fg]::ShowWindowAsync($m.MainWindowHandle, 5) }`,
+    `      [void]$ws.AppActivate($m.Id)`,
+    `      [void][AgyWin32Fg]::SetForegroundWindow($m.MainWindowHandle)`,
+    `      exit 0`,
+    `    }`,
+    `  }`,
+    `  Start-Sleep -Milliseconds 220`,
+    `}`,
+    `foreach ($h in $hints) { if ($ws.AppActivate($h)) { exit 0 } }`,
+  ].join('; ');
+
+  const timer = setTimeout(() => {
+    try {
+      const child = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
+        {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+        }
+      );
+      child.on('error', () => {});
+      child.unref();
+    } catch {
+      // ignore focus helper errors
     }
+  }, 350);
+  if (timer && typeof timer.unref === 'function') timer.unref();
+  return true;
+}
+
+function bringAgToFront() {
+  return bringWindowToFrontWin32(['Antigravity', 'Antigravity IDE']);
+}
+
+function spawnDesktopBinary(exePath, args = [], cwd = null, extraEnv = null) {
+  const safeCwd = resolveSafeDirectory(cwd) || resolveSafeDirectory(os.homedir()) || os.homedir();
+  const childEnv = cleanDesktopLaunchEnv(extraEnv);
+  if (/\.(?:cmd|bat)$/i.test(exePath)) {
+    if (EXE_UNSAFE_RE.test(exePath) || args.some((a) => typeof a !== 'string' || EXE_UNSAFE_RE.test(a))) {
+      throw new Error('Tham số thực thi script không hợp lệ');
+    }
+    const quotedArgs = args.map((a) => `"${a}"`).join(' ');
+    const cmdLine = `""${exePath}"${quotedArgs ? ` ${quotedArgs}` : ''}"`;
+    const child = spawn('cmd.exe', ['/d', '/s', '/c', cmdLine], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+      cwd: safeCwd,
+      env: childEnv,
+    });
+    child.on('error', () => {});
+    child.unref();
+    return;
   }
-  if (clean.GEMINI_API_KEY === 'agy-byom-local') {
-    delete clean.GEMINI_API_KEY;
-  }
-  return clean;
+  const child = spawn(exePath, args, {
+    detached: true,
+    stdio: 'ignore',
+    cwd: safeCwd,
+    env: childEnv,
+  });
+  child.on('error', () => {});
+  child.unref();
 }
 
 function openApp(exePath) {
   if (!fs.existsSync(exePath)) throw new Error(`Không tìm thấy ${exePath}`);
-  const child = spawn(exePath, [], {
-    detached: true,
-    stdio: 'ignore',
-    env: stripLegacyByomEnv(process.env),
-  });
-  child.on('error', () => {});
-  child.unref();
+  spawnDesktopBinary(exePath, [], os.homedir());
   return { ok: true };
 }
-
-const AG_APP = path.join(LOCALAPPDATA, 'Programs', 'antigravity', 'Antigravity.exe');
-const AG_IDE_EXE = path.join(LOCALAPPDATA, 'Programs', 'Antigravity IDE', 'Antigravity.exe');
-const AG_ALT_EXE = path.join(LOCALAPPDATA, 'Antigravity', 'Antigravity.exe');
-const AG_PF_EXE = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Antigravity', 'Antigravity.exe');
 
 const COCKPIT_TOOLS_URL = 'https://github.com/jlcodes99/cockpit-tools';
 const VERIFY_GOOGLE_URL = 'https://accounts.google.com/AccountChooser';
@@ -184,7 +364,7 @@ async function verifyNickWeb(nick) {
     throw new Error('Hồ sơ nick không hợp lệ');
   }
   let isolatedOpened = false;
-  if (nick && nick.authMode === 'ag-profile' && (resolveAntigravityExe() || fs.existsSync(ANTIGRAVITY_CMD))) {
+  if (nick && nick.authMode === 'ag-profile' && (resolveAgAgentExe() || resolveAgIdeExe())) {
     openIsolatedAntigravity(nick);
     isolatedOpened = true;
   }
@@ -197,9 +377,109 @@ async function verifyNickWeb(nick) {
   };
 }
 
-function resolveAntigravityExe() {
-  for (const candidate of [AG_APP, AG_ALT_EXE, AG_IDE_EXE, AG_PF_EXE]) {
-    if (candidate && fs.existsSync(candidate)) return candidate;
+/**
+ * Resolve Antigravity IDE binary ONLY inside `Antigravity IDE` installation directories.
+ * Never returns the standalone Antigravity Agent (`Programs\antigravity\Antigravity.exe`).
+ */
+function resolveAgIdeExe(opts = {}) {
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const localAppData =
+    safeOpts.localAppData !== undefined ? safeOpts.localAppData : process.env.LOCALAPPDATA || LOCALAPPDATA;
+  const programFiles =
+    safeOpts.programFiles !== undefined ? safeOpts.programFiles : process.env.ProgramFiles || 'C:\\Program Files';
+  const programFilesX86 =
+    safeOpts.programFilesX86 !== undefined
+      ? safeOpts.programFilesX86
+      : process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+
+  const ideRoots = [];
+  if (localAppData) ideRoots.push(path.join(localAppData, 'Programs', 'Antigravity IDE'));
+  if (programFiles) ideRoots.push(path.join(programFiles, 'Antigravity IDE'));
+  if (programFilesX86) ideRoots.push(path.join(programFilesX86, 'Antigravity IDE'));
+
+  const relativePriority = [
+    ['Antigravity IDE.exe'],
+    ['Antigravity.exe'],
+    ['bin', 'antigravity-ide.cmd'],
+    ['bin', 'antigravity.cmd'],
+  ];
+
+  for (const relParts of relativePriority) {
+    for (const root of ideRoots) {
+      const candidate = path.join(root, ...relParts);
+      if (isFileSafe(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve standalone Antigravity Agent desktop app (`Antigravity.exe`),
+ * strictly excluding `Antigravity IDE` directories.
+ */
+function resolveAgAgentExe(opts = {}) {
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const localAppData =
+    safeOpts.localAppData !== undefined ? safeOpts.localAppData : process.env.LOCALAPPDATA || LOCALAPPDATA;
+  const programFiles =
+    safeOpts.programFiles !== undefined ? safeOpts.programFiles : process.env.ProgramFiles || 'C:\\Program Files';
+  const programFilesX86 =
+    safeOpts.programFilesX86 !== undefined
+      ? safeOpts.programFilesX86
+      : process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+
+  const candidates = [];
+  if (localAppData) {
+    candidates.push(
+      path.join(localAppData, 'Programs', 'antigravity', 'Antigravity.exe'),
+      path.join(localAppData, 'Antigravity', 'Antigravity.exe')
+    );
+  }
+  if (programFiles) {
+    candidates.push(path.join(programFiles, 'Antigravity', 'Antigravity.exe'));
+  }
+  if (programFilesX86) {
+    candidates.push(path.join(programFilesX86, 'Antigravity', 'Antigravity.exe'));
+  }
+
+  for (const candidate of candidates) {
+    if (!candidate || /antigravity ide/i.test(candidate)) continue;
+    if (isFileSafe(candidate)) return candidate;
+  }
+  return null;
+}
+
+function resolveAntigravityExe(opts = {}) {
+  return resolveAgAgentExe(opts);
+}
+
+/**
+ * Resolve Antigravity CLI (`agy.exe`) across standard install locations and PATH.
+ */
+function resolveAgCliExe(opts = {}) {
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const localAppData =
+    safeOpts.localAppData !== undefined ? safeOpts.localAppData : process.env.LOCALAPPDATA || LOCALAPPDATA;
+  const pathEnv = safeOpts.pathEnv !== undefined ? safeOpts.pathEnv : process.env.PATH;
+
+  const candidates = [];
+  if (localAppData) {
+    candidates.push(
+      path.join(localAppData, 'agy', 'bin', 'agy.exe'),
+      path.join(localAppData, 'Programs', 'antigravity', 'bin', 'agy.exe'),
+      path.join(localAppData, 'Programs', 'Antigravity IDE', 'bin', 'agy.exe')
+    );
+  }
+  for (const candidate of candidates) {
+    if (isFileSafe(candidate)) return candidate;
+  }
+
+  const pathDirs = String(pathEnv || '')
+    .split(path.delimiter)
+    .filter(Boolean);
+  for (const dir of pathDirs) {
+    const full = path.join(dir, 'agy.exe');
+    if (isFileSafe(full)) return full;
   }
   return null;
 }
@@ -223,55 +503,73 @@ function resolveGcloudExe() {
   return null;
 }
 
-function openAntigravity() {
-  const exe = resolveAntigravityExe();
-  if (exe) return openApp(exe);
-  if (!fs.existsSync(ANTIGRAVITY_CMD)) throw new Error('Không tìm thấy Antigravity IDE');
-  const child = spawn('cmd.exe', ['/c', ANTIGRAVITY_CMD], {
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: true,
-    env: stripLegacyByomEnv(process.env),
-  });
-  child.on('error', () => {});
-  child.unref();
-  return { ok: true };
+function openAgIde(opts = {}) {
+  const safeOpts = typeof opts === 'string' ? { projectDir: opts } : opts && typeof opts === 'object' ? opts : {};
+  const exe = resolveAgIdeExe(safeOpts);
+  if (!exe) {
+    throw new Error('Không tìm thấy Antigravity IDE trên máy');
+  }
+  const validProjectDir = resolveWorkspaceProjectDir(safeOpts.projectDir);
+  const ideArgs = [];
+  if (safeOpts.newWindow) ideArgs.push('--new-window');
+  if (validProjectDir) ideArgs.push(validProjectDir);
+  spawnDesktopBinary(exe, ideArgs, validProjectDir || os.homedir());
+  bringWindowToFrontWin32(['Antigravity IDE']);
+  return {
+    ok: true,
+    surface: 'ide',
+    exe,
+    hint: 'Đã mở Antigravity IDE!',
+  };
 }
 
-function openAgentApp() {
-  const exe = resolveAntigravityExe();
-  if (exe) return openApp(exe);
-  if (fs.existsSync(ANTIGRAVITY_CMD)) return openAntigravity();
-  throw new Error('Không tìm thấy Antigravity trên máy');
+function openAgentApp(opts = {}) {
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const exe = resolveAgAgentExe(safeOpts);
+  if (!exe) {
+    throw new Error('Không tìm thấy AG Agent gốc (Antigravity.exe) trên máy');
+  }
+  const agentArgs = safeOpts.newWindow ? ['--new-window'] : [];
+  spawnDesktopBinary(exe, agentArgs, os.homedir());
+  bringWindowToFrontWin32(['Antigravity']);
+  return {
+    ok: true,
+    surface: 'agent',
+    exe,
+    hint: 'Đã mở AG Agent gốc (Antigravity App)!',
+  };
+}
+
+function openAgCli(opts = {}) {
+  const safeOpts = typeof opts === 'string' ? { projectDir: opts } : opts && typeof opts === 'object' ? opts : {};
+  const cliExe = resolveAgCliExe(safeOpts);
+  if (!cliExe) {
+    throw new Error('Không tìm thấy Antigravity CLI (agy.exe) trên máy');
+  }
+  const validProjectDir = resolveWorkspaceProjectDir(safeOpts.projectDir);
+  openConsole('Antigravity CLI', cliExe, [], null, validProjectDir || os.homedir());
+  return {
+    ok: true,
+    surface: 'cli',
+    exe: cliExe,
+    hint: 'Đã mở cửa sổ Antigravity CLI (agy)!',
+  };
+}
+
+function openAntigravity(opts = {}) {
+  return openAgentApp(opts);
 }
 
 function openIsolatedAntigravity(nick) {
   const profileDir = resolveProfileDir(nick);
   fs.mkdirSync(path.join(profileDir, 'User'), { recursive: true });
-  const exe = resolveAntigravityExe();
-  const childEnv = stripLegacyByomEnv(process.env);
-  if (exe) {
-    const child = spawn(exe, ['--user-data-dir', profileDir, '--new-window'], {
-      detached: true,
-      stdio: 'ignore',
-      env: childEnv,
-    });
-    child.on('error', () => {});
-    child.unref();
-    return { ok: true, profileDir };
+  const exe = resolveAgAgentExe() || resolveAgIdeExe();
+  if (!exe) {
+    throw new Error('Không tìm thấy Antigravity.exe để mở cửa sổ độc lập');
   }
-  if (fs.existsSync(ANTIGRAVITY_CMD)) {
-    const child = spawn('cmd.exe', ['/c', ANTIGRAVITY_CMD, '--user-data-dir', profileDir, '--new-window'], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-      env: childEnv,
-    });
-    child.on('error', () => {});
-    child.unref();
-    return { ok: true, profileDir };
-  }
-  throw new Error('Không tìm thấy Antigravity.exe để mở cửa sổ độc lập');
+  spawnDesktopBinary(exe, ['--user-data-dir', profileDir, '--new-window'], os.homedir());
+  bringWindowToFrontWin32(['Antigravity', 'Antigravity IDE']);
+  return { ok: true, profileDir };
 }
 
 function openNickWindow(nick) {
@@ -303,7 +601,7 @@ function openNickWindow(nick) {
 
   if (authMode === 'ag-adc') {
     const profileDir = resolveProfileDir(nick);
-    const agyExe = fs.existsSync(status.PATHS.agy) ? status.PATHS.agy : 'agy';
+    const agyExe = resolveAgCliExe() || (fs.existsSync(status.PATHS.agy) ? status.PATHS.agy : 'agy');
     const extraEnv = { CLOUDSDK_CONFIG: profileDir };
     if (nick.gcpProject) extraEnv.GOOGLE_CLOUD_QUOTA_PROJECT = String(nick.gcpProject);
     const r = openConsole('Antigravity ADC', agyExe, [], extraEnv);
@@ -363,13 +661,13 @@ async function surfaceLogin(provider, surface, info = {}) {
   switch (key) {
     case 'antigravity:ide':
     case 'claude:ide':
-      return { ...openAntigravity(), hint: 'Đăng nhập trong Antigravity IDE vừa mở.' };
+      return openAgIde({ projectDir: safeInfo.projectDir });
     case 'antigravity:agent':
     case 'claude:agent':
-      return { ...openAgentApp(), hint: 'Đăng nhập trong app Antigravity vừa mở.' };
+      return openAgentApp();
     case 'antigravity:cli':
     case 'claude:cli':
-      return { ...openConsole('Dang nhap Antigravity CLI', fs.existsSync(status.PATHS.agy) ? status.PATHS.agy : 'agy', []), hint: 'Làm theo hướng dẫn đăng nhập trong cửa sổ agy.' };
+      return openAgCli({ projectDir: safeInfo.projectDir });
     case 'gpt:cli':
     case 'gpt:agent':
     case 'chatgpt:cli':
@@ -553,9 +851,8 @@ async function loginNick(nick) {
           hint: 'Đã mở Antigravity #1 (Chính). Đăng nhập hoặc mở khung chat trực tiếp trong app.',
         };
       } catch {
-        const agyExe = fs.existsSync(status.PATHS.agy) ? status.PATHS.agy : 'agy';
         return {
-          ...openConsole('Dang nhap Antigravity CLI', agyExe, []),
+          ...openAgCli(),
           hint: 'Làm theo hướng dẫn đăng nhập trong cửa sổ agy.',
         };
       }
@@ -568,14 +865,23 @@ async function loginNick(nick) {
 module.exports = {
   PRESETS,
   VERIFY_GOOGLE_URL,
+  cleanDesktopLaunchEnv,
+  bringWindowToFrontWin32,
+  bringAgToFront,
   openConsole,
   loginChatGPT,
   loginCodex,
   loginGitHub,
+  openAgIde,
+  openAgAgent: openAgentApp,
+  openAgCli,
   openAntigravity,
   openAgentApp,
   openIsolatedAntigravity,
   openNickWindow,
+  resolveAgIdeExe,
+  resolveAgAgentExe,
+  resolveAgCliExe,
   resolveAntigravityExe,
   resolveCockpitToolsExe,
   openCockpitTools,

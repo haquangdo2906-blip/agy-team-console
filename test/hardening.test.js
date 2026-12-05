@@ -131,9 +131,139 @@ test('antigravity.getLsInfo and ping fail gracefully when LS env is absent', asy
   assert.match(p.error, /Không có kết nối Antigravity/);
 });
 
-test('accounts input validation rejects invalid presets, model ids, keys, and actions', async () => {
+test('accounts input validation rejects invalid presets, model ids, keys, actions, and openConsole metacharacters', async () => {
   await assert.rejects(() => accounts.addApiProvider({ preset: 'bad-preset', model: 'gpt-x', apiKey: '12345678' }), /Preset/);
   await assert.rejects(() => accounts.addApiProvider({ preset: 'openai', model: 'bad model!', apiKey: '12345678' }), /Model ID/);
   await assert.rejects(() => accounts.addApiProvider({ preset: 'openai', model: 'gpt-4.1', apiKey: 'short' }), /API key/);
   await assert.rejects(() => accounts.chatgptAction('rm-rf', 'acc-1'), /Hành động không hợp lệ/);
+
+  assert.throws(() => accounts.openConsole('Bad"Title&calc', 'cmd.exe', []), /Tiêu đề/i);
+  assert.throws(() => accounts.openConsole('Valid Title', 'bad&exe.exe', []), /Đường dẫn thực thi/i);
+  assert.throws(() => accounts.openConsole('Valid Title', 'relative with space', []), /Đường dẫn thực thi/i);
+  assert.throws(() => accounts.openConsole('Valid Title', 'cmd.exe', ['--ok', 'bad|calc']), /Tham số không hợp lệ/i);
+  assert.throws(() => accounts.openConsole('Valid Title', 'cmd.exe', ['arg with space']), /Tham số không hợp lệ/i);
+  assert.throws(() => accounts.openConsole('Valid Title', 'cmd.exe', [], 'not-an-object'), /Biến môi trường/i);
+});
+
+test('resolveAgIdeExe, resolveAgAgentExe, and resolveAgCliExe strictly separate IDE, Agent, and CLI binaries', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-surface-bins-'));
+  const localAppData = path.join(root, 'Local');
+  const programFiles = path.join(root, 'ProgramFiles');
+  const programFilesX86 = path.join(root, 'ProgramFilesX86');
+  const pathBin = path.join(root, 'PathBin');
+  fs.mkdirSync(localAppData, { recursive: true });
+  fs.mkdirSync(programFiles, { recursive: true });
+  fs.mkdirSync(programFilesX86, { recursive: true });
+  fs.mkdirSync(pathBin, { recursive: true });
+
+  const opts = { localAppData, programFiles, programFilesX86, pathEnv: '' };
+
+  // Empty directories -> all resolvers return null
+  assert.strictEqual(accounts.resolveAgIdeExe(opts), null);
+  assert.strictEqual(accounts.resolveAgAgentExe(opts), null);
+  assert.strictEqual(accounts.resolveAntigravityExe(opts), null);
+  assert.strictEqual(accounts.resolveAgCliExe(opts), null);
+
+  // 1) Install ONLY standalone AG Agent (`Programs\antigravity\Antigravity.exe`) -> IDE resolver MUST NOT return it!
+  const agentExe = path.join(localAppData, 'Programs', 'antigravity', 'Antigravity.exe');
+  fs.mkdirSync(path.dirname(agentExe), { recursive: true });
+  fs.writeFileSync(agentExe, 'MZ-agent', 'utf8');
+
+  assert.strictEqual(accounts.resolveAgAgentExe(opts), agentExe);
+  assert.strictEqual(accounts.resolveAntigravityExe(opts), agentExe);
+  assert.strictEqual(accounts.resolveAgIdeExe(opts), null, 'resolveAgIdeExe must never return standalone Agent binary');
+
+  // 2) Test IDE fallback chain inside `Antigravity IDE`: cmd -> Antigravity.exe -> Antigravity IDE.exe
+  const ideDir = path.join(localAppData, 'Programs', 'Antigravity IDE');
+  const ideBinDir = path.join(ideDir, 'bin');
+  fs.mkdirSync(ideBinDir, { recursive: true });
+
+  const legacyCmd = path.join(ideBinDir, 'antigravity.cmd');
+  fs.writeFileSync(legacyCmd, '@echo off\r\n', 'utf8');
+  assert.strictEqual(accounts.resolveAgIdeExe(opts), legacyCmd);
+
+  const ideCmd = path.join(ideBinDir, 'antigravity-ide.cmd');
+  fs.writeFileSync(ideCmd, '@echo off\r\n', 'utf8');
+  assert.strictEqual(accounts.resolveAgIdeExe(opts), ideCmd);
+
+  const ideAltExe = path.join(ideDir, 'Antigravity.exe');
+  fs.writeFileSync(ideAltExe, 'MZ-ide-alt', 'utf8');
+  assert.strictEqual(accounts.resolveAgIdeExe(opts), ideAltExe);
+
+  const idePrimaryExe = path.join(ideDir, 'Antigravity IDE.exe');
+  fs.writeFileSync(idePrimaryExe, 'MZ-ide-primary', 'utf8');
+  assert.strictEqual(accounts.resolveAgIdeExe(opts), idePrimaryExe);
+
+  // If standalone Agent is removed, resolveAgAgentExe must NOT return `Programs\Antigravity IDE\Antigravity.exe`
+  fs.unlinkSync(agentExe);
+  assert.strictEqual(accounts.resolveAgAgentExe(opts), null, 'resolveAgAgentExe must never return Antigravity IDE binary');
+
+  // Program Files fallback for standalone Agent works cleanly
+  const pfAgentExe = path.join(programFiles, 'Antigravity', 'Antigravity.exe');
+  fs.mkdirSync(path.dirname(pfAgentExe), { recursive: true });
+  fs.writeFileSync(pfAgentExe, 'MZ-pf-agent', 'utf8');
+  assert.strictEqual(accounts.resolveAgAgentExe(opts), pfAgentExe);
+
+  // 3) Test CLI resolution order: PATH fallback -> IDE bin -> Agent bin -> %LOCALAPPDATA%\agy\bin\agy.exe
+  const pathCliExe = path.join(pathBin, 'agy.exe');
+  fs.writeFileSync(pathCliExe, 'MZ-cli-path', 'utf8');
+  assert.strictEqual(accounts.resolveAgCliExe({ ...opts, pathEnv: pathBin }), pathCliExe);
+
+  const primaryCliExe = path.join(localAppData, 'agy', 'bin', 'agy.exe');
+  fs.mkdirSync(path.dirname(primaryCliExe), { recursive: true });
+  fs.writeFileSync(primaryCliExe, 'MZ-cli-primary', 'utf8');
+  assert.strictEqual(accounts.resolveAgCliExe({ ...opts, pathEnv: pathBin }), primaryCliExe);
+
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('cleanDesktopLaunchEnv strips Electron, VSCode, Antigravity internal vars and legacy BYOM proxy vars', () => {
+  const dirtyBase = {
+    PATH: 'C:\\Windows\\System32',
+    SystemRoot: 'C:\\Windows',
+    ELECTRON_RUN_AS_NODE: '1',
+    ELECTRON_NO_ATTACH_CONSOLE: '1',
+    NODE_OPTIONS: '--inspect=9229',
+    CHROME_CRASHPAD_PIPE_NAME: '\\\\.\\pipe\\crashpad_1234',
+    VSCODE_IPC_HOOK: '\\\\.\\pipe\\vscode-ipc-main',
+    VSCODE_IPC_HOOK_CLI: '\\\\.\\pipe\\vscode-ipc-cli',
+    VSCODE_NLS_CONFIG: '{"locale":"vi"}',
+    VSCODE_PID: '9999',
+    VSCODE_CWD: 'C:\\Temp',
+    ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:51234',
+    ANTIGRAVITY_CSRF_TOKEN: 'internal-csrf',
+    ANTIGRAVITY_CONVERSATION_ID: 'conv-12345678',
+    ANTIGRAVITY_PROJECT_ID: 'proj-internal',
+    CLOUD_CODE_URL: 'http://127.0.0.1:24180',
+    GOOGLE_GEMINI_BASE_URL: 'http://127.0.0.1:24180/v1',
+    AICODE_ENDPOINT_URL: 'http://127.0.0.1:24180',
+    GEMINI_API_KEY: 'agy-byom-local',
+  };
+
+  const cleaned = accounts.cleanDesktopLaunchEnv({ CODEX_HOME: 'D:\\Profiles\\Codex2' }, dirtyBase);
+  assert.strictEqual(cleaned.PATH, 'C:\\Windows\\System32');
+  assert.strictEqual(cleaned.SystemRoot, 'C:\\Windows');
+  assert.strictEqual(cleaned.CODEX_HOME, 'D:\\Profiles\\Codex2');
+
+  for (const forbidden of [
+    'ELECTRON_RUN_AS_NODE',
+    'ELECTRON_NO_ATTACH_CONSOLE',
+    'NODE_OPTIONS',
+    'CHROME_CRASHPAD_PIPE_NAME',
+    'VSCODE_IPC_HOOK',
+    'VSCODE_IPC_HOOK_CLI',
+    'VSCODE_NLS_CONFIG',
+    'VSCODE_PID',
+    'VSCODE_CWD',
+    'ANTIGRAVITY_LS_ADDRESS',
+    'ANTIGRAVITY_CSRF_TOKEN',
+    'ANTIGRAVITY_CONVERSATION_ID',
+    'ANTIGRAVITY_PROJECT_ID',
+    'CLOUD_CODE_URL',
+    'GOOGLE_GEMINI_BASE_URL',
+    'AICODE_ENDPOINT_URL',
+    'GEMINI_API_KEY',
+  ]) {
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(cleaned, forbidden), false, `${forbidden} must be stripped`);
+  }
 });
