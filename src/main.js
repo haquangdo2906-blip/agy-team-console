@@ -678,10 +678,15 @@ async function resolveNickRecord(idOrObj) {
   return { nick, catalog, saved };
 }
 
-function resolveAgWindowPlan(normalized, nicks) {
-  if (typeof prompt.planTaskAgExecution === 'function') {
-    return prompt.planTaskAgExecution(normalized, nicks);
-  }
+function isEligiblePrimaryOAuthNick(nick, afterSwitch = false) {
+  if (!nick || typeof nick !== 'object') return false;
+  if (nick.isCurrent === true || String(nick.id) === 'ag-default') return true;
+  if (afterSwitch) return false;
+  return Boolean(nick.canSwitchAndPin && nick.cockpitAccountId);
+}
+
+function resolveAgWindowPlan(normalized, nicks, opts = {}) {
+  const afterSwitch = Boolean(opts && opts.afterSwitch === true);
   const nickMap = new Map((Array.isArray(nicks) ? nicks : []).filter((n) => n && n.id).map((n) => [n.id, n]));
   const distinctOAuthNicks = [];
   for (const agent of (normalized && normalized.agents) || []) {
@@ -690,6 +695,7 @@ function resolveAgWindowPlan(normalized, nicks) {
       n &&
       n.provider === 'antigravity' &&
       n.authMode !== 'ag-adc' &&
+      n.authMode !== 'ag-windows-user' &&
       !distinctOAuthNicks.some((x) => x.id === n.id)
     ) {
       distinctOAuthNicks.push(n);
@@ -698,28 +704,61 @@ function resolveAgWindowPlan(normalized, nicks) {
   if (distinctOAuthNicks.length === 0) {
     return { primarySwarmNickId: null, isolatedWindowNickIds: [] };
   }
-  if (distinctOAuthNicks.length === 1) {
-    const only = distinctOAuthNicks[0];
-    const mech = typeof prompt.launchMechanismForNick === 'function' ? prompt.launchMechanismForNick(only) : 'swarm_worker';
-    if (mech === 'ag_isolated_instance') {
-      return { primarySwarmNickId: null, isolatedWindowNickIds: [only.id] };
-    }
-    return { primarySwarmNickId: only.id, isolatedWindowNickIds: [] };
+
+  const eligiblePrimary = distinctOAuthNicks.filter((n) => isEligiblePrimaryOAuthNick(n, afterSwitch));
+  if (eligiblePrimary.length === 0) {
+    return {
+      primarySwarmNickId: null,
+      isolatedWindowNickIds: distinctOAuthNicks.map((n) => String(n.id)),
+    };
   }
+
+  // When not in afterSwitch mode and prompt.planTaskAgExecution is available, cross-check eligibility
+  if (!afterSwitch && typeof prompt.planTaskAgExecution === 'function') {
+    const backendPlan = prompt.planTaskAgExecution(normalized, nicks);
+    if (backendPlan && backendPlan.primarySwarmNickId) {
+      const chosen = nickMap.get(backendPlan.primarySwarmNickId);
+      if (isEligiblePrimaryOAuthNick(chosen, false)) {
+        return backendPlan;
+      }
+    } else if (backendPlan && backendPlan.primarySwarmNickId === null) {
+      return backendPlan;
+    }
+  }
+
   const primary =
-    distinctOAuthNicks.find((n) => n.isCurrent === true) ||
-    distinctOAuthNicks.find((n) => n.id === 'ag-default') ||
-    distinctOAuthNicks[0];
+    eligiblePrimary.find((n) => n.isCurrent === true) ||
+    eligiblePrimary.find((n) => String(n.id) === 'ag-default') ||
+    eligiblePrimary[0];
+  const primarySwarmNickId = String(primary.id);
   return {
-    primarySwarmNickId: primary.id,
-    isolatedWindowNickIds: distinctOAuthNicks.filter((n) => n.id !== primary.id).map((n) => n.id),
+    primarySwarmNickId,
+    isolatedWindowNickIds: distinctOAuthNicks.map((n) => String(n.id)).filter((id) => id !== primarySwarmNickId),
   };
 }
 
-function pickPrimarySwarmModel(normalized, nicks) {
+function shouldPushTaskToPrimaryChat(task, nicks, opts = {}) {
+  const plan = resolveAgWindowPlan(task, nicks, opts);
+  if (plan.primarySwarmNickId) return true;
+  if (Array.isArray(plan.isolatedWindowNickIds) && plan.isolatedWindowNickIds.length > 0) {
+    return false;
+  }
+  const agents = Array.isArray(task && task.agents) ? task.agents : [];
+  return agents.length > 0;
+}
+
+function cloneTaskForDispatch(task) {
+  if (!task || typeof task !== 'object') return task;
+  return {
+    ...task,
+    agents: Array.isArray(task.agents) ? task.agents.map((a) => (a && typeof a === 'object' ? { ...a } : a)) : [],
+  };
+}
+
+function pickPrimarySwarmModel(normalized, nicks, opts = {}) {
   const nickMap = new Map((Array.isArray(nicks) ? nicks : []).filter((n) => n && n.id).map((n) => [n.id, n]));
-  const plan = resolveAgWindowPlan(normalized, nicks);
-  const isolatedSet = new Set((plan && Array.isArray(plan.isolatedWindowNickIds) ? plan.isolatedWindowNickIds : []));
+  const plan = resolveAgWindowPlan(normalized, nicks, opts);
+  const isolatedSet = new Set(plan && Array.isArray(plan.isolatedWindowNickIds) ? plan.isolatedWindowNickIds : []);
 
   const isPrimarySwarmAgent = (agent) => {
     if (!agent || typeof agent !== 'object') return false;
@@ -727,12 +766,10 @@ function pickPrimarySwarmModel(normalized, nicks) {
     if (!rawNickId) return true;
     const nick = nickMap.get(rawNickId);
     if (!nick) return rawNickId === 'ag-default';
-    if (nick.provider !== 'antigravity' || nick.authMode === 'ag-adc') return false;
+    if (nick.provider !== 'antigravity' || nick.authMode === 'ag-adc' || nick.authMode === 'ag-windows-user') return false;
     if (isolatedSet.has(nick.id)) return false;
     if (plan && plan.primarySwarmNickId) return nick.id === plan.primarySwarmNickId;
-    return typeof prompt.launchMechanismForNick === 'function'
-      ? prompt.launchMechanismForNick(nick) === 'swarm_worker'
-      : true;
+    return false;
   };
 
   const nativeAgent = ((normalized && normalized.agents) || []).find(
@@ -747,7 +784,8 @@ function pickPrimarySwarmModel(normalized, nicks) {
 }
 
 async function autoSwitchCockpitNickForTask(normalized, nicks, forceDirectSwitch = null, deps = null) {
-  const ckImpl = (deps && deps.cockpit !== undefined) ? deps.cockpit : cockpit;
+  const dispatchTask = cloneTaskForDispatch(normalized);
+  const ckImpl = deps && deps.cockpit !== undefined ? deps.cockpit : cockpit;
   const resolveCatalogFn =
     deps && typeof deps.resolveNickCatalog === 'function'
       ? deps.resolveNickCatalog
@@ -768,50 +806,40 @@ async function autoSwitchCockpitNickForTask(normalized, nicks, forceDirectSwitch
       : null;
   const retryDelayMs = deps && Number.isFinite(deps.retryDelayMs) ? Math.max(0, Number(deps.retryDelayMs)) : 250;
 
-  if (!ckImpl || typeof ckImpl.switchCockpitAccount !== 'function') return { switched: false, nicks };
-  if (!Array.isArray(nicks) || !normalized || !Array.isArray(normalized.agents) || normalized.agents.length === 0) {
-    return { switched: false, nicks };
+  if (!ckImpl || typeof ckImpl.switchCockpitAccount !== 'function') {
+    return { switched: false, nicks, dispatchTask };
+  }
+  if (!Array.isArray(nicks) || !dispatchTask || !Array.isArray(dispatchTask.agents) || dispatchTask.agents.length === 0) {
+    return { switched: false, nicks, dispatchTask };
   }
   const nickMap = new Map(nicks.filter((n) => n && n.id).map((n) => [n.id, n]));
   const agOAuthNicksInTask = [];
-  for (const agent of normalized.agents) {
+  for (const agent of dispatchTask.agents) {
     const n = agent && agent.nickId ? nickMap.get(agent.nickId) : null;
     if (
       n &&
       n.provider === 'antigravity' &&
       n.authMode !== 'ag-adc' &&
+      n.authMode !== 'ag-windows-user' &&
       !agOAuthNicksInTask.some((x) => x.id === n.id)
     ) {
       agOAuthNicksInTask.push(n);
     }
   }
-  if (agOAuthNicksInTask.length === 0) return { switched: false, nicks };
-
-  const hasCurrentAgInTask = agOAuthNicksInTask.some((n) => Boolean(n.isCurrent) || n.id === 'ag-default');
-  let candidate = null;
-  if (!hasCurrentAgInTask && forceDirectSwitch !== false) {
-    const firstOAuth = agOAuthNicksInTask[0];
-    if (firstOAuth && firstOAuth.cockpitAccountId && !firstOAuth.isCurrent && firstOAuth.canSwitchAndPin !== false) {
-      if (agOAuthNicksInTask.length >= 2) {
-        if (Boolean(firstOAuth.canSwitchAndPin)) {
-          candidate = firstOAuth;
-        }
-      } else if (firstOAuth.canSwitchAndPin && !firstOAuth.loggedIn) {
-        candidate = firstOAuth;
-      } else if (firstOAuth.cockpitReady === true || firstOAuth.canSwitchAndPin) {
-        if (
-          firstOAuth.authMode !== 'ag-profile' ||
-          Boolean(firstOAuth.builtIn) ||
-          /^ag-ck-/i.test(String(firstOAuth.id || '')) ||
-          forceDirectSwitch === true
-        ) {
-          candidate = firstOAuth;
-        }
-      }
-    }
+  if (agOAuthNicksInTask.length === 0) {
+    return { switched: false, nicks, dispatchTask };
   }
 
-  if (!candidate) return { switched: false, nicks };
+  const hasCurrentAgInTask = agOAuthNicksInTask.some((n) => n.isCurrent === true || String(n.id) === 'ag-default');
+  let candidate = null;
+  if (!hasCurrentAgInTask && forceDirectSwitch !== false) {
+    // Strictly align with Rule #1: only auto-switch nicks with BOTH `canSwitchAndPin && cockpitAccountId`
+    candidate = agOAuthNicksInTask.find((n) => !n.isCurrent && Boolean(n.canSwitchAndPin && n.cockpitAccountId)) || null;
+  }
+
+  if (!candidate) {
+    return { switched: false, nicks, dispatchTask };
+  }
 
   const targetDisplay = candidate.email || candidate.label || candidate.id;
   const swRes = await ckImpl.switchCockpitAccount(candidate.cockpitAccountId);
@@ -851,8 +879,9 @@ async function autoSwitchCockpitNickForTask(normalized, nicks, forceDirectSwitch
     );
   }
 
+  // Remap ONLY on the transient `dispatchTask` copy — NEVER mutate `normalized` that gets persisted to store!
   if (remappedTarget.id && remappedTarget.id !== candidate.id) {
-    for (const agent of normalized.agents) {
+    for (const agent of dispatchTask.agents) {
       if (agent && agent.nickId === candidate.id) {
         agent.nickId = remappedTarget.id;
       }
@@ -863,7 +892,137 @@ async function autoSwitchCockpitNickForTask(normalized, nicks, forceDirectSwitch
     switchedTo: targetDisplay,
     remappedNickId: remappedTarget.id || candidate.id,
     nicks: refreshedNicks,
+    dispatchTask,
   };
+}
+
+async function dispatchChatCore(rawInput, deps = null) {
+  const storeImpl = (deps && deps.store) || store;
+  const statusImpl = (deps && deps.status) || status;
+  const agImpl = (deps && deps.ag) || ag;
+  const accountsImpl = (deps && deps.accounts) || accounts;
+  const promptImpl = (deps && deps.prompt) || prompt;
+  const clipboardImpl = (deps && deps.clipboard) || clipboard;
+  const isSelftest = deps && typeof deps.selftest === 'boolean' ? deps.selftest : SELFTEST;
+
+  const unpacked =
+    rawInput && typeof rawInput === 'object' && rawInput.task && typeof rawInput.task === 'object'
+      ? {
+          ...rawInput.task,
+          ...(rawInput.chatMode ? { chatMode: rawInput.chatMode } : {}),
+          ...(rawInput.conversationId !== undefined ? { conversationId: rawInput.conversationId } : {}),
+        }
+      : rawInput || {};
+  const forceDirectSwitch =
+    rawInput && typeof rawInput === 'object' && typeof rawInput.autoActivateCockpit === 'boolean'
+      ? rawInput.autoActivateCockpit
+      : null;
+
+  const healed = healTaskConversationPath(unpacked);
+  const normalized = storeImpl.normalizeTask(healed);
+  if (!normalized.project) normalized.project = defaultAgConversationsDir();
+
+  const savedNicks = typeof storeImpl.loadNicks === 'function' ? storeImpl.loadNicks() : [];
+  let nicks = typeof statusImpl.resolveNickCatalog === 'function' ? await statusImpl.resolveNickCatalog(savedNicks) : [];
+  const switchRes = await autoSwitchCockpitNickForTask(normalized, nicks, forceDirectSwitch, deps);
+  nicks = switchRes.nicks;
+  const dispatchTask = switchRes.dispatchTask || cloneTaskForDispatch(normalized);
+
+  const m = storeImpl.loadModels();
+  const isGptConn =
+    deps && typeof deps.gptConnected === 'boolean' ? deps.gptConnected : await resolveGptConnectedFlag();
+  const ids = new Set(storeImpl.availableModels(m.models, { gptConnected: isGptConn }).map((x) => x.id));
+  const v = storeImpl.validateTask(dispatchTask, ids, nicks);
+  if (!v.ok) throw new Error(v.errors.join(' '));
+
+  const promptText = promptImpl.buildTaskPrompt(dispatchTask, storeImpl.FILES.models, nicks);
+  const secondaryPrompt =
+    typeof promptImpl.buildSecondaryAgPrompt === 'function'
+      ? promptImpl.buildSecondaryAgPrompt(dispatchTask, storeImpl.FILES.models, nicks)
+      : null;
+  const postSwitchPlan = resolveAgWindowPlan(dispatchTask, nicks, { afterSwitch: true });
+  const pushPrimary = shouldPushTaskToPrimaryChat(dispatchTask, nicks, { afterSwitch: true });
+  const hasSecondaryWindow = Boolean(secondaryPrompt) || postSwitchPlan.isolatedWindowNickIds.length > 0;
+
+  if (!pushPrimary) {
+    const isolatedOut = String(secondaryPrompt || promptText || '');
+    lastClipboardWrite = isolatedOut;
+    if (isolatedOut.length > 0 && clipboardImpl && typeof clipboardImpl.writeText === 'function') {
+      clipboardImpl.writeText(isolatedOut);
+    }
+    const savedTask = storeImpl.upsertTask({
+      ...normalized,
+      status: 'running',
+    });
+    return {
+      ok: true,
+      pushed: false,
+      mode: 'isolated-only',
+      conversationId: normalized.conversationId || null,
+      switchedTo: switchRes.switchedTo || null,
+      hasSecondaryWindow: true,
+      prompt: isolatedOut,
+      task: savedTask,
+    };
+  }
+
+  lastClipboardWrite = String(promptText || '');
+  if (lastClipboardWrite.length > 0 && clipboardImpl && typeof clipboardImpl.writeText === 'function') {
+    clipboardImpl.writeText(lastClipboardWrite);
+  }
+
+  const primaryNativeModel = pickPrimarySwarmModel(dispatchTask, nicks, { afterSwitch: true });
+
+  try {
+    const dispatchRes = await agImpl.dispatchPromptToChat({
+      title: `Việc: ${normalized.title}`,
+      model: primaryNativeModel,
+      prompt: promptText,
+      chatMode: normalized.chatMode,
+      conversationId: normalized.conversationId,
+    });
+    const finalConvId = dispatchRes.conversationId || dispatchRes.id || normalized.conversationId || null;
+    // Persist `normalized` (original stable nickIds), NEVER `dispatchTask` with dynamic `ag-default` alias!
+    const savedTask = storeImpl.upsertTask({
+      ...normalized,
+      status: 'running',
+      conversationId: finalConvId,
+      chatMode: finalConvId ? 'existing' : normalized.chatMode,
+    });
+    const shouldFocusAg = !isSelftest && !(rawInput && typeof rawInput === 'object' && rawInput.focusAgApp === false);
+    const targetDaemonPid = Number.isInteger(dispatchRes && dispatchRes.daemonPid) ? dispatchRes.daemonPid : 0;
+    if (shouldFocusAg && targetDaemonPid > 0 && typeof accountsImpl.bringAgToFront === 'function') {
+      accountsImpl.bringAgToFront({ targetPid: targetDaemonPid });
+    }
+    return {
+      ok: true,
+      pushed: true,
+      mode: dispatchRes.mode || (normalized.chatMode === 'existing' ? 'existing' : 'created'),
+      conversationId: finalConvId,
+      switchedTo: switchRes.switchedTo || null,
+      hasSecondaryWindow,
+      prompt: promptText,
+      task: savedTask,
+    };
+  } catch (err) {
+    const rawErr = (err && err.message) || String(err || 'Không kết nối được Antigravity daemon');
+    const safeErr = typeof statusImpl.redactSecrets === 'function' ? statusImpl.redactSecrets(rawErr) : office.redactSecrets(rawErr);
+    const savedTask = storeImpl.upsertTask({
+      ...normalized,
+      status: 'running',
+    });
+    return {
+      ok: true,
+      pushed: false,
+      mode: 'clipboard',
+      conversationId: normalized.conversationId || null,
+      switchedTo: switchRes.switchedTo || null,
+      hasSecondaryWindow,
+      prompt: promptText,
+      error: safeErr,
+      task: savedTask,
+    };
+  }
 }
 
 function registerIpc() {
@@ -1129,111 +1288,21 @@ function registerIpc() {
       const isGptConn = await resolveGptConnectedFlag();
       const ids = new Set(store.availableModels(m.models, { gptConnected: isGptConn }).map((x) => x.id));
       let nicks = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(savedNicksSync) : null;
+      let dispatchTask = cloneTaskForDispatch(normalized);
       if (nicks) {
         const sw = await autoSwitchCockpitNickForTask(normalized, nicks);
         nicks = sw.nicks;
+        dispatchTask = sw.dispatchTask || dispatchTask;
       }
-      const v = store.validateTask(normalized, ids, nicks);
+      const v = store.validateTask(dispatchTask, ids, nicks);
       if (!v.ok) throw new Error(v.errors.join(' '));
       return {
         ok: true,
-        prompt: prompt.buildTaskPrompt(normalized, store.FILES.models, nicks),
+        prompt: prompt.buildTaskPrompt(dispatchTask, store.FILES.models, nicks),
       };
     })
   );
-  handleIpc('ag:dispatchChat', (_e, rawInput) =>
-    withPoolLock(async () => {
-      const unpacked =
-        rawInput && typeof rawInput === 'object' && rawInput.task && typeof rawInput.task === 'object'
-          ? {
-              ...rawInput.task,
-              ...(rawInput.chatMode ? { chatMode: rawInput.chatMode } : {}),
-              ...(rawInput.conversationId !== undefined ? { conversationId: rawInput.conversationId } : {}),
-            }
-          : rawInput || {};
-      const forceDirectSwitch =
-        rawInput && typeof rawInput === 'object' && typeof rawInput.autoActivateCockpit === 'boolean'
-          ? rawInput.autoActivateCockpit
-          : null;
-
-      const healed = healTaskConversationPath(unpacked);
-      const normalized = store.normalizeTask(healed);
-      if (!normalized.project) normalized.project = defaultAgConversationsDir();
-
-      const savedNicks = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
-      let nicks = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(savedNicks) : [];
-      const switchRes = await autoSwitchCockpitNickForTask(normalized, nicks, forceDirectSwitch);
-      nicks = switchRes.nicks;
-
-      const m = store.loadModels();
-      const isGptConn = await resolveGptConnectedFlag();
-      const ids = new Set(store.availableModels(m.models, { gptConnected: isGptConn }).map((x) => x.id));
-      const v = store.validateTask(normalized, ids, nicks);
-      if (!v.ok) throw new Error(v.errors.join(' '));
-
-      const promptText = prompt.buildTaskPrompt(normalized, store.FILES.models, nicks);
-      const secondaryPrompt =
-        typeof prompt.buildSecondaryAgPrompt === 'function'
-          ? prompt.buildSecondaryAgPrompt(normalized, store.FILES.models, nicks)
-          : null;
-      const hasSecondaryWindow = Boolean(secondaryPrompt);
-      lastClipboardWrite = String(promptText || '');
-      if (lastClipboardWrite.length > 0) {
-        clipboard.writeText(lastClipboardWrite);
-      }
-
-      const primaryNativeModel = pickPrimarySwarmModel(normalized, nicks);
-
-      try {
-        const dispatchRes = await ag.dispatchPromptToChat({
-          title: `Việc: ${normalized.title}`,
-          model: primaryNativeModel,
-          prompt: promptText,
-          chatMode: normalized.chatMode,
-          conversationId: normalized.conversationId,
-        });
-        const finalConvId = dispatchRes.conversationId || dispatchRes.id || normalized.conversationId || null;
-        const savedTask = store.upsertTask({
-          ...normalized,
-          status: 'running',
-          conversationId: finalConvId,
-          chatMode: finalConvId ? 'existing' : normalized.chatMode,
-        });
-        const shouldFocusAg = !SELFTEST && !(rawInput && typeof rawInput === 'object' && rawInput.focusAgApp === false);
-        if (shouldFocusAg && typeof accounts.bringAgToFront === 'function') {
-          accounts.bringAgToFront();
-        }
-        return {
-          ok: true,
-          pushed: true,
-          mode: dispatchRes.mode || (normalized.chatMode === 'existing' ? 'existing' : 'created'),
-          conversationId: finalConvId,
-          switchedTo: switchRes.switchedTo || null,
-          hasSecondaryWindow,
-          prompt: promptText,
-          task: savedTask,
-        };
-      } catch (err) {
-        const rawErr = (err && err.message) || String(err || 'Không kết nối được Antigravity daemon');
-        const safeErr = typeof status.redactSecrets === 'function' ? status.redactSecrets(rawErr) : office.redactSecrets(rawErr);
-        const savedTask = store.upsertTask({
-          ...normalized,
-          status: 'running',
-        });
-        return {
-          ok: true,
-          pushed: false,
-          mode: 'clipboard',
-          conversationId: normalized.conversationId || null,
-          switchedTo: switchRes.switchedTo || null,
-          hasSecondaryWindow,
-          prompt: promptText,
-          error: safeErr,
-          task: savedTask,
-        };
-      }
-    })
-  );
+  handleIpc('ag:dispatchChat', (_e, rawInput) => withPoolLock(() => dispatchChatCore(rawInput)));
 
   handleIpc('project:choose', async (_e, current) => {
     const startDir = current && typeof current === 'string' && fs.existsSync(current) ? current : defaultAgConversationsDir();
@@ -1735,8 +1804,10 @@ module.exports = {
   isTrustedIpcEvent,
   purgeLegacyByomDataOnDisk,
   resolveAgWindowPlan,
+  shouldPushTaskToPrimaryChat,
   pickPrimarySwarmModel,
   autoSwitchCockpitNickForTask,
+  dispatchChatCore,
   registerIpc,
   createWindow,
   ensureOfficeView,
