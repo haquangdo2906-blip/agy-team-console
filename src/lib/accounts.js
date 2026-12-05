@@ -18,6 +18,7 @@ module.exports = {
   openAntigravity: launcher.openAntigravity,
   openAgentApp: launcher.openAgentApp,
   openIsolatedAntigravity: launcher.openIsolatedAntigravity,
+  openIsolatedCodex: launcher.openIsolatedCodex,
   openNickWindow: launcher.openNickWindow,
   resolveAgIdeExe: launcher.resolveAgIdeExe,
   resolveAgAgentExe: launcher.resolveAgAgentExe,

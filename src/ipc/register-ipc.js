@@ -41,6 +41,66 @@ try {
   redactMod = null;
 }
 
+let schemaMod = null;
+try {
+  schemaMod = require('../core/schema');
+} catch {
+  schemaMod = null;
+}
+
+const MAX_IPC_AGENTS = 16;
+const MAX_IPC_TITLE_LEN = 240;
+const MAX_IPC_GOAL_LEN = 8000;
+const MAX_IPC_PROJECT_LEN = 1024;
+const MAX_IPC_MISSION_LEN = 8000;
+
+function sanitizeTaskDtoFromRenderer(rawT, { allowMissing = false } = {}) {
+  if (rawT == null && allowMissing) return {};
+  if (!rawT || typeof rawT !== 'object' || Array.isArray(rawT)) {
+    throw new Error('Dữ liệu công việc không hợp lệ');
+  }
+  const base =
+    schemaMod && typeof schemaMod.sanitizeTaskFromRenderer === 'function'
+      ? schemaMod.sanitizeTaskFromRenderer(rawT)
+      : { ...rawT };
+
+  // Strip Main-managed runtime session fields so renderer can never spoof them
+  delete base.secondarySessions;
+  delete base.primarySession;
+  delete base.runVersion;
+  delete base.runStartedAt;
+
+  if (typeof base.title === 'string' && base.title.length > MAX_IPC_TITLE_LEN) {
+    throw new Error(`Tiêu đề công việc vượt quá ${MAX_IPC_TITLE_LEN} ký tự`);
+  }
+  if (typeof base.goal === 'string' && base.goal.length > MAX_IPC_GOAL_LEN) {
+    throw new Error(`Mục tiêu công việc vượt quá ${MAX_IPC_GOAL_LEN} ký tự`);
+  }
+  if (typeof base.project === 'string' && base.project.length > MAX_IPC_PROJECT_LEN) {
+    throw new Error(`Đường dẫn dự án vượt quá ${MAX_IPC_PROJECT_LEN} ký tự`);
+  }
+  if (Array.isArray(base.agents)) {
+    if (base.agents.length > MAX_IPC_AGENTS) {
+      throw new Error(`Số lượng agent vượt quá giới hạn tối đa (${MAX_IPC_AGENTS})`);
+    }
+    base.agents = base.agents.map((a) => {
+      if (!a || typeof a !== 'object' || Array.isArray(a)) {
+        throw new Error('Cấu hình agent không hợp lệ');
+      }
+      if (typeof a.mission === 'string' && a.mission.length > MAX_IPC_MISSION_LEN) {
+        throw new Error(`Nhiệm vụ agent vượt quá ${MAX_IPC_MISSION_LEN} ký tự`);
+      }
+      return {
+        ...(typeof a.name === 'string' ? { name: a.name.slice(0, 64) } : {}),
+        ...(typeof a.model === 'string' ? { model: a.model.slice(0, 128) } : {}),
+        ...(typeof a.mission === 'string' ? { mission: a.mission } : {}),
+        ...(a.nickId != null ? { nickId: String(a.nickId).slice(0, 80) } : {}),
+      };
+    });
+  }
+  return base;
+}
+
 function redactSafe(msg) {
   if (typeof status.redactSecrets === 'function') return status.redactSecrets(msg);
   if (redactMod && typeof redactMod.redactSecrets === 'function') return redactMod.redactSecrets(msg);
@@ -251,11 +311,29 @@ function registerIpc(ctx = {}) {
 
   function hasCockpitAutomationAuth() {
     if (!wsClientImpl || typeof wsClientImpl.sendAutomation !== 'function') return false;
+    if (typeof wsClientImpl.hasAutomationReady === 'function') {
+      return Boolean(wsClientImpl.hasAutomationReady());
+    }
+    if (typeof wsClientImpl.getAutomationStatus === 'function') {
+      const st = wsClientImpl.getAutomationStatus();
+      return Boolean(st && (st.canAutomate || st.hasAuthToken));
+    }
+    if (cockpitWsClient && typeof cockpitWsClient.hasAutomationReady === 'function') {
+      return Boolean(cockpitWsClient.hasAutomationReady());
+    }
+    if (cockpitWsClient && typeof cockpitWsClient.getAutomationStatus === 'function') {
+      const st = cockpitWsClient.getAutomationStatus();
+      return Boolean(st && (st.canAutomate || st.hasAuthToken));
+    }
     if (typeof wsClientImpl.readServerConfig === 'function') {
       const srv = wsClientImpl.readServerConfig();
-      return Boolean(srv && srv.ok && (srv.authToken || srv.auth_token));
+      return Boolean(srv && srv.ok && srv.running);
     }
-    return true;
+    if (cockpitWsClient && typeof cockpitWsClient.readServerConfig === 'function') {
+      const srv = cockpitWsClient.readServerConfig();
+      return Boolean(srv && srv.ok && srv.running);
+    }
+    return Boolean(wsClientImpl.connected);
   }
 
   handleIpc('status:all', () => status.getAllStatus());
@@ -494,22 +572,58 @@ function registerIpc(ctx = {}) {
   handleIpc('tasks:list', () => store.loadTasks().map((t) => multiDispatch.healTaskConversationPath(t)));
   handleIpc('tasks:save', (_e, rawT) =>
     withPoolLock(async () => {
-      const t = multiDispatch.healTaskConversationPath(rawT);
-      const saved = store.upsertTask(t);
+      const cleanDto = sanitizeTaskDtoFromRenderer(rawT);
+      const t = multiDispatch.healTaskConversationPath(cleanDto);
+      const existing = t.id ? store.loadTasks().find((item) => item && item.id === t.id) : null;
+      const toSave = existing
+        ? {
+            ...t,
+            ...(existing.primarySession ? { primarySession: existing.primarySession } : {}),
+            ...(Array.isArray(existing.secondarySessions) ? { secondarySessions: existing.secondarySessions } : {}),
+            ...(Number.isInteger(existing.runVersion) ? { runVersion: existing.runVersion } : {}),
+            ...(typeof existing.runStartedAt === 'string' ? { runStartedAt: existing.runStartedAt } : {}),
+          }
+        : t;
+      const saved = store.upsertTask(toSave);
       if (saved && saved.status !== 'running') {
         activePoolLocks.delete(saved.id);
+      }
+      if (existing) {
+        const merged = {
+          ...saved,
+          ...(existing.primarySession ? { primarySession: existing.primarySession } : {}),
+          ...(Array.isArray(existing.secondarySessions) ? { secondarySessions: existing.secondarySessions } : {}),
+          ...(Number.isInteger(existing.runVersion) ? { runVersion: existing.runVersion } : {}),
+          ...(typeof existing.runStartedAt === 'string' ? { runStartedAt: existing.runStartedAt } : {}),
+        };
+        if (
+          (merged.primarySession && !saved.primarySession) ||
+          (merged.secondarySessions && !Array.isArray(saved.secondarySessions)) ||
+          (merged.runVersion !== undefined && saved.runVersion !== merged.runVersion)
+        ) {
+          const all = store.loadTasks();
+          const idx = all.findIndex((item) => item && item.id === saved.id);
+          if (idx >= 0) {
+            all[idx] = { ...all[idx], ...merged };
+            store.saveTasks(all);
+          }
+        }
+        return merged;
       }
       return saved;
     })
   );
   handleIpc('tasks:delete', (_e, id) =>
     withPoolLock(async () => {
+      if (typeof id !== 'string' || !id.trim() || id.length > 80) {
+        throw new Error('Task ID không hợp lệ');
+      }
       activePoolLocks.delete(id);
       return store.deleteTask(id);
     })
   );
   handleIpc('tasks:validate', async (_e, rawT) => {
-    const t = multiDispatch.healTaskConversationPath(rawT);
+    const t = multiDispatch.healTaskConversationPath(sanitizeTaskDtoFromRenderer(rawT));
     const m = store.loadModels();
     const isGptConn = await multiDispatch.resolveGptConnectedFlag(null, status);
     const ids = new Set(store.availableModels(m.models, { gptConnected: isGptConn }).map((x) => x.id));
@@ -518,7 +632,7 @@ function registerIpc(ctx = {}) {
     return store.validateTask(store.normalizeTask(t), ids, nicks);
   });
   handleIpc('tasks:prompt', async (_e, rawT) => {
-    const healed = multiDispatch.healTaskConversationPath(rawT || {});
+    const healed = multiDispatch.healTaskConversationPath(sanitizeTaskDtoFromRenderer(rawT, { allowMissing: true }));
     const norm = store.normalizeTask(healed);
     const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
     const nicks = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : [];
@@ -545,7 +659,7 @@ function registerIpc(ctx = {}) {
     return promptBuilder.buildTaskPrompt(norm, store.FILES.models, nicks);
   });
   handleIpc('tasks:secondaryAgPrompt', async (_e, rawT, targetNickId) => {
-    const healed = multiDispatch.healTaskConversationPath(rawT || {});
+    const healed = multiDispatch.healTaskConversationPath(sanitizeTaskDtoFromRenderer(rawT, { allowMissing: true }));
     const norm = store.normalizeTask(healed);
     if (!norm.title) norm.title = norm.goal ? norm.goal.slice(0, 48) : 'Việc mới';
     if (!norm.project) norm.project = multiDispatch.defaultAgConversationsDir();
@@ -556,7 +670,9 @@ function registerIpc(ctx = {}) {
   });
   handleIpc('tasks:prepareDispatch', (_e, rawT) =>
     withPoolLock(async () => {
-      const normalized = store.normalizeTask(multiDispatch.healTaskConversationPath(rawT || {}));
+      const normalized = store.normalizeTask(
+        multiDispatch.healTaskConversationPath(sanitizeTaskDtoFromRenderer(rawT, { allowMissing: true }))
+      );
       if (!normalized.project) normalized.project = multiDispatch.defaultAgConversationsDir();
       const savedNicksSync = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
       pruneStalePoolLocks(store.loadTasks());
@@ -579,16 +695,47 @@ function registerIpc(ctx = {}) {
     })
   );
   handleIpc('ag:dispatchChat', (_e, rawInput) =>
-    withPoolLock(() =>
-      multiDispatch.dispatchChatCore(rawInput, {
+    withPoolLock(() => {
+      let cleanInput = rawInput;
+      if (rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)) {
+        if (rawInput.task && typeof rawInput.task === 'object') {
+          const cleanTask = sanitizeTaskDtoFromRenderer(rawInput.task);
+          const existing = cleanTask.id ? store.loadTasks().find((item) => item && item.id === cleanTask.id) : null;
+          cleanInput = {
+            ...rawInput,
+            task: existing
+              ? {
+                  ...cleanTask,
+                  ...(existing.primarySession ? { primarySession: existing.primarySession } : {}),
+                  ...(Array.isArray(existing.secondarySessions) ? { secondarySessions: existing.secondarySessions } : {}),
+                  ...(Number.isInteger(existing.runVersion) ? { runVersion: existing.runVersion } : {}),
+                  ...(typeof existing.runStartedAt === 'string' ? { runStartedAt: existing.runStartedAt } : {}),
+                }
+              : cleanTask,
+          };
+        } else {
+          const cleanTask = sanitizeTaskDtoFromRenderer(rawInput);
+          const existing = cleanTask.id ? store.loadTasks().find((item) => item && item.id === cleanTask.id) : null;
+          cleanInput = existing
+            ? {
+                ...cleanTask,
+                ...(existing.primarySession ? { primarySession: existing.primarySession } : {}),
+                ...(Array.isArray(existing.secondarySessions) ? { secondarySessions: existing.secondarySessions } : {}),
+                ...(Number.isInteger(existing.runVersion) ? { runVersion: existing.runVersion } : {}),
+                ...(typeof existing.runStartedAt === 'string' ? { runStartedAt: existing.runStartedAt } : {}),
+              }
+            : cleanTask;
+        }
+      }
+      return multiDispatch.dispatchChatCore(cleanInput, {
         clipboard: {
           writeText: (str) => {
             if (typeof ctx.onClipboardWrite === 'function') ctx.onClipboardWrite(str);
             clipboard.writeText(str);
           },
         },
-      })
-    )
+      });
+    })
   );
 
   handleIpc('project:choose', async (_e, current) => {

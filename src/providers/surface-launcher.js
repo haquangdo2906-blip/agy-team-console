@@ -14,6 +14,24 @@ try {
   redactMod = null;
 }
 
+let codexManager = null;
+try {
+  codexManager = require('./codex-manager');
+} catch {
+  codexManager = null;
+}
+
+function ensureCodexAssetsSafe(profileDir) {
+  if (!profileDir || !codexManager || typeof codexManager.ensureSharedCodexAssets !== 'function') {
+    return { ok: false, copied: [], skipped: [] };
+  }
+  try {
+    return codexManager.ensureSharedCodexAssets(profileDir);
+  } catch {
+    return { ok: false, copied: [], skipped: [] };
+  }
+}
+
 function redactSecretsSafe(text) {
   if (redactMod && typeof redactMod.redactSecrets === 'function') {
     return redactMod.redactSecrets(text);
@@ -744,6 +762,25 @@ function openIsolatedAntigravity(nick, opts = {}) {
   return { ok: true, profileDir, pid: (spawned && spawned.pid) || null };
 }
 
+async function openIsolatedCodex(nick, opts = {}) {
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const codexExe = status.resolveCodexBin();
+  if (!codexExe) {
+    throw new Error('Không tìm thấy codex.exe trên máy');
+  }
+  const profileDir = resolveProfileDir(nick);
+  ensureCodexAssetsSafe(profileDir);
+  const title = typeof safeOpts.title === 'string' && safeOpts.title.trim() ? safeOpts.title.trim() : 'GPT Codex Profile';
+  const args = Array.isArray(safeOpts.args) ? safeOpts.args : [];
+  const validProjectDir = resolveWorkspaceProjectDir(safeOpts.projectDir);
+  const r = await openConsole(title, codexExe, args, { CODEX_HOME: profileDir }, validProjectDir || null);
+  return {
+    ...r,
+    mode: 'codex-isolated',
+    profileDir,
+  };
+}
+
 async function openNickWindow(nick) {
   if (!nick || typeof nick !== 'object') {
     throw new Error('Hồ sơ nick không hợp lệ');
@@ -798,12 +835,9 @@ async function openNickWindow(nick) {
       throw new Error('Không tìm thấy codex.exe trên máy');
     }
     if (authMode === 'codex-home' || (nick.profileDir && authMode !== 'codex-default' && !nick.isCurrent)) {
-      const profileDir = resolveProfileDir(nick);
-      const r = await openConsole('GPT Codex Profile', codexExe, [], { CODEX_HOME: profileDir });
+      const r = await openIsolatedCodex(nick, { title: 'GPT Codex Profile', args: [] });
       return {
         ...r,
-        mode: 'codex-isolated',
-        profileDir,
         hint: `Đã mở cửa sổ GPT · Codex độc lập cho ${display}.`,
       };
     }
@@ -985,11 +1019,9 @@ async function loginNick(nick) {
       };
     }
     case 'codex-home': {
-      const profileDir = resolveProfileDir(nick);
-      const codexExe = status.resolveCodexBin();
-      if (!codexExe) throw new Error('Không tìm thấy codex.exe');
+      const r = await openIsolatedCodex(nick, { title: 'Dang nhap Nick Codex', args: ['login'] });
       return {
-        ...(await openConsole('Dang nhap Nick Codex', codexExe, ['login'], { CODEX_HOME: profileDir })),
+        ...r,
         hint: 'Đã mở cửa sổ login cho GPT · Codex độc lập (cô lập qua CODEX_HOME riêng, chạy song song cùng Codex #1).',
       };
     }
@@ -1057,6 +1089,7 @@ module.exports = {
   openAntigravity,
   openAgentApp,
   openIsolatedAntigravity,
+  openIsolatedCodex,
   openNickWindow,
   resolveAgIdeExe,
   resolveAgAgentExe,

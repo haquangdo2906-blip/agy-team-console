@@ -434,7 +434,10 @@ if (app && typeof app.whenReady === 'function') {
 
     if (cockpitWsMod && typeof cockpitWsMod.PersistentCockpitWsClient === 'function' && !SELFTEST) {
       cockpitWsClient = new cockpitWsMod.PersistentCockpitWsClient();
-      if (typeof cockpitWsClient.connect === 'function') cockpitWsClient.connect();
+      if (typeof cockpitWsClient.on === 'function') cockpitWsClient.on('error', () => {});
+      if (typeof cockpitWsClient.connect === 'function') {
+        Promise.resolve(cockpitWsClient.connect()).catch(() => {});
+      }
     }
     sessionWatcher = createSessionWatcher({
       onEvent: (evt) => {
