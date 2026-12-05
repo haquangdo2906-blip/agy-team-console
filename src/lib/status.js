@@ -767,12 +767,16 @@ function getAllStatus(options = {}) {
   if (allowCache && cachedStatusPayload && Date.now() - cachedStatusAt < STATUS_CACHE_TTL_MS) {
     return Promise.resolve(cachedStatusPayload);
   }
-  if (allowCache && inflightStatusPromise && inflightStatusGen === statusCacheGen) {
-    return inflightStatusPromise;
+  if (inflightStatusPromise && inflightStatusGen === statusCacheGen) {
+    if (!opts.force) {
+      return inflightStatusPromise;
+    }
   }
   if (opts.force) {
-    // Advance cache generation so an older in-flight probe cannot overwrite newer forced data.
+    // Advance cache generation & clear stale cache so normal callers join this forced probe cleanly.
     statusCacheGen += 1;
+    cachedStatusPayload = null;
+    cachedStatusAt = 0;
   }
   const probeGen = statusCacheGen;
   const runPromise = computeAllStatus()
@@ -789,10 +793,8 @@ function getAllStatus(options = {}) {
         inflightStatusGen = 0;
       }
     });
-  if (allowCache) {
-    inflightStatusPromise = runPromise;
-    inflightStatusGen = probeGen;
-  }
+  inflightStatusPromise = runPromise;
+  inflightStatusGen = probeGen;
   return runPromise;
 }
 

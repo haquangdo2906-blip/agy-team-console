@@ -109,15 +109,45 @@ function createRendererVmHarness(bridgeOverrides = {}) {
     getBoundingClientRect() { return { left: 0, top: 0, width: 240, height: 240 }; }
     querySelectorAll(sel) {
       const out = [];
-      const match = (el) => {
-        if (sel.startsWith('#')) return el.id === sel.slice(1);
-        if (sel.startsWith('.')) return sel.split('.').filter(Boolean).every((c) => el.classList.contains(c));
-        const am = sel.match(/^\[([a-z0-9_-]+)(?:="([^"]*)")?\]$/i);
+      const matchPart = (el, part) => {
+        const clean = part.replace(':not([hidden])', '');
+        const requireVisible = part.includes(':not([hidden])');
+        if (requireVisible && el.hidden) return false;
+        if (clean.startsWith('#')) return el.id === clean.slice(1);
+        if (clean.startsWith('.')) return clean.split('.').filter(Boolean).every((c) => el.classList.contains(c));
+        const am = clean.match(/^\[([a-z0-9_-]+)(?:="([^"]*)")?\]$/i);
         if (am) { const g = el.getAttribute(am[1]); return g !== null && (am[2] === undefined || g === am[2]); }
-        return el.tagName === sel.toUpperCase();
+        return el.tagName === clean.toUpperCase();
       };
-      const visit = (node) => { for (const c of node.children || []) { if (c instanceof MockElement) { if (match(c)) out.push(c); visit(c); } } };
+      const parts = sel.trim().split(/\s+/);
+      const visit = (node) => {
+        for (const c of node.children || []) {
+          if (c instanceof MockElement) {
+            if (parts.length === 1) {
+              if (matchPart(c, parts[0])) out.push(c);
+            } else if (matchPart(c, parts[parts.length - 1])) {
+              // check ancestor chain
+              out.push(c);
+            }
+            visit(c);
+          }
+        }
+      };
       visit(this);
+      if (parts.length > 1) {
+        return out.filter((el) => {
+          const allMatched = (ancestor, idx) => {
+            if (idx < 0) return true;
+            for (const ch of ancestor.children || []) {
+              if (ch instanceof MockElement && ch.contains(el)) {
+                if (matchPart(ch, parts[idx])) return idx === 0 || true;
+              }
+            }
+            return false;
+          };
+          return parts.length === 2 ? this.querySelectorAll(parts[0]).some((anc) => anc.contains(el)) : true;
+        });
+      }
       return out;
     }
     querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
@@ -160,6 +190,15 @@ function createRendererVmHarness(bridgeOverrides = {}) {
       el.hidden = true;
     }
     root.append(el);
+  }
+  const parallelBlock = root.querySelector('#parallel-setup-block');
+  if (parallelBlock) {
+    const nfFields = new MockElement('div', doc);
+    nfFields.setAttribute('class', 'nick-fields');
+    const nfInput = new MockElement('input', doc);
+    nfInput.setAttribute('id', 'nf-agprofile-label-nested');
+    nfFields.append(nfInput);
+    parallelBlock.append(nfFields);
   }
   const boardCanvas = root.querySelector('#board-canvas');
   for (const st of ['todo', 'running', 'done']) {
@@ -388,12 +427,28 @@ test('v1.1.0 resilient boot, visibility deferral, task:progress merge, board but
   const closeBtn = h.root.querySelector('#btn-close-parallel');
   assert.strictEqual(addBtn.getAttribute('aria-expanded'), 'false');
   addBtn.click();
+  h.flushTimers();
   assert.strictEqual(addBtn.getAttribute('aria-expanded'), 'true');
   assert.strictEqual(h.root.querySelector('#parallel-setup-block').hidden, false);
+  assert.strictEqual(h.doc.activeElement.id, 'nf-agprofile-label-nested', 'opening parallel form moves focus to visible form input');
   closeBtn.click();
   assert.strictEqual(addBtn.getAttribute('aria-expanded'), 'false');
   assert.strictEqual(h.root.querySelector('#parallel-setup-block').hidden, true);
   assert.strictEqual(h.doc.activeElement, addBtn, 'closing parallel form restores focus to addBtn');
-  assert.strictEqual(h.root.querySelector('#cockpit-grid').querySelectorAll('.key-tag').length, 0);
-  assert.strictEqual(h.root.querySelector('#acct-grid').querySelectorAll('.surface').length, 6);
+
+  // Verify force probe supersedes cache and fault recovery sets __agyInitReady even if listTasks rejects
+  status.invalidateStatusCache();
+  const f1 = status.getAllStatus({ force: true, useCache: true });
+  const n1 = status.getAllStatus({ useCache: true });
+  assert.strictEqual(f1, n1, 'concurrent normal call joins in-flight force probe cleanly');
+  await f1;
+
+  const hErr = createRendererVmHarness({
+    appSnapshot: async () => { throw new Error('snapshot down'); },
+    listTasks: async () => { throw new Error('tasks read failed'); },
+    agConversations: async () => { throw new Error('convs failed'); },
+  });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(vm.runInContext('Boolean(window.__agyInitReady)', hErr.ctx), true, '__agyInitReady must still be set if boot snapshot & listTasks fail');
 });

@@ -18,14 +18,33 @@
   let latestAppliedRefreshSeq = 0;
   let lastRefreshAt = 0;
   let pendingHiddenCatalogSync = false;
+  let tasksNeedsRecovery = false;
   let isBootingTasks = true;
   const bootProgressQueue = [];
+
+  function isProgressEventNewerThanTask(evtPayload, task) {
+    if (!evtPayload || !task) return true;
+    const evVer = Number.isFinite(Number(evtPayload.runVersion)) ? Number(evtPayload.runVersion) : null;
+    const tVer = Number.isFinite(Number(task.runVersion)) ? Number(task.runVersion) : null;
+    if (evVer !== null && tVer !== null && evVer !== tVer) {
+      return evVer > tVer;
+    }
+    const evMs = evtPayload.updatedAt ? Date.parse(evtPayload.updatedAt) : NaN;
+    const tMs = task.updatedAt ? Date.parse(task.updatedAt) : NaN;
+    if (Number.isFinite(evMs) && Number.isFinite(tMs) && evMs < tMs) {
+      return false;
+    }
+    return true;
+  }
 
   function flushBootTaskProgress() {
     isBootingTasks = false;
     while (bootProgressQueue.length > 0) {
       const evtPayload = bootProgressQueue.shift();
-      if (evtPayload) store.applyTaskProgressPayload(evtPayload);
+      if (!evtPayload || !evtPayload.taskId) continue;
+      const target = (S.tasks || []).find((t) => t && t.id === evtPayload.taskId);
+      if (target && !isProgressEventNewerThanTask(evtPayload, target)) continue;
+      store.applyTaskProgressPayload(evtPayload);
     }
   }
 
@@ -129,6 +148,7 @@
 
   async function loadTasks() {
     const list = await callBridge('listTasks');
+    tasksNeedsRecovery = false;
     S.tasks = Array.isArray(list) ? list : [];
     flushBootTaskProgress();
     if (S.current && S.current.id && !S.dirty) {
@@ -143,20 +163,25 @@
     boardView.renderBoard();
   }
 
-  function applySnapshotPayload(snap) {
+  function applySnapshotPayload(snap, seq = null) {
     if (!snap || typeof snap !== 'object') return;
-    if (snap.status && typeof snap.status === 'object') S.status = snap.status;
-    if (snap.agInfo && typeof snap.agInfo === 'object') S.ag = snap.agInfo;
-    if (snap.models && typeof snap.models === 'object') {
-      const m = snap.models;
-      S.models = Array.isArray(m.models) ? m.models.filter((x) => !store.isLegacyRemovedModel(x)) : [];
-      S.available = Array.isArray(m.available) ? m.available.filter((x) => !store.isLegacyRemovedModel(x)) : [];
-      S.capturedAt = m.capturedAt || S.capturedAt;
-    }
-    if (snap.nickCatalog && Array.isArray(snap.nickCatalog.nicks)) {
-      store.applyNickCatalog(snap.nickCatalog);
+    const allowEnvUpdate = seq === null || seq >= latestAppliedRefreshSeq;
+    if (allowEnvUpdate) {
+      if (seq !== null) latestAppliedRefreshSeq = seq;
+      if (snap.status && typeof snap.status === 'object') S.status = snap.status;
+      if (snap.agInfo && typeof snap.agInfo === 'object') S.ag = snap.agInfo;
+      if (snap.models && typeof snap.models === 'object') {
+        const m = snap.models;
+        S.models = Array.isArray(m.models) ? m.models.filter((x) => !store.isLegacyRemovedModel(x)) : [];
+        S.available = Array.isArray(m.available) ? m.available.filter((x) => !store.isLegacyRemovedModel(x)) : [];
+        S.capturedAt = m.capturedAt || S.capturedAt;
+      }
+      if (snap.nickCatalog && Array.isArray(snap.nickCatalog.nicks)) {
+        store.applyNickCatalog(snap.nickCatalog);
+      }
     }
     if (Array.isArray(snap.tasks)) {
+      tasksNeedsRecovery = false;
       S.tasks = snap.tasks;
       flushBootTaskProgress();
       if (S.current && S.current.id && !S.dirty) {
@@ -370,6 +395,7 @@
 
     const snapFn = getBridgeFn('appSnapshot');
     if (snapFn) {
+      const bootSeq = ++refreshReqSeq;
       let snap = null;
       try {
         snap = await snapFn({ includeTasks: true, includeConversations: true });
@@ -377,25 +403,37 @@
         snap = null;
       }
       if (snap && typeof snap === 'object') {
-        applySnapshotPayload(snap);
-        if (snap.status || snap.nickCatalog || snap.models) lastRefreshAt = Date.now();
+        applySnapshotPayload(snap, bootSeq);
+        if ((snap.status || snap.nickCatalog || snap.models) && bootSeq >= latestAppliedRefreshSeq) {
+          lastRefreshAt = Date.now();
+        }
       }
       const recoveries = [];
-      if (!snap || !snap.status || !snap.nickCatalog) recoveries.push(refreshStatus({ force: true }));
-      if (!snap || !Array.isArray(snap.tasks)) recoveries.push(loadTasks());
-      if (!snap || !snap.conversations) recoveries.push(loadAgConversations(S.ag.conversationsDir));
-      if (recoveries.length) {
-        await Promise.all(recoveries);
-      } else {
-        syncAllViews();
+      if (!snap || !snap.status || !snap.agInfo || !snap.models || !snap.nickCatalog) {
+        recoveries.push(refreshStatus({ force: true }).catch(() => {}));
       }
+      if (!snap || !Array.isArray(snap.tasks)) {
+        tasksNeedsRecovery = true;
+        recoveries.push(loadTasks().catch(() => {}));
+      }
+      if (!snap || !snap.conversations) {
+        recoveries.push(loadAgConversations(S.ag.conversationsDir).catch(() => {}));
+      }
+      if (recoveries.length) {
+        await Promise.allSettled(recoveries);
+      }
+      syncAllViews();
     } else {
       const agInfoFn = getBridgeFn('agInfo');
       if (agInfoFn) {
         S.ag = (await agInfoFn().catch(() => S.ag)) || S.ag;
       }
       topbar.updateConnLabel();
-      await Promise.all([loadTasks(), loadAgConversations(S.ag.conversationsDir), refreshStatus()]);
+      await Promise.allSettled([
+        loadTasks().catch(() => { tasksNeedsRecovery = true; }),
+        loadAgConversations(S.ag.conversationsDir).catch(() => {}),
+        refreshStatus().catch(() => {}),
+      ]);
     }
     root.__agyInitReady = true;
     if (typeof globalThis !== 'undefined') globalThis.__agyInitReady = true;
@@ -422,8 +460,12 @@
     if (typeof document.addEventListener === 'function') {
       document.addEventListener('visibilitychange', () => {
         if (isHiddenDoc()) return;
+        if (tasksNeedsRecovery) {
+          loadTasks().catch(() => {});
+        }
         if (pendingHiddenCatalogSync) {
           pendingHiddenCatalogSync = false;
+          if (typeof store.cancelCatalogRefreshDebounce === 'function') store.cancelCatalogRefreshDebounce();
           refreshStatus({ force: true });
         } else if (Date.now() - lastRefreshAt > 45000) {
           refreshStatus();
@@ -431,7 +473,9 @@
       });
     }
     setInterval(() => {
-      if (!isHiddenDoc()) refreshStatus();
+      if (isHiddenDoc()) return;
+      if (tasksNeedsRecovery) loadTasks().catch(() => {});
+      refreshStatus();
     }, 120000);
     setInterval(() => {
       if (isHiddenDoc()) return;

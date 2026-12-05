@@ -42,7 +42,7 @@ try {
   const readmePath = path.join(ROOT, 'README.md');
   const docsHtml = fs.readFileSync(docsPath, 'utf8');
   const readmeMd = fs.existsSync(readmePath) ? fs.readFileSync(readmePath, 'utf8') : '';
-  const hasDownloadLink = /releases\/latest\/download\/AGY-Team-Console-win32-x64\.zip/.test(docsHtml);
+  const hasDownloadLink = /releases\/(?:latest\/download|download\/v[^/]+)\/AGY-Team-Console-win32-x64\.zip/.test(docsHtml);
   const expectedVer = `v${pkg.version}`;
   const docsVersionMatched = docsHtml.includes(expectedVer);
   const readmeVersionMatched = readmeMd.includes(expectedVer);

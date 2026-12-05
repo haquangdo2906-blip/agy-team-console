@@ -1165,6 +1165,13 @@
 
   let catalogRefreshDebounceTimer = null;
 
+  function cancelCatalogRefreshDebounce() {
+    if (catalogRefreshDebounceTimer !== null) {
+      clearTimeout(catalogRefreshDebounceTimer);
+      catalogRefreshDebounceTimer = null;
+    }
+  }
+
   function bindStateEvents({ onCatalogRefresh, onTaskProgress, onAccountSwitched, onError } = {}) {
     const subFn =
       (typeof window !== 'undefined' && window.team && typeof window.team.onStateEvent === 'function' && window.team.onStateEvent.bind(window.team)) ||
@@ -1265,6 +1272,7 @@
     applyNickCatalog,
     applyTaskProgressPayload,
     bindStateEvents,
+    cancelCatalogRefreshDebounce,
   };
 
   AGY.store = api;
