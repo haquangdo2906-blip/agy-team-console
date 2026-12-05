@@ -207,4 +207,92 @@ test('availableNickModels & readyQuotaPct support UI ready-threshold range slide
   assert.ok(!secPrompt.includes('@backend'));
   assert.match(secPrompt, /u93@example\.com/);
   assert.match(secPrompt, /Pre-flight Cửa sổ độc lập BẮT BUỘC.*--user-data-dir/);
+
+  // Case (c): Pairing 2 Cockpit Google accounts where NEITHER is `isCurrent` (`ag-ck-high` + `ag-ck-second`) ->
+  // first Cockpit nick in `task.agents` becomes `primarySwarmNickId` (`swarm_worker`), second becomes `ag_isolated_instance`!
+  const dualInactiveCatalog = [
+    ...syntheticCatalog,
+    {
+      id: 'ag-ck-second',
+      label: 'AG Pro 80%',
+      email: 'u80@example.com',
+      provider: 'antigravity',
+      authMode: 'ag-profile',
+      cockpitAccountId: 'ck-3',
+      planTier: 'PRO',
+      isCurrent: false,
+      readyState: 'ready',
+      isReady: true,
+      cockpitReady: true,
+      canActivate: true,
+      canSwitchAndPin: true,
+      readyQuotaPct: 80,
+      loggedIn: false,
+      canPin: false,
+      models: [{ id: 'gemini-4-carbon-high', quotaRemaining: '80%', weeklyRemaining: '85%' }],
+      availableModels: [{ id: 'gemini-4-carbon-high', quotaRemaining: '80%', quotaPercent: 80, weeklyRemaining: '85%', weeklyPercent: 85 }],
+    },
+    {
+      id: 'ag-adc-cli',
+      label: 'ADC CLI Isolated',
+      email: 'adc@example.com',
+      provider: 'antigravity',
+      authMode: 'ag-adc',
+      gcpProject: 'demo-gcp-1',
+      planTier: 'PRO',
+      isCurrent: false,
+      readyState: 'ready',
+      isReady: true,
+      loggedIn: true,
+      canPin: true,
+      readyQuotaPct: 100,
+      models: [{ id: 'gemini-4-carbon-high' }],
+      availableModels: [{ id: 'gemini-4-carbon-high' }],
+    },
+  ];
+
+  const dualInactiveTask = store.normalizeTask({
+    title: 'Two Inactive Cockpit Accounts',
+    project: projDir,
+    agents: [
+      { name: 'first-ck', nickId: 'ag-ck-high', model: 'gemini-4-neon-high', mission: 'Auto-switched main' },
+      { name: 'second-ck', nickId: 'ag-ck-second', model: 'gemini-4-carbon-high', mission: 'Isolated window #2' },
+    ],
+  });
+  const planInactive = prompt.planTaskAgExecution(dualInactiveTask, dualInactiveCatalog);
+  assert.deepStrictEqual(planInactive, {
+    primarySwarmNickId: 'ag-ck-high',
+    isolatedWindowNickIds: ['ag-ck-second'],
+  });
+  const dualInactivePrompt = prompt.buildTaskPrompt(dualInactiveTask, 'models.json', dualInactiveCatalog);
+  const dualInactiveManifest = JSON.parse(dualInactivePrompt.match(/AGY_EXECUTION_MANIFEST:\s*```json\s*([\s\S]*?)\s*```/)[1]);
+  assert.strictEqual(dualInactiveManifest.agents.find((a) => a.name === 'first-ck').launchMechanism, 'swarm_worker');
+  assert.strictEqual(dualInactiveManifest.agents.find((a) => a.name === 'second-ck').launchMechanism, 'ag_isolated_instance');
+  const secInactive = prompt.buildSecondaryAgPrompt(dualInactiveTask, 'models.json', dualInactiveCatalog);
+  assert.ok(secInactive && secInactive.includes('@second-ck') && !secInactive.includes('@first-ck'));
+  assert.match(secInactive, /u80@example\.com/);
+
+  // Case (d): `ag-default` (or single `ag-ck-high`) + `ag-adc` -> `ag-adc` is excluded from OAuth window counting!
+  const agPlusAdcTask = store.normalizeTask({
+    title: 'OAuth AG + Google Cloud ADC CLI',
+    project: projDir,
+    agents: [
+      { name: 'oauth-worker', nickId: 'ag-ck-high', model: 'gemini-4-neon-high', mission: 'Main OAuth worker' },
+      { name: 'adc-worker', nickId: 'ag-adc-cli', model: 'gemini-4-carbon-high', mission: 'ADC CLI worker' },
+    ],
+  });
+  const planAdc = prompt.planTaskAgExecution(agPlusAdcTask, dualInactiveCatalog);
+  assert.deepStrictEqual(planAdc, {
+    primarySwarmNickId: 'ag-ck-high',
+    isolatedWindowNickIds: [],
+  });
+  const vAdc = store.validateTask(agPlusAdcTask, null, dualInactiveCatalog);
+  assert.strictEqual(vAdc.ok, true, vAdc.errors.join('; '));
+  assert.strictEqual(vAdc.distinctAgCount, 1);
+  assert.strictEqual(vAdc.hasSecondaryAgWindow, false);
+  const adcPrompt = prompt.buildTaskPrompt(agPlusAdcTask, 'models.json', dualInactiveCatalog);
+  const adcManifest = JSON.parse(adcPrompt.match(/AGY_EXECUTION_MANIFEST:\s*```json\s*([\s\S]*?)\s*```/)[1]);
+  assert.strictEqual(adcManifest.agents.find((a) => a.name === 'oauth-worker').launchMechanism, 'swarm_worker');
+  assert.strictEqual(adcManifest.agents.find((a) => a.name === 'adc-worker').launchMechanism, 'agy_adc_isolated');
+  assert.strictEqual(prompt.buildSecondaryAgPrompt(agPlusAdcTask, 'models.json', dualInactiveCatalog), null);
 });

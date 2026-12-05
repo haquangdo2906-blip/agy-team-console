@@ -16,17 +16,73 @@ function findNick(nickCatalogOrMap, nickId) {
   return null;
 }
 
-function buildAgPromptContext(resolvedPairs = []) {
+function isAgOauthWindowNick(nick) {
+  if (!nick || typeof nick !== 'object') return false;
+  const mode = String(nick.authMode || '').trim();
+  if (mode === 'ag-adc' || mode === 'codex-default' || mode === 'codex-home' || mode === 'ag-windows-user') {
+    return false;
+  }
+  if (mode === 'ag-default' || mode === 'ag-profile') return true;
+  if (nick.id && /^ag-ck-/i.test(String(nick.id))) return true;
+  const prov = String(nick.provider || '').trim().toLowerCase();
+  return prov === 'antigravity' || prov === 'gemini' || prov === 'claude';
+}
+
+function planFromResolvedPairs(resolvedPairs = []) {
+  const orderedOauthNicks = [];
   const distinctAgNickIds = new Set();
-  let hasCurrentAg = false;
   for (const pair of Array.isArray(resolvedPairs) ? resolvedPairs : []) {
     const nick = pair && pair.nick ? pair.nick : null;
-    if (!store.isAntigravityNick(nick)) continue;
+    if (!isAgOauthWindowNick(nick)) continue;
     const id = String(nick.id || '').trim();
-    if (id) distinctAgNickIds.add(id);
-    if (nick.isCurrent === true) hasCurrentAg = true;
+    if (!id || distinctAgNickIds.has(id)) continue;
+    distinctAgNickIds.add(id);
+    orderedOauthNicks.push(nick);
   }
-  return { distinctAgNickIds, hasCurrentAg };
+
+  if (orderedOauthNicks.length === 0) {
+    return { primarySwarmNickId: null, isolatedWindowNickIds: [], distinctAgNickIds };
+  }
+  if (orderedOauthNicks.length === 1) {
+    return {
+      primarySwarmNickId: String(orderedOauthNicks[0].id),
+      isolatedWindowNickIds: [],
+      distinctAgNickIds,
+    };
+  }
+
+  const primaryNick =
+    orderedOauthNicks.find((n) => n.isCurrent === true) ||
+    orderedOauthNicks.find((n) => String(n.id) === 'ag-default') ||
+    orderedOauthNicks[0];
+
+  const primarySwarmNickId = String(primaryNick.id);
+  const isolatedWindowNickIds = orderedOauthNicks
+    .map((n) => String(n.id))
+    .filter((id) => id !== primarySwarmNickId);
+
+  return {
+    primarySwarmNickId,
+    isolatedWindowNickIds,
+    distinctAgNickIds,
+  };
+}
+
+function planTaskAgExecution(task, nickCatalogOrMap = null) {
+  const agents = Array.isArray(task)
+    ? task
+    : Array.isArray(task && task.agents)
+    ? task.agents
+    : [];
+  const resolvedPairs = agents.map((a) => ({
+    agent: a,
+    nick: a && a.nickId ? findNick(nickCatalogOrMap, a.nickId) : null,
+  }));
+  const plan = planFromResolvedPairs(resolvedPairs);
+  return {
+    primarySwarmNickId: plan.primarySwarmNickId,
+    isolatedWindowNickIds: plan.isolatedWindowNickIds,
+  };
 }
 
 function resolveNickProfileDirHint(nick) {
@@ -54,34 +110,48 @@ function launchMechanismForNick(nickOrMode, context = {}) {
   if (authMode === 'ag-adc') return 'agy_adc_isolated';
 
   const ctx = context && typeof context === 'object' ? context : {};
-  let distinctCount = 1;
-  let hasCurrentAg = Boolean(ctx.hasCurrentAg);
+  const nickId = isObj && nickOrMode.id ? String(nickOrMode.id).trim() : '';
+  const isAgProfileOrCk = authMode === 'ag-profile' || /^ag-ck-/i.test(nickId);
+
+  let activePlan = null;
+  if (ctx.primarySwarmNickId !== undefined || Array.isArray(ctx.isolatedWindowNickIds)) {
+    activePlan = {
+      primarySwarmNickId: ctx.primarySwarmNickId || null,
+      isolatedSet: new Set(Array.isArray(ctx.isolatedWindowNickIds) ? ctx.isolatedWindowNickIds : []),
+    };
+  } else if (Array.isArray(ctx.resolvedPairs)) {
+    const built = planFromResolvedPairs(ctx.resolvedPairs);
+    activePlan = {
+      primarySwarmNickId: built.primarySwarmNickId,
+      isolatedSet: new Set(built.isolatedWindowNickIds),
+    };
+  }
+
+  if (activePlan) {
+    if (nickId && activePlan.isolatedSet.has(nickId)) return 'ag_isolated_instance';
+    if (nickId && activePlan.primarySwarmNickId && nickId === activePlan.primarySwarmNickId) {
+      return 'swarm_worker';
+    }
+  }
+
+  let distinctCount = null;
   if (ctx.distinctAgNickIds instanceof Set) {
     distinctCount = ctx.distinctAgNickIds.size;
   } else if (Array.isArray(ctx.distinctAgNickIds)) {
     distinctCount = new Set(ctx.distinctAgNickIds.filter(Boolean)).size;
   } else if (typeof ctx.distinctAgCount === 'number' && Number.isFinite(ctx.distinctAgCount)) {
     distinctCount = ctx.distinctAgCount;
-  } else if (Array.isArray(ctx.resolvedPairs)) {
-    const built = buildAgPromptContext(ctx.resolvedPairs);
-    distinctCount = built.distinctAgNickIds.size;
-    hasCurrentAg = built.hasCurrentAg;
   }
 
-  const nickId = isObj && nickOrMode.id ? String(nickOrMode.id).trim() : '';
-  const isAgProfileOrCk = authMode === 'ag-profile' || /^ag-ck-/i.test(nickId);
-
-  if (distinctCount >= 2) {
-    if (isObj) {
-      if (nickOrMode.isCurrent === true) return 'swarm_worker';
-      if (!hasCurrentAg && (nickId === 'ag-default' || authMode === 'ag-default') && !isAgProfileOrCk) {
-        return 'swarm_worker';
-      }
+  if (distinctCount !== null) {
+    if (distinctCount === 1) return 'swarm_worker';
+    if (distinctCount >= 2) {
+      const hasCurrentAg = Boolean(ctx.hasCurrentAg);
+      if (isObj && nickOrMode.isCurrent === true) return 'swarm_worker';
+      if (isObj && !hasCurrentAg && nickId === 'ag-default') return 'swarm_worker';
       if (isAgProfileOrCk) return 'ag_isolated_instance';
-      if (authMode === 'ag-default') return hasCurrentAg ? 'ag_isolated_instance' : 'swarm_worker';
+      return 'swarm_worker';
     }
-    if (isAgProfileOrCk) return 'ag_isolated_instance';
-    return 'swarm_worker';
   }
 
   if (isAgProfileOrCk) {
@@ -162,7 +232,7 @@ function buildTaskPrompt(task, modelsPath, nickCatalogOrMap = null) {
     agent: a,
     nick: a && a.nickId ? findNick(nickCatalogOrMap, a.nickId) : null,
   }));
-  const agContext = buildAgPromptContext(resolvedPairs);
+  const agContext = planFromResolvedPairs(resolvedPairs);
 
   resolvedPairs.forEach(({ agent: a, nick }) => {
     const missionText = a.mission || task.goal || 'Thực hiện phần việc được phân công';
@@ -243,7 +313,7 @@ function buildSecondaryAgPrompt(task, modelsPath, nickCatalogOrMap = null, targe
     agent: a,
     nick: a && a.nickId ? findNick(nickCatalogOrMap, a.nickId) : null,
   }));
-  const agContext = buildAgPromptContext(resolvedPairs);
+  const agContext = planFromResolvedPairs(resolvedPairs);
 
   let slot2Pairs = resolvedPairs.filter((p) => Boolean(p.nick && launchMechanismForNick(p.nick, agContext) === 'ag_isolated_instance'));
   if (targetNickId != null && String(targetNickId).trim() !== '') {
@@ -291,6 +361,7 @@ function buildRefreshModelsPrompt(modelsPath) {
 }
 
 module.exports = {
+  planTaskAgExecution,
   launchMechanismForNick,
   buildTaskPrompt,
   buildSecondaryAgPrompt,
