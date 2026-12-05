@@ -1,12 +1,12 @@
-# AGY Team Console (v0.7.0)
+# AGY Team Console (v0.8.0)
 
-Bảng điều phối đa tài khoản & đa mô hình (**Antigravity: Gemini · Claude** và **GPT · Codex**) chuẩn **Studio Command Deck** dành cho **Google Antigravity** `/swarm`: nối trực tiếp giao thức **Cockpit Tools** để **Kích hoạt** nick chính hoặc **Mở cửa sổ** song song, chế độ **Hàng đợi & Bảng việc linh hoạt**, thanh trượt **Ngưỡng hạn mức sẵn sàng (`0%–90%`)**, tự động lọc Model chuẩn theo gói đăng ký (`ULTRA` / `PRO` / `PLUS` / `FREE`), **đẩy thẳng prompt vào cả Chat mới lẫn Chat hiện có** qua Antigravity Daemon, kèm **Con trỏ Agent Live** và **Agent Office 3D** giảm lag GPU.
+Bảng điều phối đa tài khoản & đa mô hình (**Antigravity: Gemini · Claude** và **GPT · Codex**) chuẩn **Studio Command Deck** dành cho **Google Antigravity** `/swarm`: khởi chạy 1 chạm **`AG Agent gốc` · `AG IDE` · `AG CLI`**, nối trực tiếp giao thức **Cockpit Tools** để **Kích hoạt** nick chính hoặc **Mở cửa sổ** song song, chế độ **Hàng đợi 2 tầng & cảnh báo đa cửa sổ Google**, mốc chọn nhanh **Ngưỡng hạn mức sẵn sàng (`>0%` · `>=30%` · `>=60%` · `>=80%`)**, tự động lọc Model chuẩn theo gói đăng ký (`ULTRA` / `PRO` / `PLUS` / `FREE`), và **đẩy thẳng prompt vào cả Chat mới lẫn Chat hiện có** qua Antigravity Daemon.
 
 > Ứng dụng đóng vai trò **trung tâm giám sát hạn mức, chuyển đổi tài khoản, điều phối hàng đợi và bơm lệnh trực tiếp**. Toàn bộ quá trình thực thi tác vụ luôn diễn ra an toàn ngay trong khung chat của **Antigravity**.
 
 ---
 
-## Tải ứng dụng (Windows x64 · v0.7.0)
+## Tải ứng dụng (Windows x64 · v0.8.0)
 
 - **Trang chủ sản phẩm & tải về:** <https://haquangdo2906-blip.github.io/agy-team-console/>
 - **Link tải trực tiếp bản đóng gói (`.zip`, ~151.4 MB):** [**Tải AGY-Team-Console-win32-x64.zip**](https://github.com/haquangdo2906-blip/agy-team-console/releases/latest/download/AGY-Team-Console-win32-x64.zip)
@@ -17,15 +17,15 @@ Bảng điều phối đa tài khoản & đa mô hình (**Antigravity: Gemini ·
 
 ---
 
-## Điểm mới ở bản v0.7.0
+## Điểm mới ở bản v0.8.0
 
 | Hạng mục | Chi tiết |
 |---|---|
-| **Command Deck Topbar & Đồng bộ Phản ứng 1 chiều** | Hiển thị trực tiếp **Nick Antigravity đang bật** (`lead.dev@example.com · ULTRA · 92%`), huy hiệu đếm số trực tiếp trên từng tab và trạng thái kết nối **`AG Trực tiếp`**; mọi thay đổi Nick/Hạn mức đồng bộ tức thì qua Bảng việc, Tài khoản và Hộp thoại. |
-| **Chế độ Hàng đợi & Bảng việc linh hoạt** | Bấm vào tab hoặc tiêu đề cột **Hàng đợi** để bung rộng khoang điều phối toàn chiều ngang: đổi nhanh Nick sẵn sàng cho từng `@agent` ngay trên thẻ, cảnh báo đỏ nếu dính nick `0%` / `Cần xác minh`, chuyển đổi `Chia 3 cột` · `Lưới thẻ rộng` · `Danh sách điều phối`. |
-| **Đẩy thẳng vào Chat AG (Mới & Hiện có)** | Tự động dò Antigravity Daemon cục bộ và đẩy trực tiếp prompt vào **cả cuộc trò chuyện mới lẫn phiên chat hiện có** (`SendUserCascadeMessage`), tự động kích hoạt nick Cockpit nếu cần trước khi chạy. |
-| **Range Ngưỡng Sẵn sàng & Lọc Model theo Gói** | Tích hợp thanh trượt **Ngưỡng hạn mức sẵn sàng (`0%–90%`)** lọc tức thì các chip `[email · ULTRA · 94%]`; chọn Nick tự động nạp đúng danh sách Model thuộc gói `ULTRA` / `PRO` / `PLUS` / `FREE` của đúng tài khoản đó. |
-| **Chuẩn hoá Cockpit Tools & Giảm lag Văn phòng 3D** | Gộp thống nhất **`GPT · Codex`**, xoá bỏ hoàn toàn cấu hình BYOM rườm rà; bổ sung cụm nút rõ chữ **`Kích hoạt` · `Mở cửa sổ` · `Giao việc`** trên từng thẻ tài khoản và chế độ **`Giảm lag: Bật`** (DPI 1x, ~45 FPS, tự tạm nghỉ GPU khi chuyển tab) cho Văn phòng 3D. |
+| **Cụm Khởi chạy nhanh `AG Agent gốc` · `AG IDE` · `AG CLI`** | Bổ sung cụm nút mở trực tiếp **AG Agent gốc** (`Antigravity 2.0 App`), **AG IDE** (`Antigravity IDE.exe` — tự mở đúng thư mục dự án nếu là folder code) và **AG CLI** (`agy.exe` trong console độc lập) ngay trên Topbar Command Deck và trong hộp thoại **Việc**. |
+| **Thẻ Bề mặt gốc chuẩn Studio (`#acct-grid`)** | Thiết kế lại khu vực bề mặt thực thi trên trang **Tài khoản** thành các thẻ con rõ ràng cho **AG Agent gốc**, **AG IDE**, **AG CLI** (hiển thị phiên bản CLI thực tế), **Codex CLI / IDE Extension / MCP Review** và **GitHub CLI**. |
+| **Hàng đợi 2 tầng & Luồng ghép 2 nick Google song song** | Thẻ Hàng đợi mở rộng hiển thị cân đối từng `@agent` đi kèm `Email Nick` + `Gói (ULTRA/PRO/PLUS/FREE)` + `% hạn mức thật`, nút **`Đẩy thẳng Chat AG`** và nút **`Copy riêng AG #2`** ngay trên thẻ; hộp thoại Việc có thanh hướng dẫn thông minh `.dual-ag-notice` kèm nút mở nhanh cửa sổ riêng cho `Acc #2`. |
+| **Mốc chọn nhanh Ngưỡng Hạn mức Sẵn sàng** | Bổ sung cụm mốc chọn nhanh (`Mọi nick >0%` · `>= 30%` · `>= 60%` · `>= 80%`) đồng bộ tức thì với thanh kéo mượt trên cả trang Tài khoản và hộp thoại Việc. |
+| **Đẩy thẳng Chat AG & Giảm lag Văn phòng 3D** | Tự động dò Antigravity Daemon cục bộ và đẩy trực tiếp prompt vào cả cuộc trò chuyện mới lẫn phiên chat hiện có (`SendUserCascadeMessage`), tự động kích hoạt nick Cockpit trước khi chạy và tối ưu GPU (`DPI 1x`, `~45 FPS`) cho Văn phòng 3D. |
 
 ## Năng lực cốt lõi
 
