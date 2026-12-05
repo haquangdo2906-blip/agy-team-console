@@ -198,7 +198,7 @@
       ? `Làm mới: ${i18n.fmtDateTimeCockpit(v.lastRefreshedAt)}`
       : i18n.tx(S.lang, 'Chưa có mốc làm mới', 'Chưa cập nhật');
 
-    // Explicit "Làm mới hạn mức thật" button calling refreshNickQuota
+    // Explicit "Làm mới" button calling refreshNickQuota
     const refreshRealBtn = h(
       'button',
       {
@@ -208,7 +208,7 @@
         'aria-label': 'Làm mới hạn mức thật',
       },
       iconSvg('refresh'),
-      h('span', { class: 'btn-label' }, 'Làm mới hạn mức thật')
+      h('span', { class: 'btn-label' }, 'Làm mới')
     );
     refreshRealBtn.addEventListener('click', () => handlers.onRefreshQuota && handlers.onRefreshQuota(n, refreshRealBtn));
 
@@ -258,10 +258,6 @@
       store.nickMonogram(v)
     );
 
-    const keySummaryTitle = [v.accountKey ? `accountKey: ${v.accountKey}` : null, v.aliasIds.length ? `aliasIds: ${v.aliasIds.join(', ')}` : null]
-      .filter(Boolean)
-      .join(' · ');
-
     return h(
       'article',
       {
@@ -286,14 +282,7 @@
         { class: 'ck-card-tags' },
         h('span', { class: 'ck-meta-tag platform' }, v.platformLabel),
         h('span', { class: 'ck-meta-tag' }, i18n.authModeReadable(n.authMode, n)),
-        h('span', { class: 'ck-meta-tag mono' }, `${v.availModels.length} model khả dụng`),
-        v.accountKey || v.aliasIds.length
-          ? h(
-              'span',
-              { class: 'ck-meta-tag key-tag', title: keySummaryTitle },
-              v.accountKey || `alias:${v.aliasIds.length}`
-            )
-          : null
+        h('span', { class: 'ck-meta-tag mono' }, `${v.availModels.length} model khả dụng`)
       ),
       h('div', { class: 'ck-card-body' }, bodyContent),
       h('div', { class: 'ck-primary-actions' }, activateBtn, openWinBtn, assignTaskBtn),

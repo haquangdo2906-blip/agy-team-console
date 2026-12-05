@@ -10,8 +10,7 @@
   function updateCockpitReadyBannerChips(views) {
     const S = store.state;
     const countsHost = $('#ck-summary-counts');
-    const stripHost = $('#ck-ready-strip');
-    if (!countsHost || !stripHost) return;
+    if (!countsHost) return;
 
     const totalCount = views.length;
     const filteredReady = views.filter((v) => store.passesReadyThreshold(v, S.readyMinPct));
@@ -22,42 +21,6 @@
       h('span', { class: 'ck-stat' }, `Tất cả: ${totalCount}`),
       h('span', { class: 'ck-stat ready' }, `Sẵn sàng (${i18n.formatReadyMinLabel(S.readyMinPct)}): ${filteredReady.length}`),
       verifyViews.length > 0 ? h('span', { class: 'ck-stat verify' }, `Cần xác minh: ${verifyViews.length}`) : null
-    );
-
-    setChildren(
-      stripHost,
-      h(
-        'span',
-        { class: 'ck-ready-strip-label' },
-        filteredReady.length
-          ? i18n.tx(S.lang, 'Nick đạt ngưỡng:', 'Tài khoản đạt ngưỡng:')
-          : views.length
-          ? i18n.tx(
-              S.lang,
-              `Chưa có nick nào đạt ${i18n.formatReadyMinLabel(S.readyMinPct)} — chọn mốc >0% hoặc bấm Mở cửa sổ để đăng nhập.`,
-              `Không có tài khoản nào đạt hạn mức ${i18n.formatReadyMinLabel(S.readyMinPct)}.`
-            )
-          : i18n.tx(S.lang, 'Chưa phát hiện hồ sơ tài khoản nào.', 'Chưa có tài khoản sẵn sàng.')
-      ),
-      ...filteredReady.map((v) =>
-        h(
-          'button',
-          {
-            type: 'button',
-            class: `ck-ready-chip ${v.isReady ? '' : 'cockpit-only'}`.trim(),
-            title: i18n.tx(
-              S.lang,
-              `Bấm để mở bảng Việc mới với nick ${v.primaryTitle} (${v.planTier || v.platformLabel} · ${v.readyQuotaPct}%)`,
-              `Giao việc ngay bằng tài khoản ${v.primaryTitle} (${v.readyQuotaPct}%)`
-            ),
-            onclick: () => AGY.taskDrawer && AGY.taskDrawer.openTaskWithNick(v.nick.id),
-          },
-          h('span', { class: `dot-ready ${v.isReady ? '' : 'cockpit-only'}`.trim() }),
-          h('span', { class: 'ck-ready-chip-email' }, v.primaryTitle),
-          v.planTier ? planBadgeEl(v.planTier) : null,
-          h('span', { class: 'rn-pct' }, `${v.readyQuotaPct}%`)
-        )
-      )
     );
   }
 
@@ -72,8 +35,7 @@
           { class: 'ck-ready-head' },
           h('div', { id: 'ck-summary-counts', class: 'ck-summary-counts' }),
           AGY.taskDrawer.buildReadyRangeControl('ck-ready-range', 'ck-ready-range-val')
-        ),
-        h('div', { id: 'ck-ready-strip', class: 'ck-ready-strip' })
+        )
       );
     }
     updateCockpitReadyBannerChips(views);
@@ -677,47 +639,6 @@
     setChildren(dualEl, agDualCard, cxDualCard);
   }
 
-  function acctCard(provider, title, badgeEl, ...body) {
-    return h('div', { class: `acct p-${provider}` }, h('div', { class: 'acct-title' }, h('b', {}, title), badgeEl), ...body);
-  }
-
-  function quotaLines(list) {
-    const S = store.state;
-    if (!list.length) return h('div', { class: 'muted small' }, i18n.tx(S.lang, 'Chưa có dữ liệu model.', 'Không có model trong snapshot.'));
-    const groups = new Map();
-    list.forEach((m) => {
-      const key = `${m.quotaRemaining}|${m.quotaResets}|${m.weeklyRemaining}`;
-      if (!groups.has(key)) groups.set(key, { ...m, names: [] });
-      groups.get(key).names.push(m.displayName);
-    });
-    return h(
-      'div',
-      { class: 'lines' },
-      ...[...groups.values()]
-        .flatMap((g) => [
-          h(
-            'div',
-            { class: 'line' },
-            h('span', { class: 'grow', title: g.names.join(', ') }, `${g.names.length} model · 5h`),
-            quotaBar(g.quotaPercent),
-            h('span', {}, g.quotaRemaining || (g.quotaPercent != null ? `${g.quotaPercent}%` : '—')),
-            h('span', { class: 'muted small' }, g.quotaRemaining ? i18n.fmtReset(g.quotaResets, S.lang) : '')
-          ),
-          g.weeklyRemaining
-            ? h(
-                'div',
-                { class: 'line' },
-                h('span', { class: 'grow muted' }, 'tuần'),
-                quotaBar(g.weeklyPercent),
-                h('span', {}, g.weeklyRemaining),
-                h('span', { class: 'muted small' }, i18n.fmtReset(g.weeklyResets, S.lang))
-              )
-            : null,
-        ])
-        .filter(Boolean)
-    );
-  }
-
   async function callSurfaceLoginBtn(provider, key, info, btn, fallbackToast) {
     if (btn) btn.disabled = true;
     try {
@@ -757,51 +678,47 @@
     const agSf = sf.antigravity || {};
     const cxSf = sf.codex || {};
     const ghSf = sf.github || {};
-    const gemModels = S.models.filter((m) => !store.isLegacyRemovedModel(m) && store.providerOf(m.id) === 'gemini');
-    const claudeModels = S.models.filter((m) => !store.isLegacyRemovedModel(m) && store.providerOf(m.id) === 'claude');
-    const allDone = (o) => o && o.ide && o.agent && o.cli;
-    const anyDone = (o) => o && (o.ide || o.agent || o.cli);
-    const headBadge = (o) =>
-      allDone(o)
-        ? badge('Đủ 3 bề mặt', 'ok')
-        : anyDone(o)
-        ? badge('Đã kết nối', 'ok')
-        : badge('Chưa đăng nhập', 'bad');
 
     const agAgentLogged = Boolean(agSf.agent || S.ag.connected);
     const agIdeLogged = Boolean(agSf.ide);
     const agCliLogged = Boolean(agSf.cli);
     const agCliSubtitle = agSf.cliVersion
-      ? `agy Terminal · ${agSf.cliVersion}`
+      ? `agy · ${agSf.cliVersion}`
       : agSf.cliInstalled === false
-      ? i18n.tx(S.lang, 'agy Terminal · Chưa thấy CLI trong PATH', 'agy Terminal · Chưa cài CLI')
-      : 'agy Terminal · Console thực thi độc lập';
+      ? i18n.tx(S.lang, 'agy · Chưa thấy CLI', 'agy · Chưa cài CLI')
+      : 'agy Terminal';
 
-    const agSurfacesList = h(
-      'div',
-      { class: 'surfaces' },
+    const cx = st.codex || {};
+    const cxCliLogged = Boolean(cxSf.cli || cx.loggedIn);
+
+    const gh = st.gh || {};
+    const ghCliLogged = Boolean(gh.loggedIn || ghSf.cli);
+    const ghIdeLogged = Boolean(ghSf.ide);
+
+    setChildren(
+      grid,
       studioSurfaceItem({
         icon: 'bolt',
         title: 'AG Agent gốc',
         subtitle:
           agSf.agentInstalled === false
-            ? 'Antigravity App · Chưa thấy bộ cài'
+            ? 'Antigravity · Chưa thấy bộ cài'
             : S.ag.connected
-            ? 'Antigravity App · Daemon trực tiếp'
-            : 'Antigravity App (Desktop 2.0)',
+            ? 'Daemon trực tiếp'
+            : 'Antigravity Desktop',
         loggedIn: agAgentLogged,
         btnIcon: 'external',
-        btnLabel: 'Mở AG Agent gốc',
-        btnTitle: 'Mở & đưa lên tiền cảnh ứng dụng AG Agent gốc (Antigravity 2.0)',
+        btnLabel: 'Mở',
+        btnTitle: 'Mở & đưa lên tiền cảnh AG Agent gốc',
         onAction: (btn) => topbar.launchAgAgent({}, btn, () => AGY.app && AGY.app.refreshStatus()),
       }),
       studioSurfaceItem({
         icon: 'code',
         title: 'AG IDE',
-        subtitle: agSf.ideInstalled === false ? 'Antigravity IDE · Chưa thấy bộ cài' : 'Antigravity IDE · Môi trường code gốc',
+        subtitle: agSf.ideInstalled === false ? 'Chưa thấy bộ cài' : 'Antigravity IDE',
         loggedIn: agIdeLogged,
         btnIcon: 'external',
-        btnLabel: 'Mở AG IDE',
+        btnLabel: 'Mở',
         btnTitle: 'Mở & đưa lên tiền cảnh Antigravity IDE',
         onAction: (btn) => topbar.launchAgIde('', btn, () => AGY.app && AGY.app.refreshStatus()),
       }),
@@ -811,110 +728,28 @@
         subtitle: agCliSubtitle,
         loggedIn: agCliLogged,
         btnIcon: 'terminal',
-        btnLabel: '>_ Mở AG CLI',
+        btnLabel: 'Mở',
         btnTitle: 'Mở cửa sổ dòng lệnh agy thực thi độc lập',
         onAction: (btn) => topbar.launchAgCli('', btn, () => AGY.app && AGY.app.refreshStatus()),
-      })
-    );
-
-    const agCard = acctCard(
-      'gemini',
-      'Antigravity (Gemini · Claude)',
-      headBadge({ ide: agIdeLogged, agent: agAgentLogged, cli: agCliLogged }),
-      agSurfacesList,
-      h('div', { class: 'small muted' }, i18n.tx(S.lang, 'Hạn mức Gemini & Claude trên phiên đang kích hoạt', 'Hạn mức trên phiên chính')),
-      quotaLines([...gemModels, ...claudeModels])
-    );
-
-    const cx = st.codex || {};
-    const codexMcp = st.codexMcp || {};
-    const cxCliLogged = Boolean(cxSf.cli || cx.loggedIn);
-    const cxIdeLogged = Boolean(cxSf.ide);
-    const codexSurfacesList = h(
-      'div',
-      { class: 'surfaces' },
+      }),
       studioSurfaceItem({
         icon: 'terminal',
-        title: 'Codex CLI',
-        subtitle: cx.version ? `codex Terminal · ${cx.version}` : 'codex Terminal (~/.codex)',
+        title: 'GPT · Codex CLI',
+        subtitle: cx.version ? `codex · ${cx.version}` : '~/.codex',
         loggedIn: cxCliLogged,
         btnIcon: 'terminal',
-        btnLabel: 'Mở Codex CLI',
+        btnLabel: 'Mở',
         btnTitle: 'Mở hoặc đăng nhập lại Codex CLI',
         onAction: (btn) =>
           callSurfaceLoginBtn('codex', 'cli', { forceRelogin: cxCliLogged }, btn, 'Đã mở cửa sổ Codex CLI'),
       }),
       studioSurfaceItem({
-        icon: 'code',
-        title: 'IDE Extension',
-        subtitle: cxSf.ideInstalled ? 'Tiện ích mở rộng GPT · Codex đã cài trên IDE' : 'Tiện ích mở rộng GPT · Codex cho IDE',
-        loggedIn: cxIdeLogged,
-        btnIcon: 'external',
-        btnLabel: 'IDE Extension',
-        btnTitle: 'Mở & kiểm tra tiện ích GPT · Codex trên IDE',
-        onAction: (btn) =>
-          callSurfaceLoginBtn(
-            'codex',
-            'ide',
-            { ideInstalled: Boolean(cxSf.ideInstalled), forceRelogin: cxIdeLogged },
-            btn,
-            'Đã mở kiểm tra IDE Extension'
-          ),
-      }),
-      studioSurfaceItem({
-        icon: 'bolt',
-        title: 'Codex MCP Review',
-        subtitle: codexMcp.ok
-          ? `Tích hợp sẵn ${codexMcp.toolCount} tool review trong Antigravity`
-          : 'Tự động review nhánh sau khi đội Agent ghép code',
-        loggedIn: Boolean(codexMcp.ok),
-        statusText: codexMcp.ok ? `${codexMcp.toolCount} tool sẵn sàng` : 'Chưa bật',
-        btnIcon: 'refresh',
-        btnLabel: 'Kiểm tra MCP',
-        btnTitle: 'Làm mới trạng thái kết nối Codex MCP',
-        onAction: async (btn) => {
-          if (btn) btn.disabled = true;
-          try {
-            if (AGY.app) await AGY.app.refreshStatus();
-            toast(
-              codexMcp.ok
-                ? i18n.tx(S.lang, `Codex MCP đang hoạt động (${codexMcp.toolCount} tool)!`, 'Codex MCP sẵn sàng.')
-                : i18n.tx(S.lang, 'Đã quét lại trạng thái Codex MCP.', 'Đã kiểm tra lại trạng thái MCP.')
-            );
-          } finally {
-            if (btn) btn.disabled = false;
-          }
-        },
-      })
-    );
-
-    const codexCard = acctCard(
-      'codex',
-      'GPT · Codex (CLI & MCP)',
-      cxCliLogged && cxIdeLogged
-        ? badge('Đã kết nối', 'ok')
-        : cxCliLogged || cxIdeLogged || codexMcp.ok
-        ? badge('Sẵn sàng', 'ok')
-        : badge('Chưa đăng nhập', 'bad'),
-      codexSurfacesList
-    );
-
-    const gh = st.gh || {};
-    const ghCliLogged = Boolean(gh.loggedIn || ghSf.cli);
-    const ghIdeLogged = Boolean(ghSf.ide);
-    const ghSurfacesList = h(
-      'div',
-      { class: 'surfaces' },
-      studioSurfaceItem({
         icon: 'terminal',
         title: 'GitHub CLI (gh)',
-        subtitle:
-          gh.loggedIn && gh.account
-            ? `Tài khoản xác thực: ${gh.account}`
-            : 'Xác thực gh auth cho đồng bộ nhánh, PR & Release',
+        subtitle: gh.loggedIn && gh.account ? gh.account : 'gh auth login',
         loggedIn: ghCliLogged,
         btnIcon: 'terminal',
-        btnLabel: 'Đăng nhập / Kiểm tra GitHub',
+        btnLabel: 'Kiểm tra',
         btnTitle: 'Mở đăng nhập hoặc kiểm tra phiên GitHub CLI trên máy',
         onAction: (btn) =>
           callSurfaceLoginBtn('github', 'cli', { forceRelogin: ghCliLogged }, btn, 'Đã mở kiểm tra GitHub CLI'),
@@ -922,31 +757,15 @@
       studioSurfaceItem({
         icon: 'code',
         title: 'Git trên IDE',
-        subtitle: 'Xác thực Git Credential khi kéo / đẩy mã nguồn trên IDE',
+        subtitle: 'Git Credential Helper',
         loggedIn: ghIdeLogged,
         btnIcon: 'external',
-        btnLabel: 'Kiểm tra Git IDE',
+        btnLabel: 'Kiểm tra',
         btnTitle: 'Kiểm tra kết nối Git trên IDE',
         onAction: (btn) =>
           callSurfaceLoginBtn('github', 'ide', { forceRelogin: ghIdeLogged }, btn, 'Đã mở kiểm tra Git trên IDE'),
       })
     );
-
-    const ghCard = acctCard(
-      'github',
-      'GitHub CLI',
-      gh.loggedIn ? badge(gh.account || 'đã đăng nhập', 'ok') : headBadge(ghSf),
-      ghSurfacesList,
-      h(
-        'div',
-        { class: 'muted small' },
-        gh.loggedIn
-          ? i18n.tx(S.lang, 'Đã kết nối GitHub CLI — sẵn sàng đồng bộ nhánh & PR.', 'GitHub CLI đã kết nối.')
-          : i18n.tx(S.lang, 'Bấm "Đăng nhập / Kiểm tra GitHub" để kết nối gh CLI trên máy.', 'Bấm nút trên để đăng nhập GitHub CLI.')
-      )
-    );
-
-    setChildren(grid, agCard, codexCard, ghCard);
   }
 
   async function refreshModels() {
@@ -1003,14 +822,33 @@
     }
 
     const addNickBtn = $('#ck-btn-add-nick');
+    const parallelBlock = $('#parallel-setup-block');
+    const closeParallelBtn = $('#btn-close-parallel');
     if (addNickBtn) {
       addNickBtn.addEventListener('click', () => {
-        const form = $('#nick-form');
-        if (form) {
-          form.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          const visibleInput = form.querySelector('.nick-fields:not([hidden]) input');
-          if (visibleInput) setTimeout(() => visibleInput.focus(), 260);
+        if (parallelBlock) {
+          const nextOpen = parallelBlock.hidden;
+          parallelBlock.hidden = !nextOpen;
+          addNickBtn.classList.toggle('active', nextOpen);
+          if (nextOpen) {
+            parallelBlock.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            const visibleInput = parallelBlock.querySelector('.nick-fields:not([hidden]) input');
+            if (visibleInput) setTimeout(() => visibleInput.focus(), 180);
+          }
+        } else {
+          const form = $('#nick-form');
+          if (form) {
+            form.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            const visibleInput = form.querySelector('.nick-fields:not([hidden]) input');
+            if (visibleInput) setTimeout(() => visibleInput.focus(), 260);
+          }
         }
+      });
+    }
+    if (closeParallelBtn && parallelBlock) {
+      closeParallelBtn.addEventListener('click', () => {
+        parallelBlock.hidden = true;
+        if (addNickBtn) addNickBtn.classList.remove('active');
       });
     }
 

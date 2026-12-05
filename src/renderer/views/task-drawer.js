@@ -426,36 +426,16 @@
 
     const hint = $('#d-conv-hint');
     if (hint) {
-      if (isExisting && t.conversationId) {
-        hint.textContent = S.ag.connected
-          ? i18n.tx(
-              S.lang,
-              `Đang gắn phiên chat AG (${t.conversationId.slice(0, 8)}): bấm "Chốt giao việc · Đẩy thẳng Chat AG" để bơm thẳng lệnh vào đúng cuộc chat này!`,
-              `Đã chọn cuộc trò chuyện (${t.conversationId.slice(0, 8)}): bấm Giao việc để gửi thẳng prompt vào phiên chat hiện có.`
-            )
-          : i18n.tx(
-              S.lang,
-              `Đang gắn phiên chat AG (${t.conversationId.slice(0, 8)}). Bấm Copy prompt hoặc mở Antigravity để đẩy trực tiếp.`,
-              `Đã chọn cuộc trò chuyện (${t.conversationId.slice(0, 8)}).`
-            );
-      } else if (isExisting) {
+      if (isExisting && !t.conversationId) {
+        hint.hidden = false;
         hint.textContent = i18n.tx(
           S.lang,
-          'Chọn một phiên chat hiện có từ danh sách trên để đẩy thẳng lệnh vào phiên đó.',
-          'Chọn một cuộc trò chuyện hiện có từ danh sách trên.'
+          'Chọn một phiên chat hiện có ở trên để đẩy thẳng lệnh vào đúng cuộc chat đó.',
+          'Chọn một cuộc trò chuyện hiện có ở trên.'
         );
       } else {
-        hint.textContent = S.ag.connected
-          ? i18n.tx(
-              S.lang,
-              'Chế độ Tạo chat mới: bấm "Chốt giao việc · Đẩy thẳng Chat AG" sẽ tự tạo cuộc chat mới và đẩy prompt chạy ngay trong Antigravity!',
-              'Chế độ tạo chat mới: bấm Giao việc để tự mở cuộc trò chuyện mới và gửi prompt vào Antigravity.'
-            )
-          : i18n.tx(
-              S.lang,
-              'Chế độ Tạo chat mới: nếu Antigravity đang mở, app sẽ tự dò Daemon để đẩy thẳng; ngược lại sẽ copy sẵn vào clipboard.',
-              'Chế độ tạo chat mới: tự động kết nối Antigravity Daemon hoặc sao chép prompt vào clipboard.'
-            );
+        hint.hidden = true;
+        hint.textContent = '';
       }
     }
   }
@@ -787,6 +767,22 @@
     );
   }
 
+  function syncProjectChip(projectPath) {
+    const S = store.state;
+    const chip = $('#d-proj-chip');
+    if (!chip) return;
+    const raw = String(projectPath || '').trim();
+    const defaultDir = String((S.ag && S.ag.conversationsDir) || '').trim();
+    if (!raw || (defaultDir && raw === defaultDir) || /[\\/]conversations$/i.test(raw)) {
+      chip.textContent = 'Conversations AG';
+      chip.title = raw || defaultDir || '~/.gemini/antigravity/conversations';
+    } else {
+      const parts = raw.split(/[\\/]/).filter(Boolean);
+      chip.textContent = parts[parts.length - 1] || raw;
+      chip.title = raw;
+    }
+  }
+
   function renderReadyNicksQuickBar() {
     const S = store.state;
     const bar = $('#d-ready-nicks');
@@ -795,15 +791,10 @@
       setChildren(bar);
       return;
     }
-    if (!$('#d-ready-range')) {
+    if (!$('#d-ready-nicks-chips')) {
       setChildren(
         bar,
-        h(
-          'div',
-          { class: 'ready-nicks-top' },
-          h('span', { class: 'ready-nicks-title' }, i18n.tx(S.lang, 'Chọn nhanh Nick sẵn sàng theo gói & hạn mức:', 'Chọn nhanh Nick sẵn sàng:')),
-          buildReadyRangeControl('d-ready-range', 'd-ready-range-val')
-        ),
+        h('span', { class: 'ready-nicks-title' }, i18n.tx(S.lang, 'Nick sẵn sàng:', 'Nick sẵn sàng:')),
         h('div', { id: 'd-ready-nicks-chips', class: 'ready-nicks-chips' })
       );
     }
@@ -856,6 +847,9 @@
     $('#d-status-pill').textContent = i18n.statusLabel(t.status, S.lang);
     $('#d-title').value = t.title || '';
     $('#d-project').value = t.project || S.ag.conversationsDir || '';
+    syncProjectChip($('#d-project').value);
+    const projDetails = $('#d-proj-details');
+    if (projDetails && projDetails.open) projDetails.open = false;
     $('#d-goal').value = t.goal || '';
     $('#d-codex').checked = t.codexReview;
     renderErrors([]);
@@ -1467,7 +1461,10 @@
     });
 
     $('#d-title').addEventListener('input', () => setDirty(true));
-    $('#d-project').addEventListener('input', () => setDirty(true));
+    $('#d-project').addEventListener('input', () => {
+      setDirty(true);
+      syncProjectChip($('#d-project').value);
+    });
     $('#d-goal').addEventListener('input', () => setDirty(true));
     $('#d-codex').addEventListener('change', () => setDirty(true));
 
@@ -1477,6 +1474,7 @@
       if (dir && $('#d-project').value !== dir) {
         $('#d-project').value = dir;
         S.current.project = dir;
+        syncProjectChip(dir);
         setDirty(true);
         if (AGY.app) AGY.app.loadAgConversations(dir);
       }
@@ -1488,6 +1486,7 @@
       if (p && p !== $('#d-project').value) {
         $('#d-project').value = p;
         if (S.current) S.current.project = p;
+        syncProjectChip(p);
         setDirty(true);
         if (AGY.app) AGY.app.loadAgConversations(p);
       }
@@ -1500,6 +1499,7 @@
       if (picked && picked.conversationId) {
         $('#d-project').value = picked.project;
         S.current.project = picked.project;
+        syncProjectChip(picked.project);
         S.current.chatMode = 'existing';
         S.current.conversationId = picked.conversationId;
         setDirty(true);

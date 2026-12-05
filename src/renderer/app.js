@@ -12,6 +12,9 @@
 
   const { $, toast, getBridgeFn, callBridge } = store;
   const S = store.state;
+  let inflightRefresh = null;
+  let lastRefreshAt = 0;
+  let catalogRefreshTimer = null;
 
   function view(name) {
     S.view = name;
@@ -126,29 +129,76 @@
     boardView.renderBoard();
   }
 
-  async function refreshStatus() {
-    try {
-      const agFn = getBridgeFn('agInfo');
-      const [st, agInfo] = await Promise.all([
-        callBridge('statusAll'),
-        agFn ? agFn().catch(() => null) : Promise.resolve(null),
-      ]);
-      S.status = st;
-      if (agInfo && typeof agInfo === 'object') {
-        S.ag = agInfo;
-      }
-      const m = await callBridge('loadModels', { byom: st ? st.byomAccounts : undefined });
-      S.models = Array.isArray(m && m.models) ? m.models.filter((x) => !store.isLegacyRemovedModel(x)) : [];
-      S.available = Array.isArray(m && m.available) ? m.available.filter((x) => !store.isLegacyRemovedModel(x)) : [];
-      S.capturedAt = (m && m.capturedAt) || S.capturedAt;
-      await loadNickCatalog();
-      syncAllViews();
-      if (S.view === 'accounts') {
-        await accountsView.renderAccounts();
-      }
-    } catch {
-      // ignore transient status errors
+  function applySnapshotPayload(snap) {
+    if (!snap || typeof snap !== 'object') return;
+    if (snap.status && typeof snap.status === 'object') S.status = snap.status;
+    if (snap.agInfo && typeof snap.agInfo === 'object') S.ag = snap.agInfo;
+    if (snap.models && typeof snap.models === 'object') {
+      const m = snap.models;
+      S.models = Array.isArray(m.models) ? m.models.filter((x) => !store.isLegacyRemovedModel(x)) : [];
+      S.available = Array.isArray(m.available) ? m.available.filter((x) => !store.isLegacyRemovedModel(x)) : [];
+      S.capturedAt = m.capturedAt || S.capturedAt;
     }
+    if (snap.nickCatalog && Array.isArray(snap.nickCatalog.nicks)) {
+      store.applyNickCatalog(snap.nickCatalog);
+    }
+    if (Array.isArray(snap.tasks)) {
+      S.tasks = snap.tasks;
+      if (S.current && S.current.id && !S.dirty) {
+        const match = S.tasks.find((t) => t.id === S.current.id);
+        if (match) {
+          S.current.status = match.status || S.current.status;
+          S.current.secondarySessions = Array.isArray(match.secondarySessions) ? match.secondarySessions : S.current.secondarySessions;
+          S.current.agentStates = match.agentStates || S.current.agentStates;
+        }
+      }
+    }
+    if (snap.conversations && typeof snap.conversations === 'object') {
+      if (snap.conversations.defaultConversationsDir && !S.ag.conversationsDir) {
+        S.ag.conversationsDir = snap.conversations.defaultConversationsDir;
+      }
+      S.agConvs = Array.isArray(snap.conversations.items) ? snap.conversations.items : [];
+    }
+  }
+
+  async function refreshStatus(opts = {}) {
+    const force = Boolean(opts && opts.force);
+    if (!force && inflightRefresh) return inflightRefresh;
+    const runPromise = (async () => {
+      try {
+        const snapFn = getBridgeFn('appSnapshot');
+        if (snapFn) {
+          const snap = await snapFn({ force });
+          applySnapshotPayload(snap);
+        } else {
+          const agFn = getBridgeFn('agInfo');
+          const [st, agInfo] = await Promise.all([
+            callBridge('statusAll'),
+            agFn ? agFn().catch(() => null) : Promise.resolve(null),
+          ]);
+          S.status = st;
+          if (agInfo && typeof agInfo === 'object') {
+            S.ag = agInfo;
+          }
+          const m = await callBridge('loadModels', { byom: st ? st.byomAccounts : undefined });
+          S.models = Array.isArray(m && m.models) ? m.models.filter((x) => !store.isLegacyRemovedModel(x)) : [];
+          S.available = Array.isArray(m && m.available) ? m.available.filter((x) => !store.isLegacyRemovedModel(x)) : [];
+          S.capturedAt = (m && m.capturedAt) || S.capturedAt;
+          await loadNickCatalog();
+        }
+        lastRefreshAt = Date.now();
+        syncAllViews();
+        if (S.view === 'accounts') {
+          await accountsView.renderAccounts();
+        }
+      } catch {
+        // ignore transient status errors
+      } finally {
+        if (inflightRefresh === runPromise) inflightRefresh = null;
+      }
+    })();
+    if (!force) inflightRefresh = runPromise;
+    return runPromise;
   }
 
   function bindGlobalKeyboard() {
@@ -238,9 +288,17 @@
     });
   }
 
+  function scheduleCatalogRefresh() {
+    clearTimeout(catalogRefreshTimer);
+    catalogRefreshTimer = setTimeout(() => {
+      catalogRefreshTimer = null;
+      refreshStatus({ force: true });
+    }, 220);
+  }
+
   function bindRealtimeStateEvents() {
     store.bindStateEvents({
-      onCatalogRefresh: () => refreshStatus(),
+      onCatalogRefresh: () => scheduleCatalogRefresh(),
       onAccountSwitched: (payload) => {
         const who = payload && (payload.email || payload.switchedTo || payload.accountId);
         if (who) toast(`Cockpit Tools đã chuyển sang "${who}".`);
@@ -276,23 +334,56 @@
     applyLangUI();
     view('board');
 
-    const agInfoFn = getBridgeFn('agInfo');
-    if (agInfoFn) {
-      S.ag = (await agInfoFn().catch(() => S.ag)) || S.ag;
+    const snapFn = getBridgeFn('appSnapshot');
+    if (snapFn) {
+      try {
+        const snap = await snapFn({ includeTasks: true, includeConversations: true });
+        applySnapshotPayload(snap);
+        lastRefreshAt = Date.now();
+        syncAllViews();
+      } catch {
+        await refreshStatus();
+      }
+    } else {
+      const agInfoFn = getBridgeFn('agInfo');
+      if (agInfoFn) {
+        S.ag = (await agInfoFn().catch(() => S.ag)) || S.ag;
+      }
+      topbar.updateConnLabel();
+      await Promise.all([loadTasks(), loadAgConversations(S.ag.conversationsDir), refreshStatus()]);
     }
-    topbar.updateConnLabel();
-    await Promise.all([loadTasks(), loadAgConversations(S.ag.conversationsDir), refreshStatus()]);
     root.__agyInitReady = true;
     if (typeof globalThis !== 'undefined') globalThis.__agyInitReady = true;
 
     try {
-      await callBridge('refreshModelsLive');
-      await refreshStatus();
+      const liveRes = await callBridge('refreshModelsLive');
+      if (liveRes && (liveRes.updated || (typeof liveRes.count === 'number' && liveRes.count > 0 && liveRes.count !== S.models.length))) {
+        await refreshStatus({ force: true });
+      }
     } catch {
       // keep cached models snapshot
     }
-    setInterval(refreshStatus, 60000);
-    setInterval(() => callBridge('refreshModelsLive').then(refreshStatus).catch(() => {}), 120000);
+
+    const isHiddenDoc = () => typeof document !== 'undefined' && document.hidden === true;
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (!isHiddenDoc() && Date.now() - lastRefreshAt > 45000) {
+          refreshStatus();
+        }
+      });
+    }
+    setInterval(() => {
+      if (!isHiddenDoc()) refreshStatus();
+    }, 120000);
+    setInterval(() => {
+      if (isHiddenDoc()) return;
+      callBridge('refreshModelsLive')
+        .then((res) => {
+          if (res && (res.updated || res.count > 0)) return refreshStatus({ force: true });
+          return null;
+        })
+        .catch(() => {});
+    }, 300000);
   }
 
   AGY.app = {
@@ -325,7 +416,7 @@
   };
 
   root.__agySelftest = {
-    version: '1.0.0',
+    version: '1.1.0',
     getState: () => S,
     getModules: () => Object.keys(AGY),
     setDrawerSize: (w, hPx) => taskDrawer.setDrawerSizeAndMeasure(w, hPx),

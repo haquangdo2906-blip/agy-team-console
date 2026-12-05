@@ -276,30 +276,29 @@
           onRerender();
           onSyncAg2();
         }),
-        nv
+        nv && nick && secondaryNickIds.has(nick.id) && (dualInfo.hasDualGoogle || dualInfo.secondaryAgNicks.length >= 1)
           ? h(
               'div',
               { class: 'agent-nick-sub' },
-              h('span', { class: 'agent-nick-email', title: nv.primaryTitle }, nv.primaryTitle),
-              nick && secondaryNickIds.has(nick.id) && (dualInfo.hasDualGoogle || dualInfo.secondaryAgNicks.length >= 1)
-                ? h(
-                    'button',
-                    {
-                      type: 'button',
-                      class: 'agent-copy-win-btn',
-                      title: i18n.tx(
-                        S.lang,
-                        `Copy prompt riêng chỉ cho cửa sổ ${nv.primaryTitle}`,
-                        `Copy prompt riêng cho cửa sổ ${nv.primaryTitle}`
-                      ),
-                      onclick: () => onCopySecondary(nick.id),
-                    },
-                    iconSvg('copy'),
-                    h('span', {}, 'Copy riêng')
-                  )
-                : h('span', { class: 'muted', title: nick.pinReason || '' }, i18n.pinModeShort(nick))
+              h('span', { class: 'muted', title: nick.pinReason || '' }, i18n.pinModeShort(nick)),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'agent-copy-win-btn',
+                  title: i18n.tx(
+                    S.lang,
+                    `Copy prompt riêng chỉ cho cửa sổ ${nv.primaryTitle}`,
+                    `Copy prompt riêng cho cửa sổ ${nv.primaryTitle}`
+                  ),
+                  onclick: () => onCopySecondary(nick.id),
+                },
+                iconSvg('copy'),
+                h('span', {}, 'Copy riêng')
+              )
             )
-          : h(
+          : !nv
+          ? h(
               'div',
               { class: 'agent-nick-sub' },
               h(
@@ -308,6 +307,7 @@
                 a.nickId ? `Hồ sơ không tồn tại: ${a.nickId}` : i18n.tx(S.lang, 'Chưa chọn nick thực thi', 'Chưa chọn nick')
               )
             )
+          : null
       ),
       h(
         'div',

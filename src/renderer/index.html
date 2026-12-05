@@ -18,7 +18,7 @@
       <span class="brand-text">
         <strong class="brand-name">AGY</strong>
         <span id="brand-sub">Team Console</span>
-        <span class="ver-chip">v1.0</span>
+        <span class="ver-chip">v1.1</span>
       </span>
     </div>
 
@@ -45,18 +45,20 @@
         <button id="top-open-ag-ide" class="ag-launch-btn" type="button" title="Mở &amp; đưa lên tiền cảnh AG IDE gốc (Antigravity IDE)">AG IDE</button>
         <button id="top-open-ag-cli" class="ag-launch-btn" type="button" title="Mở cửa sổ AG CLI gốc (agy Terminal thực thi độc lập)">AG CLI</button>
       </div>
-      <button id="btn-overlay" class="btn ghost small" type="button" title="Bật/tắt lớp phủ con trỏ Agent xuyên thấu màn hình (Ctrl+Shift+O)">Con trỏ Live: Tắt</button>
-      <button id="btn-lang" class="btn ghost small" type="button" title="Đổi phong cách ngôn ngữ">Vibe: GenZ</button>
-      <div class="theme-wrap">
-        <button id="btn-theme" class="btn ghost small" type="button" title="Đổi tông màu giao diện">Đổi màu</button>
-        <div id="theme-pop" class="theme-pop" hidden>
-          <div id="lbl-theme-bg" class="label">Tông nền</div>
-          <div id="theme-modes" class="modes"></div>
-          <div id="lbl-theme-accent" class="label">Màu nhấn</div>
-          <div id="theme-accents" class="swatches"></div>
+      <div class="top-prefs-group" role="group" aria-label="Tuỳ chọn nhanh">
+        <button id="btn-overlay" class="top-pref-btn" type="button" title="Bật/tắt lớp phủ con trỏ Agent xuyên thấu màn hình (Ctrl+Shift+O)">Con trỏ</button>
+        <button id="btn-lang" class="top-pref-btn" type="button" title="Đổi phong cách ngôn ngữ">GenZ</button>
+        <div class="theme-wrap">
+          <button id="btn-theme" class="top-pref-btn" type="button" title="Đổi tông màu giao diện">Màu</button>
+          <div id="theme-pop" class="theme-pop" hidden>
+            <div id="lbl-theme-bg" class="label">Tông nền</div>
+            <div id="theme-modes" class="modes"></div>
+            <div id="lbl-theme-accent" class="label">Màu nhấn</div>
+            <div id="theme-accents" class="swatches"></div>
+          </div>
         </div>
       </div>
-      <button id="btn-new" class="btn primary" type="button">Lên kèo mới</button>
+      <button id="btn-new" class="btn primary" type="button">Giao việc mới</button>
     </div>
   </header>
 
@@ -97,7 +99,7 @@
           </div>
         </div>
 
-        <div id="board-hint-strip" class="board-hint-strip">
+        <div id="board-hint-strip" class="board-hint-strip" hidden>
           <span id="board-hint" class="muted small">Bấm tiêu đề cột "Hàng đợi" để bung rộng điều phối trực tiếp (đổi nhanh Nick, đẩy thẳng Chat AG) mà không cần mở hộp thoại.</span>
         </div>
 
@@ -156,12 +158,15 @@
       <section id="view-accounts" class="view">
         <div class="acct-page">
           <div class="acct-head acct-section-head">
-            <div>
-              <h1 id="acct-main-title">Quản lý tài khoản · Chuẩn Cockpit Tools</h1>
-              <p id="acct-main-sub" class="muted">Theo dõi trực tiếp email xác thực, gói ULTRA / PRO / PLUS / FREE và lưới hạn mức 5h · tuần. Tự động đồng bộ Cockpit Tools hoặc mở cửa sổ chạy song song.</p>
+            <div class="acct-head-title-wrap">
+              <h1 id="acct-main-title">Quản lý tài khoản · Cockpit Tools</h1>
+              <span id="acct-main-sub" class="muted small">Theo dõi email, gói ULTRA / PRO / PLUS / FREE &amp; hạn mức 5h · tuần.</span>
             </div>
             <div class="row wrap-row">
               <span id="models-time" class="muted small"></span>
+              <button id="ck-btn-add-nick" class="btn small" type="button">Thêm hồ sơ</button>
+              <button id="btn-refresh-models" class="btn small" type="button">Làm mới</button>
+              <button id="ck-btn-open-cockpit" class="btn ghost small" type="button" title="Mở ứng dụng Cockpit Tools">Cockpit Tools</button>
             </div>
           </div>
 
@@ -174,20 +179,20 @@
                   <circle cx="7.2" cy="7.2" r="4.2" />
                   <path d="M10.3 10.3L13.2 13.2" />
                 </svg>
-                <input id="ck-search" type="search" aria-label="Tìm kiếm tài khoản" placeholder="Tìm kiếm tài khoản (email, tên nick, ULTRA / PRO / PLUS / FREE)..." autocomplete="off" />
+                <input id="ck-search" type="search" aria-label="Tìm kiếm tài khoản" placeholder="Tìm email, tên nick, ULTRA / PRO / PLUS / FREE..." autocomplete="off" />
               </div>
 
               <div id="ck-platform-pills" class="ck-filter-pills" role="group" aria-label="Lọc nền tảng">
                 <button type="button" class="ck-filter-pill active" data-ck-platform="all" id="ck-plat-all">Tất cả</button>
-                <button type="button" class="ck-filter-pill" data-ck-platform="antigravity" id="ck-plat-ag">Antigravity (Gemini · Claude)</button>
+                <button type="button" class="ck-filter-pill" data-ck-platform="antigravity" id="ck-plat-ag">Antigravity</button>
                 <button type="button" class="ck-filter-pill" data-ck-platform="gpt" id="ck-plat-gpt">GPT · Codex</button>
               </div>
 
               <div id="ck-state-pills" class="ck-filter-pills" role="group" aria-label="Lọc trạng thái">
                 <button type="button" class="ck-filter-pill active" data-ck-state="all">Tất cả</button>
                 <button type="button" class="ck-filter-pill" data-ck-state="ready">Sẵn sàng</button>
-                <button type="button" class="ck-filter-pill" data-ck-state="current">Đang kích hoạt</button>
-                <button type="button" class="ck-filter-pill" data-ck-state="needs_verification">Cần xác minh</button>
+                <button type="button" class="ck-filter-pill" data-ck-state="current">Đang dùng</button>
+                <button type="button" class="ck-filter-pill" data-ck-state="needs_verification">Xác minh</button>
               </div>
 
               <div class="ck-toolbar-right">
@@ -196,22 +201,22 @@
                   <option value="ready" id="opt-sort-ready">Ưu tiên nick Sẵn sàng</option>
                   <option value="recent" id="opt-sort-recent">Mới chuyển gần đây</option>
                 </select>
-                <button id="ck-btn-add-nick" class="btn small" type="button">Thêm hồ sơ</button>
-                <button id="btn-refresh-models" class="btn small" type="button">Làm mới</button>
-                <button id="ck-btn-open-cockpit" class="btn ghost small" type="button" title="Mở ứng dụng Cockpit Tools">Cockpit Tools</button>
               </div>
             </div>
 
             <div id="cockpit-grid" class="cockpit-grid"></div>
           </div>
 
-          <div class="acct-block" id="parallel-setup-block">
+          <div class="acct-block" id="parallel-setup-block" hidden>
             <div class="block-bar">
               <div>
                 <h2 id="dual-title">Chạy Song Song 2 Hồ Sơ (Antigravity #1 + #2 · GPT · Codex #1 + #2)</h2>
                 <p id="dual-sub" class="muted small">Khởi tạo nhanh cửa sổ Antigravity độc lập thứ 2 (--user-data-dir), hồ sơ GPT · Codex cô lập thứ 2 (CODEX_HOME) hoặc Google Cloud ADC.</p>
               </div>
-              <div id="nick-hub-summary" class="row"></div>
+              <div class="row">
+                <div id="nick-hub-summary" class="row"></div>
+                <button id="btn-close-parallel" class="btn ghost small" type="button">Đóng</button>
+              </div>
             </div>
 
             <div class="parallel-and-create">
@@ -255,14 +260,14 @@
             </div>
           </div>
 
-          <div class="acct-block">
-            <div class="block-bar">
+          <div class="acct-block surfaces-strip-block">
+            <div class="block-bar surfaces-strip-bar">
               <div>
-                <h2 id="surface-title">Bề Mặt Thực Thi Gốc (AG Agent gốc · AG IDE · AG CLI · Codex &amp; GitHub)</h2>
-                <p id="surface-sub" class="muted small">Kiểm tra trạng thái đăng nhập thực tế và mở trực tiếp từng môi trường gốc chỉ với 1 cú nhấp chuột.</p>
+                <h2 id="surface-title">Bề Mặt Thực Thi Gốc</h2>
+                <span id="surface-sub" class="muted small">AG Agent · AG IDE · AG CLI · Codex · GitHub</span>
               </div>
             </div>
-            <div id="acct-grid" class="acct-grid"></div>
+            <div id="acct-grid" class="acct-grid surfaces-compact-grid"></div>
           </div>
         </div>
       </section>
@@ -292,55 +297,56 @@
       </div>
 
       <div class="drawer-body">
-        <div class="modal-section">
+        <div class="modal-section drawer-goal-section">
           <div class="section-head">
-            <span class="sec-title-wrap"><span class="step-badge" aria-hidden="true">1</span><span id="lbl-sec-goal">Mục tiêu cần chốt</span></span>
+            <span class="sec-title-wrap"><span class="step-badge" aria-hidden="true">1</span><span id="lbl-sec-goal">Mục tiêu &amp; Đích đẩy Chat AG</span></span>
           </div>
           <label class="field">
             <textarea id="d-goal" rows="2" aria-labelledby="lbl-sec-goal" placeholder="Viết gọn kết quả muốn thu về sau khi đội agent chạy xong"></textarea>
           </label>
-        </div>
-
-        <div class="modal-section">
-          <div class="section-head wrap-row">
-            <span class="sec-title-wrap"><span class="step-badge" aria-hidden="true">2</span><span id="lbl-sec-conv">Folder Conversations của Antigravity &amp; Chọn Phiên Chat</span></span>
-            <div class="ag-launch-group drawer-ag-launch" role="group" aria-label="Mở trực tiếp bề mặt Antigravity gốc">
-              <button id="d-open-ag" class="ag-launch-btn" type="button" title="Mở &amp; đưa lên tiền cảnh AG Agent gốc (Antigravity Desktop App)">AG Agent gốc</button>
-              <button id="d-open-ide" class="ag-launch-btn" type="button" title="Mở AG IDE (tự mở đúng thư mục dự án nếu đã chọn folder code)">AG IDE</button>
-              <button id="d-open-cli" class="ag-launch-btn" type="button" title="Mở cửa sổ AG CLI gốc (agy) tại thư mục dự án">AG CLI</button>
-            </div>
-          </div>
-
-          <label class="field"><span id="lbl-proj-path">Đường dẫn (mặc định trỏ thẳng folder conversations hiện tại của AG)</span>
-            <div class="row wrap-row">
-              <input id="d-project" class="mono grow" placeholder="~/.gemini/antigravity/conversations" />
-              <button id="d-reset-ag-dir" class="btn small ghost" type="button" title="Trỏ thẳng về thư mục conversations hiện tại của Antigravity">Folder AG</button>
-              <button id="d-pick" class="btn small" type="button">Chọn folder</button>
-              <button id="d-pick-conv-file" class="btn small ghost" type="button" title="Mở thẳng folder conversations để chọn file chat .db">Chọn file chat</button>
-            </div>
-          </label>
 
           <div class="conv-picker-box">
             <div class="conv-mode-bar">
-              <button id="d-mode-new" class="seg-btn active" type="button">Tạo chat mới trong AG</button>
-              <button id="d-mode-existing" class="seg-btn" type="button">Chọn chat hiện có trong AG</button>
-              <button id="d-refresh-convs" class="btn ghost small push-right" type="button">Làm mới list chat</button>
+              <button id="d-mode-new" class="seg-btn active" type="button">Chat mới AG</button>
+              <button id="d-mode-existing" class="seg-btn" type="button">Chat hiện có</button>
+              <button id="d-refresh-convs" class="btn ghost small" type="button" title="Làm mới danh sách chat AG">Làm mới</button>
+              <details id="d-proj-details" class="proj-details">
+                <summary class="proj-summary" title="Xem hoặc đổi thư mục dự án / mở nhanh AG gốc">
+                  <span id="d-proj-chip" class="proj-chip mono">conversations</span>
+                  <span class="proj-summary-caret">Thư mục · Mở AG</span>
+                </summary>
+                <div class="proj-details-body">
+                  <label class="field"><span id="lbl-proj-path">Thư mục dự án / conversations AG</span>
+                    <div class="row wrap-row">
+                      <input id="d-project" class="mono grow" placeholder="~/.gemini/antigravity/conversations" />
+                      <button id="d-reset-ag-dir" class="btn small ghost" type="button" title="Trỏ thẳng về thư mục conversations hiện tại của Antigravity">Folder AG</button>
+                      <button id="d-pick" class="btn small" type="button">Chọn folder</button>
+                      <button id="d-pick-conv-file" class="btn small ghost" type="button" title="Mở thẳng folder conversations để chọn file chat .db">Chọn file chat</button>
+                    </div>
+                  </label>
+                  <div class="ag-launch-group drawer-ag-launch" role="group" aria-label="Mở trực tiếp bề mặt Antigravity gốc">
+                    <button id="d-open-ag" class="ag-launch-btn" type="button" title="Mở &amp; đưa lên tiền cảnh AG Agent gốc">AG Agent gốc</button>
+                    <button id="d-open-ide" class="ag-launch-btn" type="button" title="Mở AG IDE theo thư mục">AG IDE</button>
+                    <button id="d-open-cli" class="ag-launch-btn" type="button" title="Mở cửa sổ AG CLI (agy)">AG CLI</button>
+                  </div>
+                </div>
+              </details>
             </div>
             <div id="d-conv-existing-wrap" class="conv-existing-wrap" hidden>
               <select id="d-link" class="grow" aria-label="Chọn phiên chat hiện có"></select>
             </div>
-            <div id="d-conv-hint" class="muted small">Khi kết nối Antigravity Daemon, bấm Chốt giao việc sẽ đẩy thẳng prompt vào khung chat đã chọn.</div>
+            <div id="d-conv-hint" class="muted small" hidden></div>
           </div>
         </div>
 
         <div class="modal-section">
           <div class="section-head wrap-row">
             <div class="row wrap-row">
-              <span class="sec-title-wrap"><span class="step-badge" aria-hidden="true">3</span><span id="lbl-sec-agents">Chia đội Agent theo Nick &amp; Gói đăng ký (Ô vuông 1:1)</span></span>
+              <span class="sec-title-wrap"><span class="step-badge" aria-hidden="true">2</span><span id="lbl-sec-agents">Đội hình Agent theo Nick &amp; Gói (Ô vuông 1:1)</span></span>
               <span id="d-avail" class="muted small"></span>
             </div>
             <div class="tile-scale-wrap">
-              <label for="d-tile-scale" id="lbl-tile-scale" class="tile-scale-label">Cỡ ô vuông</label>
+              <label for="d-tile-scale" id="lbl-tile-scale" class="tile-scale-label">Cỡ ô</label>
               <input id="d-tile-scale" class="tile-scale-range" type="range" min="200" max="360" step="10" value="240" />
               <span id="d-tile-scale-val" class="mono small muted">240px</span>
             </div>
@@ -362,7 +368,7 @@
 
         <div id="d-chat-wrap" class="modal-section" hidden>
           <div class="section-head">
-            <span class="sec-title-wrap"><span class="step-badge" aria-hidden="true">4</span><span id="lbl-sec-chat">Diễn biến trong phiên Chat / Swarm đã gắn</span></span>
+            <span class="sec-title-wrap"><span class="step-badge" aria-hidden="true">3</span><span id="lbl-sec-chat">Diễn biến trong phiên Chat / Swarm đã gắn</span></span>
             <span id="d-run" class="muted small"></span>
           </div>
           <div id="d-chat" class="chat"></div>

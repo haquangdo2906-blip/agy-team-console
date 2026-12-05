@@ -336,15 +336,93 @@ function registerIpc(ctx = {}) {
     return Boolean(wsClientImpl.connected);
   }
 
-  handleIpc('status:all', () => status.getAllStatus());
+  function invalidateStatusCacheSafe() {
+    if (typeof status.invalidateStatusCache === 'function') status.invalidateStatusCache();
+  }
 
-  handleIpc('models:load', async (_e, opts = {}) => {
+  async function buildAgInfoResponse() {
+    const info = lsDaemonRegistry.getLsInfo();
+    const conversationsDir = multiDispatch.defaultAgConversationsDir();
+    if (!info.available) return { ...info, connected: false, conversationsDir };
+    const p = await lsDaemonRegistry.ping();
+    return { ...info, connected: p.ok, error: p.error || null, conversationsDir };
+  }
+
+  async function buildModelsLoadResponse(opts = {}) {
     const safeOpts = opts && typeof opts === 'object' ? opts : {};
     const m = store.loadModels();
     const isGptConn = await multiDispatch.resolveGptConnectedFlag(safeOpts.byom || null, status);
     const available = store.availableModels(m.models, { gptConnected: isGptConn });
     return { ...m, available };
+  }
+
+  async function buildAgConversationsResponse(customDir) {
+    const defaultDir = multiDispatch.defaultAgConversationsDir();
+    const targetDir =
+      customDir && typeof customDir === 'string' && fs.existsSync(customDir) && fs.statSync(customDir).isDirectory()
+        ? customDir
+        : defaultDir;
+    const items = swarm.listAgConversations(targetDir, swarm.DEFAULT_BRAIN_ROOT, 60);
+    const info = lsDaemonRegistry.getLsInfo();
+    if (info.available) {
+      try {
+        const lsRes = await lsDaemonRegistry.callLs('ListConversations', { pageSize: 40 });
+        const lsList = Array.isArray(lsRes && lsRes.conversations) ? lsRes.conversations : [];
+        const byId = new Map(items.map((it) => [it.convId, it]));
+        for (const c of lsList) {
+          const cid = c && typeof c.id === 'string' ? c.id : '';
+          if (!swarm.isValidConvId(cid)) continue;
+          const lsTitle = (c.annotations && c.annotations.title) || c.title || '';
+          if (byId.has(cid)) {
+            if (lsTitle && /^Chat\s+/i.test(byId.get(cid).title)) {
+              byId.get(cid).title = String(lsTitle).slice(0, 68);
+            }
+          } else {
+            items.unshift({
+              convId: cid,
+              title: String(lsTitle || `Chat ${cid.slice(0, 8)}`).slice(0, 68),
+              updatedAt: c.updatedTime || c.createTime || null,
+              isSwarm: false,
+              isSubagent: false,
+              memberCount: 0,
+            });
+          }
+        }
+      } catch {
+        // ignore LS enrichment errors
+      }
+    }
+    return { conversationsDir: targetDir, defaultConversationsDir: defaultDir, items };
+  }
+
+  handleIpc('app:snapshot', async (_e, opts = {}) => {
+    const safeOpts = opts && typeof opts === 'object' ? opts : {};
+    const force = Boolean(safeOpts.force);
+    const [statusData, agInfoData, modelsData, nickCatalogData, tasksData, conversationsData] = await Promise.all([
+      status.getAllStatus({ force }),
+      buildAgInfoResponse(),
+      buildModelsLoadResponse(safeOpts),
+      buildNickCatalogResponse(),
+      safeOpts.includeTasks
+        ? Promise.resolve(store.loadTasks().map((t) => multiDispatch.healTaskConversationPath(t)))
+        : Promise.resolve(undefined),
+      safeOpts.includeConversations
+        ? buildAgConversationsResponse(safeOpts.conversationsDir || null)
+        : Promise.resolve(undefined),
+    ]);
+    return {
+      status: statusData,
+      agInfo: agInfoData,
+      models: modelsData,
+      nickCatalog: nickCatalogData,
+      ...(tasksData !== undefined ? { tasks: tasksData } : {}),
+      ...(conversationsData !== undefined ? { conversations: conversationsData } : {}),
+    };
   });
+
+  handleIpc('status:all', (_e, opts = {}) => status.getAllStatus(opts && typeof opts === 'object' ? opts : {}));
+
+  handleIpc('models:load', (_e, opts = {}) => buildModelsLoadResponse(opts));
   handleIpc('models:refreshPrompt', () => promptBuilder.buildRefreshModelsPrompt(store.FILES.models));
   handleIpc('models:refreshLive', async () => {
     const p = await status.refreshModelsLive(store.FILES.models);
@@ -446,6 +524,7 @@ function registerIpc(ctx = {}) {
     delete payload.token;
     delete payload.password;
     if (typeof store.upsertNick === 'function') store.upsertNick(payload);
+    invalidateStatusCacheSafe();
     if (typeof status.refreshModelsLive === 'function') {
       await status.refreshModelsLive(store.FILES.models).catch(() => {});
     }
@@ -456,6 +535,7 @@ function registerIpc(ctx = {}) {
 
   handleIpc('nicks:delete', async (_e, id) => {
     if (typeof store.deleteNick === 'function') store.deleteNick(id);
+    invalidateStatusCacheSafe();
     const res = await buildNickCatalogResponse();
     emitBusEvent('nick:updated', { nickId: id || null, deleted: true });
     return res;
@@ -469,6 +549,7 @@ function registerIpc(ctx = {}) {
         nick = { ...nick, id: safeId, profileDir: createIsolatedNickProfileDir(safeId) };
       }
       const r = await surfaceLauncher.loginNick(nick);
+      invalidateStatusCacheSafe();
       return { ok: Boolean(r && r.ok), hint: (r && r.hint) || '' };
     })
   );
@@ -485,6 +566,7 @@ function registerIpc(ctx = {}) {
         typeof cockpit.switchCockpitAccount === 'function'
       ) {
         await cockpit.switchCockpitAccount(nick.cockpitAccountId);
+        invalidateStatusCacheSafe();
         if (typeof lsDaemonRegistry.invalidateDaemonCache === 'function') lsDaemonRegistry.invalidateDaemonCache();
         if (typeof status.refreshModelsLive === 'function') {
           await status.refreshModelsLive(store.FILES.models).catch(() => {});
@@ -509,6 +591,7 @@ function registerIpc(ctx = {}) {
         const safeProfileDir = createIsolatedNickProfileDir(safeId);
         if (fs.existsSync(path.join(safeProfileDir, 'auth.json'))) {
           await cockpit.switchCodexAuthFromProfile(safeProfileDir);
+          invalidateStatusCacheSafe();
           const catRes = await buildNickCatalogResponse();
           emitBusEvent('nick:updated', { nickId: nick.id, switchedTo: nick.email || nick.label || nick.id });
           return {
@@ -540,6 +623,7 @@ function registerIpc(ctx = {}) {
         nick = { ...nick, id: safeId, profileDir: createIsolatedNickProfileDir(safeId) };
       }
       const openRes = await surfaceLauncher.openNickWindow(nick);
+      invalidateStatusCacheSafe();
       return {
         ok: Boolean(openRes && openRes.ok !== false),
         switchedTo: nick.email || nick.label || nick.id,
@@ -561,6 +645,7 @@ function registerIpc(ctx = {}) {
         nick = { ...nick, id: safeId, profileDir: createIsolatedNickProfileDir(safeId) };
       }
       const r = await surfaceLauncher.openNickWindow(nick);
+      invalidateStatusCacheSafe();
       return {
         ok: Boolean(r && r.ok !== false),
         mode: (r && r.mode) || null,
@@ -767,51 +852,8 @@ function registerIpc(ctx = {}) {
     return { ok: true, length: str.length };
   });
 
-  handleIpc('ag:info', async () => {
-    const info = lsDaemonRegistry.getLsInfo();
-    const conversationsDir = multiDispatch.defaultAgConversationsDir();
-    if (!info.available) return { ...info, connected: false, conversationsDir };
-    const p = await lsDaemonRegistry.ping();
-    return { ...info, connected: p.ok, error: p.error || null, conversationsDir };
-  });
-  handleIpc('ag:conversations', async (_e, customDir) => {
-    const defaultDir = multiDispatch.defaultAgConversationsDir();
-    const targetDir =
-      customDir && typeof customDir === 'string' && fs.existsSync(customDir) && fs.statSync(customDir).isDirectory()
-        ? customDir
-        : defaultDir;
-    const items = swarm.listAgConversations(targetDir, swarm.DEFAULT_BRAIN_ROOT, 60);
-    const info = lsDaemonRegistry.getLsInfo();
-    if (info.available) {
-      try {
-        const lsRes = await lsDaemonRegistry.callLs('ListConversations', { pageSize: 40 });
-        const lsList = Array.isArray(lsRes && lsRes.conversations) ? lsRes.conversations : [];
-        const byId = new Map(items.map((it) => [it.convId, it]));
-        for (const c of lsList) {
-          const cid = c && typeof c.id === 'string' ? c.id : '';
-          if (!swarm.isValidConvId(cid)) continue;
-          const lsTitle = (c.annotations && c.annotations.title) || c.title || '';
-          if (byId.has(cid)) {
-            if (lsTitle && /^Chat\s+/i.test(byId.get(cid).title)) {
-              byId.get(cid).title = String(lsTitle).slice(0, 68);
-            }
-          } else {
-            items.unshift({
-              convId: cid,
-              title: String(lsTitle || `Chat ${cid.slice(0, 8)}`).slice(0, 68),
-              updatedAt: c.updatedTime || c.createTime || null,
-              isSwarm: false,
-              isSubagent: false,
-              memberCount: 0,
-            });
-          }
-        }
-      } catch {
-        // ignore LS enrichment errors
-      }
-    }
-    return { conversationsDir: targetDir, defaultConversationsDir: defaultDir, items };
-  });
+  handleIpc('ag:info', () => buildAgInfoResponse());
+  handleIpc('ag:conversations', (_e, customDir) => buildAgConversationsResponse(customDir));
   handleIpc('ag:create', (_e, args) => lsDaemonRegistry.createConversation(args));
   handleIpc('ag:runState', (_e, id) => lsDaemonRegistry.getRunState(id));
 
@@ -821,8 +863,12 @@ function registerIpc(ctx = {}) {
   handleIpc('swarm:sessions', () => swarm.listSwarmSessions());
 
   handleIpc('acct:loginChatGPT', () => surfaceLauncher.loginChatGPT());
-  handleIpc('acct:loginCodex', () => surfaceLauncher.loginCodex());
+  handleIpc('acct:loginCodex', () => {
+    invalidateStatusCacheSafe();
+    return surfaceLauncher.loginCodex();
+  });
   handleIpc('acct:openAgIde', (_e, rawArg) => {
+    invalidateStatusCacheSafe();
     const projectDir =
       typeof rawArg === 'string'
         ? rawArg
@@ -833,10 +879,12 @@ function registerIpc(ctx = {}) {
     return surfaceLauncher.openAgIde({ projectDir, newWindow });
   });
   handleIpc('acct:openAgAgent', (_e, rawArg) => {
+    invalidateStatusCacheSafe();
     const newWindow = Boolean(rawArg && typeof rawArg === 'object' && rawArg.newWindow === true);
     return surfaceLauncher.openAgentApp({ newWindow });
   });
   handleIpc('acct:openAgCli', (_e, rawArg) => {
+    invalidateStatusCacheSafe();
     const projectDir =
       typeof rawArg === 'string'
         ? rawArg
@@ -865,6 +913,7 @@ function registerIpc(ctx = {}) {
           nick = { ...nick, id: safeId, profileDir: createIsolatedNickProfileDir(safeId) };
         }
       }
+      invalidateStatusCacheSafe();
       return surfaceLauncher.verifyNickWeb(nick);
     })
   );
@@ -874,8 +923,14 @@ function registerIpc(ctx = {}) {
   );
   handleIpc('acct:addProvider', (_e, args) => surfaceLauncher.addApiProvider(args));
   handleIpc('acct:presets', () => surfaceLauncher.PRESETS);
-  handleIpc('acct:loginGitHub', () => surfaceLauncher.loginGitHub());
-  handleIpc('acct:surfaceLogin', (_e, provider, surface, info) => surfaceLauncher.surfaceLogin(provider, surface, info));
+  handleIpc('acct:loginGitHub', () => {
+    invalidateStatusCacheSafe();
+    return surfaceLauncher.loginGitHub();
+  });
+  handleIpc('acct:surfaceLogin', (_e, provider, surface, info) => {
+    invalidateStatusCacheSafe();
+    return surfaceLauncher.surfaceLogin(provider, surface, info);
+  });
 
   handleIpc('office:status', async () => {
     const st = await office.status(ctx.officeFloor());

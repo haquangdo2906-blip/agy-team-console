@@ -5,6 +5,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 const invoke = (channel) => (...args) => ipcRenderer.invoke(channel, ...args);
 
 const bridgeApi = Object.freeze({
+  appSnapshot: invoke('app:snapshot'),
   statusAll: invoke('status:all'),
   loadModels: invoke('models:load'),
   refreshModelsPrompt: invoke('models:refreshPrompt'),

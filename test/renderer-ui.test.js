@@ -223,12 +223,12 @@ function createRendererHarness(bridgeOverrides = {}) {
     'office-state', 'office-floor', 'office-lowlag-btn', 'office-mouse-btn', 'office-floor-btn',
     'office-reload', 'office-pw', 'office-ext', 'office-toggle', 'office-host', 'office-empty', 'office-log',
     'models-time', 'ck-ready-banner', 'ck-search', 'ck-sort', 'ck-btn-add-nick', 'btn-refresh-models',
-    'ck-btn-open-cockpit', 'cockpit-grid', 'nick-hub-summary', 'dual-grid', 'nick-form', 'nf-desc',
+    'ck-btn-open-cockpit', 'cockpit-grid', 'parallel-setup-block', 'btn-close-parallel', 'nick-hub-summary', 'dual-grid', 'nick-form', 'nf-desc',
     'nf-fields-agprofile', 'nf-agprofile-label', 'nf-agprofile-btn',
     'nf-fields-codex', 'nf-codex-label', 'nf-codex-btn',
     'nf-fields-adc', 'nf-adc-label', 'nf-adc-project', 'nf-adc-btn',
     'acct-grid', 'drawer-backdrop', 'drawer', 'd-status-pill', 'd-title', 'd-dirty', 'd-close',
-    'd-goal', 'd-open-ag', 'd-open-ide', 'd-open-cli', 'd-project', 'd-reset-ag-dir', 'd-pick', 'd-pick-conv-file',
+    'd-goal', 'd-proj-details', 'd-proj-chip', 'd-open-ag', 'd-open-ide', 'd-open-cli', 'd-project', 'd-reset-ag-dir', 'd-pick', 'd-pick-conv-file',
     'd-mode-new', 'd-mode-existing', 'd-refresh-convs', 'd-conv-existing-wrap', 'd-link', 'd-conv-hint',
     'd-avail', 'd-tile-scale', 'd-tile-scale-val', 'd-ready-nicks', 'd-dual-ag-notice', 'd-agents',
     'd-add-agent', 'd-codex', 'd-errors', 'd-chat-wrap', 'd-run', 'd-chat',
@@ -588,7 +588,7 @@ test(
     for (const modName of ['i18n', 'store', 'topbar', 'agentTile', 'accountCard', 'boardView', 'taskDrawer', 'accountsView', 'officeView', 'app']) {
       assert.ok(modules.includes(modName), `Missing AGY.${modName}`);
     }
-    assert.strictEqual(vm.runInContext('window.__agySelftest.version', ctx), '1.0.0');
+    assert.strictEqual(vm.runInContext('window.__agySelftest.version', ctx), '1.1.0');
 
     // Store reactive subscribe & dispatch
     const seenActions = vm.runInContext(`

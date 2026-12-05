@@ -188,18 +188,18 @@
       if (el) el.textContent = t(genz, std);
     };
 
-    setBtnContent('#btn-lang', 'sliders', t('Vibe: GenZ', 'Vibe: Chuẩn'));
-    setBtnContent('#btn-theme', 'palette', t('Đổi màu', 'Giao diện'));
+    setBtnContent('#btn-lang', 'sliders', t('GenZ', 'Chuẩn'));
+    setBtnContent('#btn-theme', 'palette', t('Màu', 'Giao diện'));
     setTxt('#lbl-theme-bg', 'Tông nền', 'Chế độ nền');
     setTxt('#lbl-theme-accent', 'Màu nhấn', 'Màu chủ đạo');
-    setBtnContent('#btn-new', 'plus', t('Lên kèo mới', 'Việc mới'));
+    setBtnContent('#btn-new', 'plus', t('Giao việc mới', 'Việc mới'));
     setBtnContent('#top-open-ag-agent', 'bolt', 'AG Agent');
     setBtnContent('#top-open-ag-ide', 'code', 'AG IDE');
     setBtnContent('#top-open-ag-cli', 'terminal', 'AG CLI');
 
-    setBtnContent('#layout-pill-columns', 'columns', t('Chia 3 cột', 'Chia 3 cột'));
-    setBtnContent('#layout-pill-grid', 'grid', t('Lưới thẻ rộng', 'Lưới thẻ rộng'));
-    setBtnContent('#layout-pill-list', 'list', t('Danh sách điều phối', 'Danh sách điều phối'));
+    setBtnContent('#layout-pill-columns', 'columns', t('3 cột', '3 cột'));
+    setBtnContent('#layout-pill-grid', 'grid', t('Lưới', 'Lưới'));
+    setBtnContent('#layout-pill-list', 'list', t('Danh sách', 'Danh sách'));
 
     const boardSearchEl = $('#board-search');
     if (boardSearchEl) {
@@ -224,19 +224,20 @@
       'Bấm "Bật văn phòng" để khởi chạy. Đã tích hợp chế độ Giảm lag GPU và bộ ổn định chuột.'
     );
 
-    setTxt('#acct-main-title', 'Quản lý tài khoản · Chuẩn Cockpit Tools', 'Quản lý tài khoản · Chuẩn Cockpit Tools');
+    setTxt('#acct-main-title', 'Quản lý tài khoản · Cockpit Tools', 'Quản lý tài khoản · Cockpit Tools');
     setTxt(
       '#acct-main-sub',
-      'Theo dõi trực tiếp email xác thực, gói ULTRA / PRO / PLUS / FREE và lưới hạn mức 5h · tuần. Tự động đồng bộ Cockpit Tools hoặc mở cửa sổ chạy song song.',
-      'Theo dõi email xác thực, gói dịch vụ và hạn mức 5h · tuần chuẩn Cockpit Tools. Tự động kích hoạt hoặc mở cửa sổ độc lập.'
+      'Theo dõi email, gói ULTRA / PRO / PLUS / FREE & hạn mức 5h · tuần.',
+      'Theo dõi email, gói dịch vụ và hạn mức 5h · tuần chuẩn Cockpit Tools.'
     );
     setTxt('#ck-plat-all', 'Tất cả', 'Tất cả');
-    setTxt('#ck-plat-ag', 'Antigravity (Gemini · Claude)', 'Antigravity (Gemini · Claude)');
+    setTxt('#ck-plat-ag', 'Antigravity', 'Antigravity');
     setTxt('#ck-plat-gpt', 'GPT · Codex', 'GPT · Codex');
 
     setBtnContent('#ck-btn-add-nick', 'plus', t('Thêm hồ sơ', 'Thêm hồ sơ'));
     setBtnContent('#btn-refresh-models', 'refresh', t('Làm mới', 'Làm mới'));
     setBtnContent('#ck-btn-open-cockpit', 'external', 'Cockpit Tools');
+    setBtnContent('#btn-close-parallel', 'close', t('Đóng', 'Đóng'));
     setTxt('#opt-sort-quota', 'Theo tổng hạn mức', 'Theo tổng hạn mức');
     setTxt('#opt-sort-ready', 'Ưu tiên nick Sẵn sàng', 'Ưu tiên nick Sẵn sàng');
     setTxt('#opt-sort-recent', 'Mới chuyển gần đây', 'Mới chuyển gần đây');
@@ -255,19 +256,18 @@
     setTxt('#nf-tab-agprofile', 'Cửa sổ Antigravity #2', 'Cửa sổ Antigravity #2');
     setTxt('#nf-tab-codex', 'Hồ sơ GPT · Codex #2', 'Hồ sơ GPT · Codex #2');
     setTxt('#nf-tab-adc', 'Google Cloud ADC', 'Google Cloud ADC');
-    setTxt('#surface-title', 'Bề Mặt Thực Thi Gốc (AG Agent gốc · AG IDE · AG CLI · Codex & GitHub)', 'Bề Mặt Thực Thi Gốc (AG Agent gốc · AG IDE · AG CLI · Codex & GitHub)');
+    setTxt('#surface-title', 'Bề Mặt Thực Thi Gốc', 'Bề Mặt Thực Thi Gốc');
     setTxt(
       '#surface-sub',
-      'Kiểm tra trạng thái đăng nhập thực tế và mở trực tiếp từng môi trường gốc chỉ với 1 cú nhấp chuột.',
-      'Kiểm tra trạng thái đăng nhập thực tế và khởi chạy nhanh từng bề mặt hệ thống.'
+      'AG Agent · AG IDE · AG CLI · Codex · GitHub',
+      'AG Agent · AG IDE · AG CLI · Codex · GitHub'
     );
 
-    setTxt('#lbl-sec-goal', 'Mục tiêu chốt hạ', 'Mục tiêu công việc');
-    setTxt('#lbl-sec-conv', 'Folder Conversations của Antigravity & Chọn Phiên Chat', 'Thư mục Conversations AG & Chọn Chat');
-    setTxt('#lbl-proj-path', 'Đường dẫn (mặc định trỏ thẳng folder conversations hiện tại của Antigravity)', 'Đường dẫn thư mục conversations của Antigravity');
-    setTxt('#d-mode-new', 'Tạo chat mới trong AG', 'Tạo cuộc trò chuyện mới');
-    setTxt('#d-mode-existing', 'Chọn chat hiện có trong AG', 'Chọn cuộc trò chuyện sẵn có');
-    setBtnContent('#d-refresh-convs', 'refresh', t('Làm mới list chat', 'Làm mới danh sách'));
+    setTxt('#lbl-sec-goal', 'Mục tiêu & Đích đẩy Chat AG', 'Mục tiêu & Đích gửi Chat AG');
+    setTxt('#lbl-proj-path', 'Thư mục dự án / conversations AG', 'Thư mục dự án / conversations AG');
+    setTxt('#d-mode-new', 'Chat mới AG', 'Chat mới AG');
+    setTxt('#d-mode-existing', 'Chat hiện có', 'Chat hiện có');
+    setBtnContent('#d-refresh-convs', 'refresh', t('Làm mới', 'Làm mới'));
     setBtnContent('#d-open-ag', 'bolt', t('AG Agent gốc', 'AG Agent gốc'));
     setBtnContent('#d-open-ide', 'code', 'AG IDE');
     setBtnContent('#d-open-cli', 'terminal', 'AG CLI');
@@ -278,8 +278,8 @@
     setBtnContent('#d-close', 'close', t('Đóng', 'Đóng'));
     setBtnContent('#d-copy', 'copy', 'Copy prompt');
     setBtnContent('#d-delete', 'trash', t('Xoá kèo', 'Xoá'));
-    setTxt('#lbl-sec-agents', 'Chia đội Agent theo Nick & Gói đăng ký (Ô vuông 1:1)', 'Phân công Agent theo Nick & Gói đăng ký');
-    setTxt('#lbl-tile-scale', 'Cỡ ô vuông', 'Cỡ ô vuông');
+    setTxt('#lbl-sec-agents', 'Đội hình Agent theo Nick & Gói (Ô vuông 1:1)', 'Phân công Agent theo Nick & Gói (1:1)');
+    setTxt('#lbl-tile-scale', 'Cỡ ô', 'Cỡ ô');
     setTxt('#lbl-codex-check', 'Ghép nhánh xong nhờ GPT · Codex soi lại code', 'GPT · Codex review sau khi ghép nhánh');
     setTxt('#lbl-auto-dual-ag', 'Tự bật & đẩy cả 2 cửa sổ AG', 'Tự bật & đẩy cả 2 cửa sổ AG');
     setTxt('#lbl-sec-chat', 'Diễn biến trong phiên Chat / Swarm đã gắn', 'Nội dung hội thoại / Swarm');
@@ -288,8 +288,8 @@
     const searchEl = $('#ck-search');
     if (searchEl) {
       searchEl.placeholder = t(
-        'Tìm kiếm tài khoản (email, tên nick, ULTRA / PRO / PLUS / FREE)...',
-        'Tìm kiếm tài khoản (email, tên hồ sơ, ULTRA / PRO / PLUS / FREE)...'
+        'Tìm email, tên nick, ULTRA / PRO / PLUS / FREE...',
+        'Tìm email, hồ sơ, ULTRA / PRO / PLUS / FREE...'
       );
     }
   }

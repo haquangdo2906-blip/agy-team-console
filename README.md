@@ -1,12 +1,12 @@
-# AGY Team Console (v1.0.0)
+# AGY Team Console (v1.1.0)
 
-Bảng điều phối đa tài khoản & đa mô hình (**Antigravity: Gemini · Claude** và **GPT · Codex**) chuẩn **Studio Command Deck** trên nền **kiến trúc 5 tầng**, tích hợp **tự động bơm OAuth + đẩy song song đa cửa sổ Antigravity (Option 1)**, **Cockpit Tools WebSocket realtime + automation**, bảo vệ xoay vòng `refresh_token` cho **GPT · Codex**, và **Session Watcher** theo dõi tiến độ trực tiếp.
+Bảng điều phối đa tài khoản & đa mô hình (**Antigravity: Gemini · Claude** và **GPT · Codex**) chuẩn **Studio Command Deck** gọn nhẹ & tối ưu hiệu năng: khởi động 1 nhịp `app:snapshot`, TTL cache trạng thái thông minh, bảng Việc & Hộp thoại tinh giản đưa ô vuông `1:1` lên ngay đầu khung, tự động bơm OAuth + đẩy song song đa cửa sổ Antigravity (Option 1), và Cockpit Tools WebSocket realtime.
 
 > Ứng dụng đóng vai trò **trung tâm giám sát hạn mức, tự động bơm xác thực cô lập, chuyển đổi tài khoản, điều phối hàng đợi và bơm lệnh trực tiếp**. Toàn bộ quá trình thực thi tác vụ diễn ra an toàn ngay trong các cửa sổ chat của **Antigravity** và **Codex**.
 
 ---
 
-## Tải ứng dụng (Windows x64 · v1.0.0)
+## Tải ứng dụng (Windows x64 · v1.1.0)
 
 - **Trang chủ sản phẩm & tải về:** <https://haquangdo2906-blip.github.io/agy-team-console/>
 - **Link tải trực tiếp bản đóng gói (`.zip`, ~151.5 MB):** [**Tải AGY-Team-Console-win32-x64.zip**](https://github.com/haquangdo2906-blip/agy-team-console/releases/latest/download/AGY-Team-Console-win32-x64.zip)
@@ -29,7 +29,16 @@ Bảng điều phối đa tài khoản & đa mô hình (**Antigravity: Gemini ·
 
 ---
 
-## Điểm mới ở bản v1.0.0
+## Điểm mới ở bản v1.1.0
+
+| Hạng mục | Chi tiết |
+|---|---|
+| **Khởi động & Đồng bộ tối ưu (`app:snapshot` + TTL Cache)** | Gộp `statusAll`, `agInfo`, `loadModels`, `nickCatalog`, `tasks` và `agConversations` vào 1 kênh `app:snapshot` song song khi mở app; cache TTL 20s trong `status.js` (tự làm mới khi đổi/kích hoạt nick), debounce `220ms` các sự kiện WebSocket và tạm nghỉ quét nền khi cửa sổ bị ẩn. |
+| **Giao diện Việc & Topbar gọn hơn 50%** | Gọn nhóm nút cài đặt (`Con trỏ`, `GenZ`, `Màu`), ẩn banner hướng dẫn tĩnh, thêm nút đẩy nhanh **Đẩy AG** ngay trên thẻ hàng đợi. |
+| **Hộp thoại Việc mới đưa ô vuông `1:1` lên ngay đầu khung** | Thu gọn phần chọn thư mục/`AG Agent · IDE · CLI` vào thanh gộp `<details>` và bỏ thanh ngưỡng lặp lại trên đầu ô Agent. |
+| **Tab Tài khoản sạch & dễ nhìn** | Gộp nút `+ Thêm hồ sơ / Làm mới / Cockpit Tools` lên header, bỏ badge debug nội bộ `ck:ag:...`, thu gọn form thêm hồ sơ song song vào nút bật/tắt, và dải 6 bề mặt thực thi gọn nhẹ ở cuối trang. |
+
+## Điểm trước đó (v1.0.0)
 
 | Hạng mục | Chi tiết |
 |---|---|

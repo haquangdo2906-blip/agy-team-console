@@ -17,6 +17,17 @@ const quotaAggregator = require('../providers/quota-aggregator');
 
 const HOME = os.homedir();
 const LOCALAPPDATA = process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local');
+const STATUS_CACHE_TTL_MS = 20000;
+
+let cachedStatusPayload = null;
+let cachedStatusAt = 0;
+let inflightStatusPromise = null;
+
+function invalidateStatusCache() {
+  cachedStatusPayload = null;
+  cachedStatusAt = 0;
+  inflightStatusPromise = null;
+}
 
 function findSecondaryUserRoot() {
   if (process.env.AGY_NICK2_ROOT) return process.env.AGY_NICK2_ROOT;
@@ -716,7 +727,7 @@ function resolveNickCatalog(savedNicks = [], modelsPayload = null, options = {})
   });
 }
 
-async function getAllStatus() {
+async function computeAllStatus() {
   const ideExe = resolveAgIdeExe();
   const agentExe = resolveAgAgentExe();
   const cliExe = resolveAgCliExe();
@@ -729,7 +740,7 @@ async function getAllStatus() {
     appSignedIn('Antigravity'),
   ]);
   const byomAccounts = { ok: true, accounts: [], pool: null };
-  const byomGateway = await getByomGateway();
+  const byomGateway = { ok: false, running: false };
   const surfaces = buildSurfaces({
     agy,
     byomAccounts,
@@ -743,6 +754,33 @@ async function getAllStatus() {
     cliExe,
   });
   return { checkedAt: new Date().toISOString(), agy, agyQuota, byomAccounts, byomGateway, codex, gh, surfaces, codexMcp: getCodexMcpStatus() };
+}
+
+function getAllStatus(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const isNodeTest = process.execArgv.includes('--test') || process.env.NODE_ENV === 'test';
+  const allowCache = !opts.force && (!isNodeTest || opts.useCache === true);
+  if (allowCache && cachedStatusPayload && Date.now() - cachedStatusAt < STATUS_CACHE_TTL_MS) {
+    return Promise.resolve(cachedStatusPayload);
+  }
+  if (allowCache && inflightStatusPromise) {
+    return inflightStatusPromise;
+  }
+  const runPromise = computeAllStatus().then((res) => {
+    if (allowCache || opts.force) {
+      cachedStatusPayload = res;
+      cachedStatusAt = Date.now();
+    }
+    return res;
+  }).finally(() => {
+    if (inflightStatusPromise === runPromise) {
+      inflightStatusPromise = null;
+    }
+  });
+  if (allowCache) {
+    inflightStatusPromise = runPromise;
+  }
+  return runPromise;
 }
 
 module.exports = {
@@ -779,6 +817,7 @@ module.exports = {
   mergeLiveLsQuotas: quotaAggregator.mergeLiveLsQuotas,
   resolveNickCatalog,
   getAllStatus,
+  invalidateStatusCache,
   buildSurfaces,
   resolveGh,
   readGitCredentialGithub,

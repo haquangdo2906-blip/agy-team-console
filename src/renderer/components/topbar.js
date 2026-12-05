@@ -110,10 +110,10 @@
       btn,
       'cursor',
       !on
-        ? i18n.tx(S.lang, 'Con trỏ Live: Tắt', 'Con trỏ Live: Tắt')
+        ? i18n.tx(S.lang, 'Con trỏ', 'Con trỏ')
         : paused
-        ? i18n.tx(S.lang, 'Con trỏ Live: Ẩn', 'Con trỏ Live: Tạm ẩn')
-        : i18n.tx(S.lang, 'Con trỏ Live: Bật', 'Con trỏ Live: Bật')
+        ? i18n.tx(S.lang, 'Con trỏ: Ẩn', 'Con trỏ: Ẩn')
+        : i18n.tx(S.lang, 'Con trỏ: Bật', 'Con trỏ: Bật')
     );
   }
 

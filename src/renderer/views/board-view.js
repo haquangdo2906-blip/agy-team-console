@@ -174,19 +174,33 @@
         ),
         h('span', { class: 'card-time' }, i18n.fmtTime(t.updatedAt))
       ),
-      h('div', { class: 'card-title' }, titleText),
-      h(
-        'div',
-        { class: 'card-foot' },
+        h('div', { class: 'card-title' }, titleText),
         h(
           'div',
-          { class: 'card-foot-left' },
-          provWrap,
-          h('span', {}, `${agentsList.length} agent`),
-          nickPill
-        ),
-        h('span', { class: 'card-open-hint' }, i18n.tx(S.lang, 'Chi tiết', 'Chi tiết'))
-      )
+          { class: 'card-foot' },
+          h(
+            'div',
+            { class: 'card-foot-left' },
+            provWrap,
+            h('span', {}, `${agentsList.length} agent`),
+            nickPill
+          ),
+          t.status === 'todo'
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'card-quick-dispatch',
+                  title: i18n.tx(S.lang, 'Đẩy thẳng kèo này lên Chat AG ngay', 'Đẩy ngay lên Chat AG'),
+                  onclick: (e) => {
+                    e.stopPropagation();
+                    quickDispatchTaskOnBoard(t, e.currentTarget);
+                  },
+                },
+                i18n.tx(S.lang, 'Đẩy AG', 'Đẩy AG')
+              )
+            : h('span', { class: 'card-open-hint' }, i18n.tx(S.lang, 'Chi tiết', 'Chi tiết'))
+        )
     );
   }
 
