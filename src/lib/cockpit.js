@@ -565,6 +565,90 @@ function callCockpitWs(type, payload = {}, options = {}) {
   });
 }
 
+function readCurrentAccountJsonMeta(cockpitDir) {
+  if (!cockpitDir || typeof cockpitDir !== 'string') {
+    return { accountId: null, email: null };
+  }
+  const curPath = path.join(cockpitDir, 'current_account.json');
+  if (!fs.existsSync(curPath)) {
+    return { accountId: null, email: null };
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(curPath, 'utf8'));
+    if (!raw || typeof raw !== 'object') {
+      return { accountId: null, email: null };
+    }
+    const rawId = raw.current_account_id ?? raw.account_id ?? raw.current_id ?? raw.id ?? null;
+    const accountId = rawId != null && String(rawId).trim() ? String(rawId).trim() : null;
+    const email = sanitizeEmail(raw.email);
+    return { accountId, email };
+  } catch {
+    return { accountId: null, email: null };
+  }
+}
+
+function readAccountIndexCurrentId(cockpitDir) {
+  if (!cockpitDir || typeof cockpitDir !== 'string') return null;
+  const dbPath = path.join(cockpitDir, 'antigravity_accounts.sqlite');
+  if (!fs.existsSync(dbPath)) return null;
+  const DatabaseSync = getSqliteDatabaseSync();
+  if (!DatabaseSync) return null;
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const idxRow = db.prepare('SELECT state FROM account_index_state LIMIT 1').get();
+    if (!idxRow || !idxRow.state) return null;
+    const parsed = JSON.parse(String(idxRow.state));
+    if (!parsed || typeof parsed !== 'object') return null;
+    const rawId = parsed.current_id ?? parsed.current_account_id ?? parsed.account_id ?? null;
+    return rawId != null && String(rawId).trim() ? String(rawId).trim() : null;
+  } catch {
+    return null;
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function syncCurrentAccountSelection(accounts, { wsCurrentId = null, currentJsonMeta = null, indexCurrentId = null } = {}) {
+  const activeAccounts = accounts.filter((a) => a && !a.disabled);
+  const findById = (id) => (id ? activeAccounts.find((a) => a.id === id) || null : null);
+  const findByEmail = (email) => {
+    if (!email) return null;
+    const lower = String(email).trim().toLowerCase();
+    return activeAccounts.find((a) => a.email && a.email.trim().toLowerCase() === lower) || null;
+  };
+
+  let resolvedId = null;
+  if (wsCurrentId && findById(wsCurrentId)) {
+    resolvedId = wsCurrentId;
+  } else {
+    const flagged = activeAccounts.find((a) => a.is_current === true);
+    if (flagged) {
+      resolvedId = flagged.id;
+    } else if (currentJsonMeta && currentJsonMeta.accountId && findById(currentJsonMeta.accountId)) {
+      resolvedId = currentJsonMeta.accountId;
+    } else if (currentJsonMeta && currentJsonMeta.email && findByEmail(currentJsonMeta.email)) {
+      resolvedId = findByEmail(currentJsonMeta.email).id;
+    } else if (indexCurrentId && findById(indexCurrentId)) {
+      resolvedId = indexCurrentId;
+    } else {
+      resolvedId = wsCurrentId || (currentJsonMeta && currentJsonMeta.accountId) || indexCurrentId || null;
+    }
+  }
+
+  const syncedAccounts = accounts.map((a) => ({
+    ...a,
+    is_current: Boolean(!a.disabled && resolvedId && a.id === resolvedId),
+  }));
+  return { currentAccountId: resolvedId, accounts: syncedAccounts };
+}
+
 function readAccountsSqliteFallback(cockpitDir) {
   if (!cockpitDir || typeof cockpitDir !== 'string') {
     return { ok: false, source: 'none', currentAccountId: null, accounts: [] };
@@ -578,43 +662,49 @@ function readAccountsSqliteFallback(cockpitDir) {
     return { ok: false, source: 'none', currentAccountId: null, accounts: [] };
   }
 
+  const currentJsonMeta = readCurrentAccountJsonMeta(cockpitDir);
   let db = null;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
-    let currentAccountId = null;
+    let indexCurrentId = null;
     try {
       const idxRow = db.prepare('SELECT state FROM account_index_state LIMIT 1').get();
       if (idxRow && idxRow.state) {
         const parsed = JSON.parse(String(idxRow.state));
-        if (parsed && typeof parsed.current_id === 'string' && parsed.current_id.trim()) {
-          currentAccountId = parsed.current_id.trim();
+        const rawId = parsed && (parsed.current_id ?? parsed.current_account_id ?? parsed.account_id);
+        if (rawId != null && String(rawId).trim()) {
+          indexCurrentId = String(rawId).trim();
         }
       }
     } catch {
-      currentAccountId = null;
+      indexCurrentId = null;
     }
 
     const rows = db
       .prepare('SELECT account_id, email, name, last_used, plan_type FROM summaries ORDER BY position ASC')
       .all();
     const seen = new Set();
-    const accounts = [];
+    const rawAccounts = [];
     for (const r of rows) {
       if (!r || !r.account_id) continue;
       const id = String(r.account_id).trim();
       if (!id || seen.has(id)) continue;
       seen.add(id);
-      accounts.push({
+      rawAccounts.push({
         id,
         email: sanitizeEmail(r.email),
         name: r.name != null && String(r.name).trim() ? String(r.name).trim() : null,
-        is_current: Boolean(currentAccountId && id === currentAccountId),
+        is_current: false,
         disabled: false,
         last_used: r.last_used ?? null,
         subscription_tier: r.plan_type != null && String(r.plan_type).trim() ? String(r.plan_type).trim() : null,
       });
     }
-    return { ok: true, source: 'sqlite', currentAccountId, accounts };
+    const synced = syncCurrentAccountSelection(rawAccounts, {
+      currentJsonMeta,
+      indexCurrentId,
+    });
+    return { ok: true, source: 'sqlite', currentAccountId: synced.currentAccountId, accounts: synced.accounts };
   } catch {
     return { ok: false, source: 'none', currentAccountId: null, accounts: [] };
   } finally {
@@ -632,10 +722,12 @@ function normalizeLiveAccountMetadata(rawAcc, currentAccountId) {
   if (!rawAcc || typeof rawAcc !== 'object') return null;
   const id = String(rawAcc.id || rawAcc.account_id || '').trim();
   if (!id) return null;
-  const isCurrent =
-    typeof rawAcc.is_current === 'boolean'
-      ? rawAcc.is_current
-      : Boolean(currentAccountId && id === currentAccountId);
+  const disabled = Boolean(rawAcc.disabled);
+  const isCurrent = disabled
+    ? false
+    : currentAccountId
+    ? id === currentAccountId
+    : Boolean(rawAcc.is_current === true);
   const tierRaw =
     rawAcc.subscription_tier != null && String(rawAcc.subscription_tier).trim()
       ? String(rawAcc.subscription_tier).trim()
@@ -648,7 +740,7 @@ function normalizeLiveAccountMetadata(rawAcc, currentAccountId) {
     email: sanitizeEmail(rawAcc.email),
     name: rawAcc.name != null && String(rawAcc.name).trim() ? String(rawAcc.name).trim() : null,
     is_current: isCurrent,
-    disabled: Boolean(rawAcc.disabled),
+    disabled,
     last_used: rawAcc.last_used ?? null,
     subscription_tier: tierRaw,
   };
@@ -667,24 +759,31 @@ async function getLiveCockpitAccounts(options = {}) {
       const res = await callCockpitWs('request.get_accounts', {}, options);
       const payload = (res && res.payload) || {};
       const rawList = Array.isArray(payload.accounts) ? payload.accounts : [];
-      let currentAccountId =
-        typeof payload.current_account_id === 'string' && payload.current_account_id.trim()
-          ? payload.current_account_id.trim()
-          : null;
+      const rawWsCurrent = payload.current_account_id ?? payload.current_id ?? null;
+      const wsCurrentId =
+        rawWsCurrent != null && String(rawWsCurrent).trim() ? String(rawWsCurrent).trim() : null;
       const seen = new Set();
-      const accounts = [];
+      const rawAccounts = [];
       for (const item of rawList) {
-        const clean = normalizeLiveAccountMetadata(item, currentAccountId);
+        const clean = normalizeLiveAccountMetadata(item, wsCurrentId);
         if (!clean || seen.has(clean.id)) continue;
         seen.add(clean.id);
-        if (clean.is_current && !currentAccountId) currentAccountId = clean.id;
-        accounts.push(clean);
+        rawAccounts.push(clean);
       }
+      const needsDiskFallback =
+        !wsCurrentId && !rawAccounts.some((a) => !a.disabled && a.is_current === true);
+      const currentJsonMeta = needsDiskFallback ? readCurrentAccountJsonMeta(cockpitDir) : null;
+      const indexCurrentId = needsDiskFallback ? readAccountIndexCurrentId(cockpitDir) : null;
+      const synced = syncCurrentAccountSelection(rawAccounts, {
+        wsCurrentId,
+        currentJsonMeta,
+        indexCurrentId,
+      });
       return {
         ok: true,
         source: 'ws',
-        currentAccountId,
-        accounts,
+        currentAccountId: synced.currentAccountId,
+        accounts: synced.accounts,
       };
     } catch {
       // Fall through cleanly to read-only SQLite fallback
@@ -925,6 +1024,7 @@ module.exports = {
   resolveCockpitDir,
   resolveCockpitToolsExe,
   readServerConfig,
+  readCurrentAccountJsonMeta,
   callCockpitWs,
   getLiveCockpitAccounts,
   switchCockpitAccount,
