@@ -200,8 +200,20 @@ function registerIpc(ctx = {}) {
   const getOfficeView = typeof ctx.getOfficeView === 'function' ? ctx.getOfficeView : () => ctx.officeView || null;
   const expectedRendererPath = ctx.expectedRendererPath || DEFAULT_EXPECTED_RENDERER;
   const liveOverlay = ctx.liveOverlay;
+  const officeBridge = ctx.officeBridge || null;
   const wsClientImpl = ctx.cockpitWsClient || cockpitWsClient;
   const eventBusImpl = ctx.eventBus || eventBus;
+
+  function syncOfficeAgentsSafe() {
+    if (officeBridge && typeof officeBridge.syncNow === 'function') {
+      try {
+        return officeBridge.syncNow();
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
 
   const activePoolLocks = new Map();
   let poolMutexChain = Promise.resolve();
@@ -702,8 +714,10 @@ function registerIpc(ctx = {}) {
             store.saveTasks(all);
           }
         }
+        syncOfficeAgentsSafe();
         return merged;
       }
+      syncOfficeAgentsSafe();
       return saved;
     })
   );
@@ -713,7 +727,9 @@ function registerIpc(ctx = {}) {
         throw new Error('Task ID không hợp lệ');
       }
       activePoolLocks.delete(id);
-      return store.deleteTask(id);
+      const removed = store.deleteTask(id);
+      syncOfficeAgentsSafe();
+      return removed;
     })
   );
   handleIpc('tasks:validate', async (_e, rawT) => {
@@ -789,7 +805,7 @@ function registerIpc(ctx = {}) {
     })
   );
   handleIpc('ag:dispatchChat', (_e, rawInput) =>
-    withPoolLock(() => {
+    withPoolLock(async () => {
       if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
         throw new Error('Payload giao việc không hợp lệ.');
       }
@@ -819,7 +835,7 @@ function registerIpc(ctx = {}) {
       if (rawInput.forceResendAll === true) declaredOptions.forceResendAll = true;
 
       const normalizedInput = { task: mergedTask, ...declaredOptions };
-      return multiDispatch.dispatchChatCore(normalizedInput, {
+      const dispatchRes = await multiDispatch.dispatchChatCore(normalizedInput, {
         clipboard: {
           writeText: (str) => {
             if (typeof ctx.onClipboardWrite === 'function') ctx.onClipboardWrite(str);
@@ -827,6 +843,8 @@ function registerIpc(ctx = {}) {
           },
         },
       });
+      syncOfficeAgentsSafe();
+      return dispatchRes;
     })
   );
 
@@ -943,7 +961,16 @@ function registerIpc(ctx = {}) {
 
   handleIpc('office:status', async () => {
     const st = await office.status(ctx.officeFloor());
-    return { ...st, mouseMode: ctx.officeMouseMode(), lowLag: ctx.officeLowLag() };
+    const syncRes =
+      syncOfficeAgentsSafe() ||
+      (officeBridge && typeof officeBridge.getStatus === 'function' ? officeBridge.getStatus() : null);
+    return {
+      ...st,
+      mouseMode: ctx.officeMouseMode(),
+      lowLag: ctx.officeLowLag(),
+      activeAgents: Number(syncRes && syncRes.activeCount) || 0,
+      bridgedTotal: Number(syncRes && syncRes.totalCount) || 0,
+    };
   });
   handleIpc('office:setMouseMode', async (_e, mode) => {
     const next = mode === 'fps' ? 'fps' : 'drag';
@@ -975,6 +1002,7 @@ function registerIpc(ctx = {}) {
     const r = await office.start(ctx.officeFloor(), ctx.loadSettings().officeAgent || 'codex');
     const view = getOfficeView();
     if (view) view.webContents.loadURL(office.URL);
+    syncOfficeAgentsSafe();
     return r;
   });
   handleIpc('office:stop', () => office.stop());
@@ -983,6 +1011,7 @@ function registerIpc(ctx = {}) {
   handleIpc('office:reload', () => {
     const view = getOfficeView();
     if (view) view.webContents.loadURL(office.URL);
+    syncOfficeAgentsSafe();
     return true;
   });
   handleIpc('office:openExternal', () => shell.openExternal(office.URL));

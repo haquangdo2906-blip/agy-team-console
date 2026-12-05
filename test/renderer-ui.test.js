@@ -588,7 +588,8 @@ test(
     for (const modName of ['i18n', 'store', 'topbar', 'agentTile', 'accountCard', 'boardView', 'taskDrawer', 'accountsView', 'officeView', 'app']) {
       assert.ok(modules.includes(modName), `Missing AGY.${modName}`);
     }
-    assert.strictEqual(vm.runInContext('window.__agySelftest.version', ctx), '1.1.0');
+    const expectedVer = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).version;
+    assert.strictEqual(vm.runInContext('window.__agySelftest.version', ctx), expectedVer);
 
     // Store reactive subscribe & dispatch
     const seenActions = vm.runInContext(`

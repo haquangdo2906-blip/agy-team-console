@@ -338,7 +338,7 @@ function hashSlot(id) {
 }
 
 function collectLiveAgents({
-  brainRoot = DEFAULT_BRAIN_ROOT,
+  brainRoot = process.env.AGY_BRAIN_ROOT || DEFAULT_BRAIN_ROOT,
   activeWindowMs = 12 * 60 * 1000,
   excludeConvIds = new Set(),
 } = {}) {
@@ -429,6 +429,7 @@ function collectLiveAgents({
         handle: `@${shortSnippet(memberName, 24)}`,
         role: memberName === 'coordinator' ? 'Điều phối chính' : 'Swarm Worker',
         model: shortModelLabel(info.applied_model || info.model || (tail && tail.model) || ''),
+        rawModel: shortSnippet(info.applied_model || info.model || (tail && tail.model) || '', 64),
         color: color.hex,
         glow: color.glow,
         working: Boolean(isWorking),
@@ -464,6 +465,7 @@ function collectLiveAgents({
       handle: tail.isSubagent ? `@subagent-${e.convId.slice(0, 4)}` : `@chat-${e.convId.slice(0, 4)}`,
       role: tail.isSubagent ? 'Subagent' : 'Phiên chính',
       model: shortModelLabel(tail.model),
+      rawModel: shortSnippet(tail.model, 64),
       color: color.hex,
       glow: color.glow,
       working: isWorking,

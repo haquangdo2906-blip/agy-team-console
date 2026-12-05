@@ -44,10 +44,18 @@
     const tabOffice = $('#tab-office');
     if (tabOffice) {
       const officeUp = Boolean(S.office && S.office.running);
+      const activeAgents = Number(S.office && S.office.activeAgents) || 0;
+      const badgeLabel = officeUp
+        ? activeAgents > 0
+          ? `3D · ${activeAgents}`
+          : '3D'
+        : activeAgents > 0
+        ? `${activeAgents} agent`
+        : null;
       setChildren(
         tabOffice,
         h('span', {}, 'Văn phòng'),
-        officeUp ? h('span', { class: 'tab-badge ok' }, '3D') : null
+        badgeLabel ? h('span', { class: `tab-badge ${officeUp ? 'ok' : ''}`.trim() }, badgeLabel) : null
       );
     }
 

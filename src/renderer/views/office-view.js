@@ -61,6 +61,25 @@
     if (r.width > 0 && r.height > 0) showFn({ x: r.left, y: r.top, width: r.width, height: r.height });
   }
 
+  function updateOfficeStateBadge() {
+    const S = store.state;
+    const st = S.office;
+    const state = $('#office-state');
+    if (!state || !st) return;
+    const activeAgents = Number(st.activeAgents) || 0;
+    const agentSuffix = activeAgents > 0
+      ? st.running
+        ? ` · ${activeAgents} ${i18n.tx(S.lang, 'agent đang làm', 'agent hoạt động')}`
+        : ` (${activeAgents} chờ)`
+      : '';
+    state.textContent = !st.installed
+      ? i18n.tx(S.lang, 'chưa cài Office', 'chưa cài')
+      : st.running
+      ? `${i18n.tx(S.lang, 'đang lên đèn', 'đang chạy')} · ${st.version}${agentSuffix}`
+      : `${i18n.tx(S.lang, 'đang tắt', 'đang dừng')} · ${st.version}${agentSuffix}`;
+    state.classList.toggle('ok', Boolean(st.running));
+  }
+
   async function enterOffice({ fromPoll = false } = {}) {
     const S = store.state;
     if (S.view !== 'office') {
@@ -78,13 +97,7 @@
     S.office = st;
     $('#office-floor').textContent = `floor: ${st.floor}`;
     $('#office-floor').title = st.floor;
-    const state = $('#office-state');
-    state.textContent = !st.installed
-      ? i18n.tx(S.lang, 'chưa cài Office', 'chưa cài')
-      : st.running
-      ? `${i18n.tx(S.lang, 'đang lên đèn', 'đang chạy')} · ${st.version}`
-      : `${i18n.tx(S.lang, 'đang tắt', 'đang dừng')} · ${st.version}`;
-    state.classList.toggle('ok', st.running);
+    updateOfficeStateBadge();
     setBtnContent(
       '#office-toggle',
       st.running ? 'close' : 'play',
@@ -222,6 +235,7 @@
     scheduleOfficePoll,
     syncOfficeMouseBtn,
     syncOfficeLowLagBtn,
+    updateOfficeStateBadge,
     placeOffice,
     enterOffice,
     toggleOffice,

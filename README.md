@@ -1,4 +1,4 @@
-# AGY Team Console (v1.1.0)
+# AGY Team Console (v1.1.1)
 
 Bảng điều phối đa tài khoản & đa mô hình (**Antigravity: Gemini · Claude** và **GPT · Codex**) chuẩn **Studio Command Deck** gọn nhẹ & tối ưu hiệu năng: khởi động 1 nhịp `app:snapshot`, TTL cache trạng thái thông minh, bảng Việc & Hộp thoại tinh giản đưa ô vuông `1:1` lên ngay đầu khung, tự động bơm OAuth + đẩy song song đa cửa sổ Antigravity (Option 1), và Cockpit Tools WebSocket realtime.
 
@@ -6,12 +6,12 @@ Bảng điều phối đa tài khoản & đa mô hình (**Antigravity: Gemini ·
 
 ---
 
-## Tải ứng dụng (Windows x64 · v1.1.0)
+## Tải ứng dụng (Windows x64 · v1.1.1)
 
 - **Trang chủ sản phẩm & tải về:** <https://haquangdo2906-blip.github.io/agy-team-console/>
-- **Link tải trực tiếp bản đóng gói (`.zip`, ~151.5 MB):** [**Tải AGY-Team-Console-win32-x64.zip**](https://github.com/haquangdo2906-blip/agy-team-console/releases/download/v1.1.0/AGY-Team-Console-win32-x64.zip)
-- **SHA-256:** `fe3e8ff68e532db4f93ff96e1e93dd8615bec5b814dd0169032db67f7e05d85d`
-- **Release v1.1.0:** <https://github.com/haquangdo2906-blip/agy-team-console/releases/tag/v1.1.0>
+- **Link tải trực tiếp bản đóng gói (`.zip`, ~151.5 MB):** [**Tải AGY-Team-Console-win32-x64.zip**](https://github.com/haquangdo2906-blip/agy-team-console/releases/download/v1.1.1/AGY-Team-Console-win32-x64.zip)
+- **SHA-256:** `7f17c80f6e732bd9ae797e209b47ae6c0ca6214d9cda87bb6c01cdcd7e44772b`
+- **Release v1.1.1:** <https://github.com/haquangdo2906-blip/agy-team-console/releases/tag/v1.1.1>
 
 > Giải nén gói `.zip` và chạy `AGY Team Console.exe`. Ứng dụng tự động phát hiện tất cả tiến trình **Antigravity Daemon** đang chạy theo từng email (`ls-daemon-registry`) và giữ kết nối **Cockpit Tools WebSocket** thường trực để tự động bơm lệnh vào cả cửa sổ chính lẫn cửa sổ phụ.
 
@@ -28,6 +28,14 @@ Bảng điều phối đa tài khoản & đa mô hình (**Antigravity: Gemini ·
 | **5. Renderer UI** | `src/renderer/{state,i18n,components,views,styles}/*` | Mô-đun hoá giao diện CSP `script-src 'self'` (Store reactive, Topbar, AccountCard, AgentTile 1:1, Board/Drawer/Accounts/Office views & 5 file CSS token hoá). |
 
 ---
+
+## Điểm mới ở bản v1.1.1
+
+| Hạng mục | Chi tiết |
+|---|---|
+| **Đồng bộ Agent thật vào Văn phòng 3D (`office-bridge.js`)** | Tự động thu thập toàn bộ `/swarm` workers đang chạy, `running` tasks, `secondarySessions` (AG cửa sổ phụ) và các tác vụ vừa chốt (`45s`) để ngồi đúng bàn (`desk-1..16`, `beanbag-1..12`) bên trong Agent Office 3D kèm nhãn tên, model, thẻ trạng thái (`working/done`) và nội dung màn hình laptop trực tiếp. |
+| **Tự động vào phòng 3D & góc nhìn toàn cảnh (`office-preload.js`)** | Tự khởi tạo hồ sơ `agent-office.profile` (bỏ qua màn hình chọn nhân vật cản trở lần đầu), đặt góc camera bao quát khu bàn làm việc ngay khi vào tầng, giữ nguyên chế độ Giảm lag + ổn định chuột, tránh đè bàn worker gốc và xử lý cục bộ `worker.attach` / `worker.kill` cho các agent `agy-*`. |
+| **Cập nhật chỉ số Real-time trên Topbar & Tab Văn phòng** | Hiển thị trực tiếp số lượng agent đang hoạt động trên huy hiệu tab (`3D · N`) và thanh trạng thái `#office-state`, đồng bộ tức thì qua `tasks:save`, `tasks:delete`, `ag:dispatchChat` và `sessionWatcher`. |
 
 ## Điểm mới ở bản v1.1.0
 

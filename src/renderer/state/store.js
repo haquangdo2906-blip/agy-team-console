@@ -1172,7 +1172,7 @@
     }
   }
 
-  function bindStateEvents({ onCatalogRefresh, onTaskProgress, onAccountSwitched, onError } = {}) {
+  function bindStateEvents({ onCatalogRefresh, onTaskProgress, onAccountSwitched, onOfficeAgents, onError } = {}) {
     const subFn =
       (typeof window !== 'undefined' && window.team && typeof window.team.onStateEvent === 'function' && window.team.onStateEvent.bind(window.team)) ||
       getBridgeFn('onStateEvent');
@@ -1203,6 +1203,10 @@
         applyTaskProgressPayload(payload);
         notify({ type: 'TASK_PROGRESS', payload });
         if (typeof onTaskProgress === 'function') onTaskProgress(payload);
+        return;
+      }
+      if (type === 'office:agents') {
+        if (typeof onOfficeAgents === 'function') onOfficeAgents(payload);
         return;
       }
       if (type === 'cockpit:error' || type === 'event.switch_error') {

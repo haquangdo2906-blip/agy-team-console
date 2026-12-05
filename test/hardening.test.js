@@ -324,7 +324,11 @@ test('openConsole executes path with spaces cleanly and rejects on spawn error o
       }
       assert.ok(content.includes(`CWD=${workDir}|ARG1=--flag=ok`), `Expected output in ${workDir}, got: ${content}`);
     } finally {
-      fs.rmSync(spaceRoot, { recursive: true, force: true });
+      try {
+        fs.rmSync(spaceRoot, { recursive: true, force: true, maxRetries: 12, retryDelay: 120 });
+      } catch {
+        // Windows cmd.exe handle release can linger briefly
+      }
     }
   }
 });
@@ -727,7 +731,11 @@ test('openConsole executes resolved PATH absolute binary instead of same-named f
       }
       assert.strictEqual(winner, 'FROM_PATH', 'openConsole must invoke the resolved absolute PATH binary, never cwd shadow file');
     } finally {
-      fs.rmSync(shadowRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 60 });
+      try {
+        fs.rmSync(shadowRoot, { recursive: true, force: true, maxRetries: 12, retryDelay: 120 });
+      } catch {
+        // Windows cmd.exe handle release can linger briefly
+      }
     }
 
     // 2) IDE-only machine: openAgentApp throws, while opening default Antigravity nick falls back cleanly to IDE (.cmd shim)
@@ -778,7 +786,11 @@ test('openConsole executes resolved PATH absolute binary instead of same-named f
       else process.env.ProgramFiles = savedEnv.ProgramFiles;
       if (savedEnv.ProgramFilesX86 === undefined) delete process.env['ProgramFiles(x86)'];
       else process.env['ProgramFiles(x86)'] = savedEnv.ProgramFilesX86;
-      fs.rmSync(ideOnlyRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 60 });
+      try {
+        fs.rmSync(ideOnlyRoot, { recursive: true, force: true, maxRetries: 12, retryDelay: 120 });
+      } catch {
+        // Windows cmd.exe handle release can linger briefly
+      }
     }
   }
 });

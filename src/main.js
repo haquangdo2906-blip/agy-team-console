@@ -70,6 +70,62 @@ function initSelftestEnv() {
     'utf8'
   );
   process.env.AGY_TEAM_DATA = demoDataDir;
+  if (!process.env.AGY_BRAIN_ROOT) {
+    const demoBrainDir = path.join(demoDataDir, 'demo-brain');
+    const swarmConvDir = path.join(demoBrainDir, 'conv-demo-swarm', '.system_generated', 'swarm');
+    const swarmLogsDir = path.join(demoBrainDir, 'conv-demo-swarm', '.system_generated', 'logs');
+    const w1LogsDir = path.join(demoBrainDir, 'conv-demo-w1', '.system_generated', 'logs');
+    const w2LogsDir = path.join(demoBrainDir, 'conv-demo-w2', '.system_generated', 'logs');
+    fs.mkdirSync(swarmConvDir, { recursive: true });
+    fs.mkdirSync(swarmLogsDir, { recursive: true });
+    fs.mkdirSync(w1LogsDir, { recursive: true });
+    fs.mkdirSync(w2LogsDir, { recursive: true });
+    fs.writeFileSync(path.join(swarmConvDir, 'swarm.json'), JSON.stringify({ created_at: nowIso }), 'utf8');
+    fs.writeFileSync(
+      path.join(swarmConvDir, 'members.json'),
+      JSON.stringify({
+        title: 'AGY Office 3D Live Sync',
+        members: {
+          coordinator: { role: 'coordinator', model: 'gemini-4-hydrogen-high', phase: 'RUNNING', wake_mode: 'working' },
+          'gemini-1': { role: 'worker', conversation_id: 'conv-demo-w1', applied_model: 'gemini-4-carbon-high', phase: 'RUNNING', wake_mode: 'working' },
+          'claude-2': { role: 'worker', conversation_id: 'conv-demo-w2', applied_model: 'claude-opus-5.5-high', phase: 'RUNNING', wake_mode: 'working' },
+        },
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(swarmConvDir, 'board.jsonl'),
+      [
+        JSON.stringify({ seq: 1, agent: 'coordinator', text: 'Điều phối team đồng bộ 3D Office', time: nowIso }),
+        JSON.stringify({ seq: 2, agent: 'gemini-1', text: 'Đang build live agent bridge cho bàn làm việc 3D', time: nowIso }),
+        JSON.stringify({ seq: 3, agent: 'claude-2', text: 'Đang kiểm tra preload & trạng thái nhân vật', time: nowIso }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(w1LogsDir, 'transcript.jsonl'),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        step_index: 3,
+        model: 'gemini-4-carbon-high',
+        thought: 'Cập nhật luồng đồng bộ agent đang chạy vào phòng 3D',
+        tool_calls: [{ name: 'edit_file', args: { Path: 'src/providers/office-bridge.js' } }],
+      }) + '\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(w2LogsDir, 'transcript.jsonl'),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        step_index: 4,
+        model: 'claude-opus-5.5-high',
+        thought: 'Đọc cấu trúc store của Agent Office 3D',
+        tool_calls: [{ name: 'read_file', args: { Path: 'src/office-preload.js' } }],
+      }) + '\n',
+      'utf8'
+    );
+    process.env.AGY_BRAIN_ROOT = demoBrainDir;
+  }
 }
 initSelftestEnv();
 
@@ -82,6 +138,7 @@ const planner = require('./orchestrator/execution-planner');
 const multiDispatch = require('./orchestrator/multi-dispatch');
 const { createSessionWatcher } = require('./orchestrator/session-watcher');
 const { isTrustedIpcEvent, registerIpc: registerAllIpc } = require('./ipc/register-ipc');
+const { createOfficeBridge } = require('./providers/office-bridge');
 
 let cockpitWsMod = null;
 try {
@@ -97,6 +154,7 @@ let lastClipboardWrite = '';
 let disposeIpcListeners = null;
 let cockpitWsClient = null;
 let sessionWatcher = null;
+let officeBridge = null;
 const devWatchers = [];
 
 const liveOverlay = createOverlayController({
@@ -197,7 +255,11 @@ function ensureOfficeView() {
     const script = officePreload.buildOfficeInputBootstrapScript({ mouseMode: officeMouseMode(), lowLag: officeLowLag(), paused: !isAttached });
     officeView.webContents.executeJavaScript(script).catch(() => {});
   });
-  officeView.webContents.on('did-finish-load', () => autoLogin());
+  officeView.webContents.on('did-finish-load', () => {
+    Promise.resolve(autoLogin()).finally(() => {
+      if (officeBridge && typeof officeBridge.syncNow === 'function') officeBridge.syncNow();
+    });
+  });
   return officeView;
 }
 
@@ -271,6 +333,7 @@ function showOffice(bounds) {
   else if (!v.webContents.isDestroyed?.()) {
     v.webContents.executeJavaScript(`window.__agySetOfficeLowLag && window.__agySetOfficeLowLag(${JSON.stringify(officeLowLag())}); window.__agySetOfficePaused && window.__agySetOfficePaused(false);`).catch(() => {});
   }
+  if (officeBridge && typeof officeBridge.syncNow === 'function') officeBridge.syncNow();
   return true;
 }
 
@@ -290,7 +353,7 @@ function registerIpc() {
   disposeIpcListeners = registerAllIpc({
     electron: require('electron'), ipcMain, dialog, clipboard, shell,
     getMainWin: () => mainWin, getOfficeView: () => officeView,
-    liveOverlay, cockpitWsClient, sessionWatcher,
+    liveOverlay, cockpitWsClient, sessionWatcher, officeBridge,
     loadSettings, saveSettings, officeFloor, officeMouseMode, officeLowLag,
     isOfficeOrigin, showOffice, hideOffice,
     onClipboardWrite: (str) => { lastClipboardWrite = str; },
@@ -333,7 +396,7 @@ async function runSelftest(win) {
       ['task-resized', 'if (window.__ui && window.__ui.setDrawerSize) window.__ui.setDrawerSize(1220, 780); const agGrid = document.getElementById("d-agents"); if (agGrid) agGrid.scrollIntoView({ block: "center" })', 1200],
       ['accounts', 'window.__ui.view("accounts"); window.scrollTo(0, 0)', 1500],
       ['theme', 'window.__ui.view("board"); window.__ui.setTheme("forest","violet"); window.__ui.openThemePicker(true)', 1000],
-      ['office', 'window.__ui.openThemePicker(false); window.__ui.setTheme("midnight","blue"); window.__ui.view("office")', 7000],
+      ['office', 'window.__ui.openThemePicker(false); window.__ui.setTheme("midnight","blue"); window.__ui.view("office")', 2500],
     ];
     for (const [name, js, wait] of steps) {
       if (name === 'office') {
@@ -344,6 +407,18 @@ async function runSelftest(win) {
       }
       result.console.push(`${name}: ${await win.webContents.executeJavaScript(`try { ${js}; 'ok' } catch (e) { 'ERR ' + e.message }`)}`);
       await delay(wait);
+      if (name === 'office' && officeView && mainWin.contentView.children.includes(officeView)) {
+        for (let attempt = 0; attempt < 25; attempt++) {
+          if (officeBridge && typeof officeBridge.syncNow === 'function') officeBridge.syncNow();
+          const ready = await officeView.webContents
+            .executeJavaScript('Boolean(window.__office && window.__office.store && window.__office.store.floor && window.__office.workerViews && window.__office.workerViews.size >= 3)')
+            .catch(() => false);
+          if (ready) break;
+          await delay(400);
+        }
+        await delay(800);
+        await officeView.webContents.executeJavaScript('new Promise(res => requestAnimationFrame(() => requestAnimationFrame(res)))').catch(() => {});
+      }
       await win.webContents.executeJavaScript('new Promise(res => requestAnimationFrame(() => requestAnimationFrame(res)))').catch(() => {});
       const img = await win.webContents.capturePage().catch((e) => { result.console.push(`capture ${name} failed: ${e.message}`); return null; });
       if (!img) continue;
@@ -356,6 +431,8 @@ async function runSelftest(win) {
         result.officeSignedIn = await officeView.webContents.executeJavaScript("fetch('/api/whoami').then(r => r.ok).catch(() => false)");
         result.officeInputGuardInstalled = await officeView.webContents.executeJavaScript('Boolean(window.__agyOfficeInputGuardInstalled)').catch(() => false);
         result.officeLowLag = await officeView.webContents.executeJavaScript('Boolean(window.__agyOfficeInputGuardApi && window.__agyOfficeInputGuardApi.getLowLag())').catch(() => false);
+        result.officeSyncedAgents = await officeView.webContents.executeJavaScript('window.__agyOfficeInputGuardApi ? window.__agyOfficeInputGuardApi.getSyncedAgentCount() : 0').catch(() => 0);
+        result.officeWorkerViewsCount = await officeView.webContents.executeJavaScript('window.__office && window.__office.workerViews ? window.__office.workerViews.size : 0').catch(() => 0);
         const inner = await officeView.webContents.capturePage().catch(() => null);
         if (inner) { const innerFile = path.join(outDir, `${result.shots.length}-office-view.png`); fs.writeFileSync(innerFile, inner.toPNG()); result.shots.push(innerFile); }
       }
@@ -395,7 +472,8 @@ async function runSelftest(win) {
     result.models = m.models.length;
     result.availableModels = store.availableModels(m.models, { gptConnected: await multiDispatch.resolveGptConnectedFlag() }).length;
     result.lsAvailable = lsDaemonRegistry.getLsInfo().available;
-    result.ok = !result.console.some((l) => l.startsWith('[error]') || l.startsWith('[3]') || l.includes(': ERR'));
+    const officeActiveCheck = !result.officeStartedBySelftest || (Number(result.officeWorkerViewsCount) >= 3);
+    result.ok = officeActiveCheck && !result.console.some((l) => l.startsWith('[error]') || l.startsWith('[3]') || l.includes(': ERR'));
   } catch (e) { result.ok = false; result.error = e.stack || e.message; }
   fs.mkdirSync(outDir, { recursive: true });
   fs.writeFileSync(path.join(outDir, 'selftest.json'), JSON.stringify(result, null, 2), 'utf8');
@@ -421,6 +499,7 @@ function startDevLiveReload() {
 function stopBackgroundServices() {
   while (devWatchers.length) { try { devWatchers.pop().close(); } catch { /* ignore */ } }
   if (sessionWatcher && typeof sessionWatcher.stop === 'function') sessionWatcher.stop();
+  if (officeBridge && typeof officeBridge.stop === 'function') officeBridge.stop();
   if (cockpitWsClient && typeof cockpitWsClient.close === 'function') cockpitWsClient.close();
   if (disposeIpcListeners) { disposeIpcListeners(); disposeIpcListeners = null; }
   liveOverlay.stop();
@@ -439,14 +518,26 @@ if (app && typeof app.whenReady === 'function') {
         Promise.resolve(cockpitWsClient.connect()).catch(() => {});
       }
     }
+    officeBridge = createOfficeBridge({
+      store,
+      getOfficeView: () => officeView,
+      isOfficeOrigin,
+      onSync: (summary) => {
+        if (mainWin && !mainWin.isDestroyed() && mainWin.webContents && !mainWin.webContents.isDestroyed()) {
+          mainWin.webContents.send('state:event', { type: 'office:agents', payload: summary });
+        }
+      },
+    });
     sessionWatcher = createSessionWatcher({
       onEvent: (evt) => {
         if (mainWin && !mainWin.isDestroyed() && mainWin.webContents && !mainWin.webContents.isDestroyed()) {
           mainWin.webContents.send('state:event', evt);
         }
+        if (officeBridge && typeof officeBridge.syncNow === 'function') officeBridge.syncNow();
       },
     });
     registerIpc();
+    officeBridge.start();
     const win = createWindow();
     if (SELFTEST) {
       runSelftest(win);

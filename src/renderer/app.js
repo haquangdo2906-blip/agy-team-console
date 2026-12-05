@@ -363,6 +363,18 @@
         if (isBootingTasks && payload) bootProgressQueue.push(payload);
         syncAllViews();
       },
+      onOfficeAgents: (payload) => {
+        if (!payload || typeof payload !== 'object') return;
+        S.office = {
+          ...(S.office || {}),
+          activeAgents: Number(payload.activeCount) || 0,
+          bridgedTotal: Number(payload.totalCount) || 0,
+        };
+        topbar.renderTopbarState();
+        if (S.view === 'office' && typeof officeView.updateOfficeStateBadge === 'function') {
+          officeView.updateOfficeStateBadge();
+        }
+      },
       onError: (payload) => {
         if (payload && payload.message) toast(payload.message);
       },
@@ -437,6 +449,18 @@
     }
     root.__agyInitReady = true;
     if (typeof globalThis !== 'undefined') globalThis.__agyInitReady = true;
+
+    const officeStatusFn = getBridgeFn('officeStatus');
+    if (officeStatusFn) {
+      officeStatusFn()
+        .then((st) => {
+          if (st && typeof st === 'object') {
+            S.office = st;
+            topbar.renderTopbarState();
+          }
+        })
+        .catch(() => {});
+    }
 
     const shouldApplyLiveModels = (liveRes, prevCapturedAt, prevCount) => {
       if (!liveRes || typeof liveRes !== 'object') return false;
@@ -520,7 +544,7 @@
   };
 
   root.__agySelftest = {
-    version: '1.1.0',
+    version: '1.1.1',
     getState: () => S,
     getModules: () => Object.keys(AGY),
     setDrawerSize: (w, hPx) => taskDrawer.setDrawerSizeAndMeasure(w, hPx),
