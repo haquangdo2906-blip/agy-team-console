@@ -458,8 +458,20 @@ function upsertUnifiedTopicKey(db, dbKey, sentinelKey, innerProtoBytes) {
   db.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run(dbKey, combinedB64);
 }
 
+function resolveTierProtoLabel(subscriptionTier) {
+  if (!subscriptionTier) return '';
+  const raw = String(subscriptionTier).trim();
+  if (!raw) return '';
+  const upper = raw.toUpperCase();
+  if (upper === 'ULTRA') return 'g1-ultra-tier';
+  if (upper === 'PRO' || upper === 'PLUS') return 'g1-pro-tier';
+  if (upper === 'FREE') return 'free-tier';
+  return raw;
+}
+
 /**
- * Inject an Antigravity OAuth account into an isolated profile's `state.vscdb`.
+ * Inject an Antigravity OAuth account into an isolated profile's `state.vscdb`
+ * inside an atomic SQLite transaction (`BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`).
  */
 function injectAccountToProfile(profileDir, account, options = {}) {
   if (!account || typeof account !== 'object') {
@@ -482,48 +494,63 @@ function injectAccountToProfile(profileDir, account, options = {}) {
   let db = null;
   try {
     db = new DatabaseSync(dbPath);
-    db.exec('CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);');
+    db.exec('BEGIN IMMEDIATE;');
+    let committed = false;
+    try {
+      db.exec('CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);');
 
-    const oauthBytes = createOauthInfoWithMetadata({
-      accessToken,
-      refreshToken,
-      tokenType: account.tokenType || account.token_type || 'Bearer',
-      expiryTimestamp: account.expiryTimestamp ?? account.expiry_timestamp ?? account.expiresAt ?? account.expires_at ?? 0,
-    });
-    upsertUnifiedTopicKey(db, 'antigravityUnifiedStateSync.oauthToken', OAUTH_SENTINEL_KEY, oauthBytes);
-
-    const userStatusBytes = buildUserStatusProtoBytes({
-      email,
-      name,
-      subscriptionTier,
-      projectId,
-      isGcpTos,
-    });
-    upsertUnifiedTopicKey(db, 'antigravityUnifiedStateSync.userStatus', USER_STATUS_SENTINEL_KEY, userStatusBytes);
-
-    const enterprisePrefsBytes = buildEnterprisePreferencesProtoBytes({
-      projectId,
-      isGcpTos,
-    });
-    upsertUnifiedTopicKey(
-      db,
-      'antigravityUnifiedStateSync.enterprisePreferences',
-      ENTERPRISE_PREFS_SENTINEL_KEY,
-      enterprisePrefsBytes
-    );
-
-    db.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run('antigravityOnboarding', 'true');
-
-    if (email) {
-      const tierProtoStr = subscriptionTier
-        ? Buffer.from(`\x0a\x12${String(subscriptionTier)}`, 'latin1').toString('base64')
-        : '';
-      const authMeta = JSON.stringify({
-        name: name || email,
-        email,
-        userStatusProtoBinaryBase64: tierProtoStr,
+      const oauthBytes = createOauthInfoWithMetadata({
+        accessToken,
+        refreshToken,
+        tokenType: account.tokenType || account.token_type || 'Bearer',
+        expiryTimestamp: account.expiryTimestamp ?? account.expiry_timestamp ?? account.expiresAt ?? account.expires_at ?? 0,
       });
-      db.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run('antigravityAuthStatus', authMeta);
+      upsertUnifiedTopicKey(db, 'antigravityUnifiedStateSync.oauthToken', OAUTH_SENTINEL_KEY, oauthBytes);
+
+      const userStatusBytes = buildUserStatusProtoBytes({
+        email,
+        name,
+        subscriptionTier,
+        projectId,
+        isGcpTos,
+      });
+      upsertUnifiedTopicKey(db, 'antigravityUnifiedStateSync.userStatus', USER_STATUS_SENTINEL_KEY, userStatusBytes);
+
+      const enterprisePrefsBytes = buildEnterprisePreferencesProtoBytes({
+        projectId,
+        isGcpTos,
+      });
+      upsertUnifiedTopicKey(
+        db,
+        'antigravityUnifiedStateSync.enterprisePreferences',
+        ENTERPRISE_PREFS_SENTINEL_KEY,
+        enterprisePrefsBytes
+      );
+
+      db.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run('antigravityOnboarding', 'true');
+
+      if (email) {
+        const tierLabel = resolveTierProtoLabel(subscriptionTier);
+        const tierProtoStr = tierLabel ? encodeStringField(1, tierLabel).toString('base64') : '';
+        const authMeta = JSON.stringify({
+          name: name || email,
+          email,
+          userStatusProtoBinaryBase64: tierProtoStr,
+        });
+        db.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run('antigravityAuthStatus', authMeta);
+      }
+
+      db.exec('COMMIT;');
+      committed = true;
+    } catch (txErr) {
+      if (!committed) {
+        try {
+          db.exec('ROLLBACK;');
+        } catch {
+          // ignore rollback error
+        }
+      }
+      throw txErr;
     }
 
     try {

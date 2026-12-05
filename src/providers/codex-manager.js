@@ -144,16 +144,40 @@ function vaultFilePath(vaultDir, shaKey) {
   return path.join(vaultDir, `${shaKey}.json`);
 }
 
+function isIncomingOlderThanVault(existingSnap, parsedAuth, newLastRefreshMs) {
+  if (!existingSnap || !existingSnap.auth || typeof existingSnap.auth !== 'object') return false;
+  const existingTokens = existingSnap.auth.tokens && typeof existingSnap.auth.tokens === 'object' ? existingSnap.auth.tokens : null;
+  const existingRefresh =
+    existingTokens && typeof existingTokens.refresh_token === 'string' ? existingTokens.refresh_token.trim() : '';
+  if (!existingRefresh) return false;
+
+  const incomingTokens = parsedAuth && parsedAuth.tokens && typeof parsedAuth.tokens === 'object' ? parsedAuth.tokens : null;
+  const incomingRefresh =
+    incomingTokens && typeof incomingTokens.refresh_token === 'string' ? incomingTokens.refresh_token.trim() : '';
+  if (!incomingRefresh) return true;
+
+  const existingExplicitTs = parseRefreshTimestampMs(existingSnap.auth, Number(existingSnap.lastRefreshMs || 0));
+  const incomingExplicitTs = parseRefreshTimestampMs(parsedAuth, 0);
+  if (incomingExplicitTs > 0 && existingExplicitTs > incomingExplicitTs) return true;
+  if (incomingExplicitTs === 0 && existingExplicitTs > 0 && parseRefreshTimestampMs(existingSnap.auth, 0) > 0) return true;
+  return existingExplicitTs > newLastRefreshMs;
+}
+
 function saveCodexVaultSnapshotSync(parsedAuth, options = {}) {
   if (!parsedAuth || typeof parsedAuth !== 'object') return null;
   const vaultDir = resolveCodexVaultDir(options);
   const key = snapshotKeyForAuth(parsedAuth, options.fallbackSeed || 'default');
   const dest = vaultFilePath(vaultDir, key);
+  const newLastRefreshMs = parseRefreshTimestampMs(parsedAuth, options.sourceMtimeMs || Date.now());
+  const existingSnap = readCodexVaultSnapshot(key, options);
+  if (isIncomingOlderThanVault(existingSnap, parsedAuth, newLastRefreshMs)) {
+    return dest;
+  }
   const payload = {
     version: 1,
     snapshotKey: key,
     savedAt: new Date().toISOString(),
-    lastRefreshMs: parseRefreshTimestampMs(parsedAuth, options.sourceMtimeMs || Date.now()),
+    lastRefreshMs: newLastRefreshMs,
     auth: parsedAuth,
   };
   writeTextAtomic(dest, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
@@ -165,11 +189,16 @@ async function saveCodexVaultSnapshot(parsedAuth, options = {}) {
   const vaultDir = resolveCodexVaultDir(options);
   const key = snapshotKeyForAuth(parsedAuth, options.fallbackSeed || 'default');
   const dest = vaultFilePath(vaultDir, key);
+  const newLastRefreshMs = parseRefreshTimestampMs(parsedAuth, options.sourceMtimeMs || Date.now());
+  const existingSnap = readCodexVaultSnapshot(key, options);
+  if (isIncomingOlderThanVault(existingSnap, parsedAuth, newLastRefreshMs)) {
+    return dest;
+  }
   const payload = {
     version: 1,
     snapshotKey: key,
     savedAt: new Date().toISOString(),
-    lastRefreshMs: parseRefreshTimestampMs(parsedAuth, options.sourceMtimeMs || Date.now()),
+    lastRefreshMs: newLastRefreshMs,
     auth: parsedAuth,
   };
   await writeTextAtomicAsync(dest, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
@@ -279,24 +308,19 @@ function performCodexSwitchCoreSync(profileDir, targetHomeDir, options = {}) {
     throw new Error('Thư mục đích ~/.codex không hợp lệ');
   }
   const { srcAuthPath, parsed: rawIncoming, mtimeMs } = resolveSourceAuthInput(profileDir);
-  const effectiveIncoming = applyRotatedRefreshTokenGuard(rawIncoming, mtimeMs, options);
-  const meta = extractCodexAuthSafeMeta(effectiveIncoming);
 
   fs.mkdirSync(targetHomeDir, { recursive: true });
   const targetAuthPath = path.resolve(targetHomeDir, 'auth.json');
   const backupAuthPath = path.resolve(targetHomeDir, 'auth.json.bak');
 
-  if (fs.existsSync(targetAuthPath) && areSamePath(srcAuthPath, targetAuthPath)) {
-    const vaultPath = saveCodexVaultSnapshotSync(effectiveIncoming, { ...options, sourceMtimeMs: mtimeMs });
-    return { ok: true, email: meta.email, planTier: meta.planTier, backedUp: false, vaultPath };
-  }
-
   let backedUp = false;
   let outgoingVaultPath = null;
+  let outgoingRaw = null;
   if (fs.existsSync(targetAuthPath)) {
     try {
       const targetStat = fs.statSync(targetAuthPath);
-      const outgoingParsed = JSON.parse(fs.readFileSync(targetAuthPath, 'utf8'));
+      outgoingRaw = fs.readFileSync(targetAuthPath, 'utf8');
+      const outgoingParsed = JSON.parse(outgoingRaw);
       if (outgoingParsed && typeof outgoingParsed === 'object' && !Array.isArray(outgoingParsed)) {
         outgoingVaultPath = saveCodexVaultSnapshotSync(outgoingParsed, {
           ...options,
@@ -307,8 +331,18 @@ function performCodexSwitchCoreSync(profileDir, targetHomeDir, options = {}) {
     } catch {
       // ignore corrupted existing auth.json during vault snapshot
     }
-    const existingRaw = fs.readFileSync(targetAuthPath, 'utf8');
-    writeTextAtomic(backupAuthPath, existingRaw, { mode: 0o600 });
+  }
+
+  const effectiveIncoming = applyRotatedRefreshTokenGuard(rawIncoming, mtimeMs, options);
+  const meta = extractCodexAuthSafeMeta(effectiveIncoming);
+
+  if (fs.existsSync(targetAuthPath) && areSamePath(srcAuthPath, targetAuthPath)) {
+    const vaultPath = saveCodexVaultSnapshotSync(effectiveIncoming, { ...options, sourceMtimeMs: mtimeMs });
+    return { ok: true, email: meta.email, planTier: meta.planTier, backedUp: false, vaultPath: vaultPath || outgoingVaultPath };
+  }
+
+  if (outgoingRaw !== null) {
+    writeTextAtomic(backupAuthPath, outgoingRaw, { mode: 0o600 });
     backedUp = true;
   }
 
@@ -358,23 +392,17 @@ async function switchCodexAuthAsync(
   const targetAuthPath = path.resolve(targetHomeDir, 'auth.json');
   return withFileLock(targetAuthPath, async () => {
     const { srcAuthPath, parsed: rawIncoming, mtimeMs } = resolveSourceAuthInput(profileDir);
-    const effectiveIncoming = applyRotatedRefreshTokenGuard(rawIncoming, mtimeMs, options);
-    const meta = extractCodexAuthSafeMeta(effectiveIncoming);
 
     await fs.promises.mkdir(targetHomeDir, { recursive: true });
     const backupAuthPath = path.resolve(targetHomeDir, 'auth.json.bak');
 
-    if (fs.existsSync(targetAuthPath) && areSamePath(srcAuthPath, targetAuthPath)) {
-      const vaultPath = await saveCodexVaultSnapshot(effectiveIncoming, { ...options, sourceMtimeMs: mtimeMs });
-      return { ok: true, email: meta.email, planTier: meta.planTier, backedUp: false, vaultPath };
-    }
-
     let backedUp = false;
     let outgoingVaultPath = null;
+    let outgoingRaw = null;
     if (fs.existsSync(targetAuthPath)) {
       try {
         const targetStat = await fs.promises.stat(targetAuthPath);
-        const outgoingRaw = await fs.promises.readFile(targetAuthPath, 'utf8');
+        outgoingRaw = await fs.promises.readFile(targetAuthPath, 'utf8');
         const outgoingParsed = JSON.parse(outgoingRaw);
         if (outgoingParsed && typeof outgoingParsed === 'object' && !Array.isArray(outgoingParsed)) {
           outgoingVaultPath = await saveCodexVaultSnapshot(outgoingParsed, {
@@ -386,8 +414,18 @@ async function switchCodexAuthAsync(
       } catch {
         // ignore corrupted existing auth.json
       }
-      const existingRaw = await fs.promises.readFile(targetAuthPath, 'utf8');
-      await writeTextAtomicAsync(backupAuthPath, existingRaw, { mode: 0o600 });
+    }
+
+    const effectiveIncoming = applyRotatedRefreshTokenGuard(rawIncoming, mtimeMs, options);
+    const meta = extractCodexAuthSafeMeta(effectiveIncoming);
+
+    if (fs.existsSync(targetAuthPath) && areSamePath(srcAuthPath, targetAuthPath)) {
+      const vaultPath = await saveCodexVaultSnapshot(effectiveIncoming, { ...options, sourceMtimeMs: mtimeMs });
+      return { ok: true, email: meta.email, planTier: meta.planTier, backedUp: false, vaultPath: vaultPath || outgoingVaultPath };
+    }
+
+    if (outgoingRaw !== null) {
+      await writeTextAtomicAsync(backupAuthPath, outgoingRaw, { mode: 0o600 });
       backedUp = true;
     }
 

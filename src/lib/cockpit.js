@@ -8,6 +8,8 @@ module.exports = {
   resolveCockpitToolsExe: cockpitWsClient.resolveCockpitToolsExe,
   readServerConfig: cockpitWsClient.readServerConfig,
   readCurrentAccountJsonMeta: cockpitWsClient.readCurrentAccountJsonMeta,
+  getAutomationStatus: cockpitWsClient.getAutomationStatus,
+  hasAutomationReady: cockpitWsClient.hasAutomationReady,
   callCockpitWs: cockpitWsClient.callCockpitWs,
   getAccounts: cockpitWsClient.getAccounts,
   getLiveCockpitAccounts: cockpitWsClient.getLiveCockpitAccounts,

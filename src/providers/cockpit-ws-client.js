@@ -1399,6 +1399,23 @@ class PersistentCockpitWsClient extends EventEmitter {
     return { ok: true, accountId: cleanId, currentAccountId };
   }
 
+  getAutomationStatus(opts = {}) {
+    const status = getAutomationStatus({ ...this.options, ...opts });
+    const socketOpen = Boolean(this.connected && this.socket && !this.socket.destroyed);
+    const hasToken = Boolean((this.activeSrv && this.activeSrv.authToken) || status.hasAuthToken);
+    const connected = Boolean(socketOpen || status.connected);
+    return {
+      ...status,
+      connected,
+      hasAuthToken: hasToken,
+      canAutomate: Boolean(connected && hasToken),
+    };
+  }
+
+  hasAutomationReady(opts = {}) {
+    return Boolean(this.getAutomationStatus(opts).canAutomate);
+  }
+
   async sendAutomation(command, opts = {}) {
     if (!command || typeof command !== 'object' || !command.operation) {
       throw new Error('Lệnh automation Cockpit Tools không hợp lệ');
@@ -1427,11 +1444,37 @@ class PersistentCockpitWsClient extends EventEmitter {
   }
 }
 
+/**
+ * Non-secret Cockpit automation readiness status (`{ connected, hasAuthToken, canAutomate }`).
+ * Never exposes raw `auth_token`.
+ */
+function getAutomationStatus(options = {}) {
+  const cockpitDir = resolveCockpitDir(options);
+  const srv = readServerConfigInternal(cockpitDir, options);
+  const connected = Boolean(srv.running && srv.wsPort);
+  const hasAuthToken = Boolean(srv.authToken);
+  return {
+    connected,
+    hasAuthToken,
+    canAutomate: Boolean(connected && hasAuthToken && srv.ok),
+    running: Boolean(srv.running),
+    wsPort: srv.wsPort,
+    pid: srv.pid,
+    version: srv.version,
+  };
+}
+
+function hasAutomationReady(options = {}) {
+  return Boolean(getAutomationStatus(options).canAutomate);
+}
+
 module.exports = {
   resolveCockpitDir,
   resolveCockpitToolsExe,
   readServerConfig,
   readCurrentAccountJsonMeta,
+  getAutomationStatus,
+  hasAutomationReady,
   callCockpitWs,
   getAccounts,
   getLiveCockpitAccounts: getAccounts,
