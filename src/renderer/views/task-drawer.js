@@ -1242,12 +1242,22 @@
       const saved = await saveSnapshot(snap, reqToken, origIdRef, snapRev);
       const res = await boardView.performAgDispatch(saved);
       const winPlan = store.planTaskAgWindows(saved);
+      const primaryConvId =
+        (res && res.primary && res.primary.conversationId) ||
+        (res && res.conversationId) ||
+        saved.conversationId ||
+        null;
+      const secSessions =
+        (res && Array.isArray(res.secondary) && res.secondary) ||
+        (res && Array.isArray(res.secondarySessions) && res.secondarySessions) ||
+        saved.secondarySessions ||
+        [];
       const updatedTask = (res && res.task) || {
         ...saved,
         status: 'running',
-        conversationId: (res && res.conversationId) || saved.conversationId || null,
-        chatMode: (res && res.conversationId) || saved.conversationId ? 'existing' : saved.chatMode,
-        secondarySessions: (res && res.secondarySessions) || saved.secondarySessions || [],
+        conversationId: primaryConvId,
+        chatMode: primaryConvId ? 'existing' : saved.chatMode,
+        secondarySessions: secSessions,
       };
 
       if (!wasNewTask && !S.tasks.some((x) => x.id === updatedTask.id)) return;

@@ -268,7 +268,12 @@
     if (agDispatchFn) {
       const payload = { ...savedTask, autoLaunchSecondary: Boolean(S.autoLaunchSecondary) };
       const r = await agDispatchFn(payload);
-      if (r && r.pushed) {
+      const secList =
+        (r && Array.isArray(r.secondary) && r.secondary) ||
+        (r && Array.isArray(r.secondarySessions) && r.secondarySessions) ||
+        [];
+      const anyPushed = Boolean((r && r.primary && r.primary.pushed) || (r && r.pushed) || secList.some((s) => s && s.pushed));
+      if (anyPushed) {
         S.ag.connected = true;
         if (AGY.topbar) AGY.topbar.updateConnLabel();
       } else if (r && r.prompt) {
@@ -304,28 +309,72 @@
     }
     runningTask.status = 'running';
     const updated = await callBridge('saveTask', runningTask);
+    const mode = pushed ? 'new' : 'clipboard';
     return {
       ok: true,
       pushed,
-      mode: pushed ? 'new' : 'clipboard',
+      mode,
       conversationId: updated.conversationId || null,
-      prompt: text,
       error: errorMsg,
+      primary: {
+        ok: pushed,
+        pushed,
+        mode,
+        conversationId: updated.conversationId || null,
+        error: errorMsg,
+      },
+      secondary: [],
+      prompt: text,
       task: updated,
     };
   }
 
   function formatDispatchToast(res, winPlan, updatedTask, lang) {
-    const secSessions = Array.isArray(res && res.secondarySessions) ? res.secondarySessions : [];
-    const pushedSecCount = secSessions.filter((s) => s && s.pushed).length;
-    const hasSecWin = Boolean((res && res.hasSecondaryWindow) || winPlan.secondaryAgNicks.length > 0);
+    const primary =
+      res && res.primary && typeof res.primary === 'object'
+        ? res.primary
+        : {
+            ok: Boolean(res && res.pushed),
+            pushed: Boolean(res && res.pushed),
+            mode: (res && res.mode) || null,
+            conversationId: (res && res.conversationId) || (updatedTask && updatedTask.conversationId) || null,
+            error: (res && res.error) || null,
+          };
+    const secList =
+      (res && Array.isArray(res.secondary) && res.secondary) ||
+      (res && Array.isArray(res.secondarySessions) && res.secondarySessions) ||
+      [];
+    const pushedSec = secList.filter((s) => s && s.pushed);
+    const failedSec = secList.filter((s) => s && !s.pushed);
+    const secLabel = (s) => s.email || s.nickId || 'AG phụ';
+    const pushedNames = pushedSec.map(secLabel).join(', ');
+    const failedNames = failedSec
+      .map((s) => (s.error ? `${secLabel(s)} (${s.error})` : secLabel(s)))
+      .join(', ');
+    const secCountExpected = Math.max(secList.length, (winPlan && winPlan.secondaryAgNicks && winPlan.secondaryAgNicks.length) || 0);
+    const hasSecWin = Boolean((res && res.hasSecondaryWindow) || secCountExpected > 0);
+    const hasPrimaryTarget = Boolean((winPlan && winPlan.acc1) || primary.pushed || primary.error);
 
-    if (res && res.pushed) {
-      if (hasSecWin && pushedSecCount > 0 && pushedSecCount >= winPlan.secondaryAgNicks.length) {
+    if (primary.pushed) {
+      if (hasSecWin && pushedSec.length > 0 && failedSec.length === 0 && pushedSec.length >= secCountExpected) {
         return i18n.tx(
           lang,
-          `Đã tự động đẩy song song cả cửa sổ chính lẫn ${pushedSecCount} cửa sổ AG phụ!`,
-          `Đã đẩy song song cửa sổ chính và ${pushedSecCount} cửa sổ Antigravity phụ.`
+          `Đã tự động đẩy song song cả cửa sổ chính lẫn ${pushedSec.length} cửa sổ AG phụ!`,
+          `Đã đẩy song song cửa sổ chính và ${pushedSec.length} cửa sổ Antigravity phụ.`
+        );
+      }
+      if (hasSecWin && pushedSec.length > 0 && failedSec.length > 0) {
+        return i18n.tx(
+          lang,
+          `Đã đẩy cửa sổ chính + ${pushedSec.length} cửa sổ phụ (${pushedNames}); lỗi ở: ${failedNames} — dùng Mở cửa sổ riêng / Copy riêng AG #2.`,
+          `Đã đẩy cửa sổ chính và ${pushedSec.length} cửa sổ phụ; lỗi ở: ${failedNames}.`
+        );
+      }
+      if (hasSecWin && failedSec.length > 0) {
+        return i18n.tx(
+          lang,
+          `Đã đẩy cửa sổ chính, nhưng cửa sổ phụ chưa đẩy được (${failedNames}) — bấm Mở cửa sổ riêng & Copy riêng AG #2.`,
+          `Đã đẩy cửa sổ chính; cửa sổ phụ lỗi (${failedNames}).`
         );
       }
       if (hasSecWin) {
@@ -335,20 +384,52 @@
           'Đã gửi Acc #1 vào Chat AG chính. Hãy mở cửa sổ riêng và bấm Copy riêng AG #2 cho tài khoản phụ.'
         );
       }
-      return res.mode === 'existing'
-        ? i18n.tx(lang, `Đã đẩy thẳng prompt vào phiên chat AG hiện có (${String(res.conversationId || '').slice(0, 8)})!`, 'Đã gửi thẳng prompt vào cuộc trò chuyện Antigravity hiện có.')
+      const convShort = String(primary.conversationId || (updatedTask && updatedTask.conversationId) || '').slice(0, 8);
+      return primary.mode === 'existing'
+        ? i18n.tx(lang, `Đã đẩy thẳng prompt vào phiên chat AG hiện có (${convShort})!`, 'Đã gửi thẳng prompt vào cuộc trò chuyện Antigravity hiện có.')
         : i18n.tx(lang, 'Đã kích hoạt & đẩy thẳng cuộc chat mới vào Antigravity!', 'Đã đẩy thẳng công việc vào cuộc trò chuyện mới trong Antigravity.');
     }
 
-    if (!winPlan.acc1 && pushedSecCount > 0) {
+    if (pushedSec.length > 0) {
+      if (hasPrimaryTarget && primary.error) {
+        const failTail = failedSec.length ? `; lỗi thêm ở: ${failedNames}` : '';
+        return i18n.tx(
+          lang,
+          `Cửa sổ chính lỗi (${primary.error}), nhưng đã đẩy thành công ${pushedSec.length} cửa sổ AG phụ (${pushedNames})${failTail}!`,
+          `Cửa sổ chính lỗi (${primary.error}); đã đẩy thành công ${pushedSec.length} cửa sổ phụ (${pushedNames})${failTail}.`
+        );
+      }
+      if (failedSec.length > 0) {
+        return i18n.tx(
+          lang,
+          `Đã đẩy ${pushedSec.length} cửa sổ AG phụ (${pushedNames}); chưa đẩy được: ${failedNames}.`,
+          `Đã đẩy ${pushedSec.length} cửa sổ phụ (${pushedNames}); lỗi ở: ${failedNames}.`
+        );
+      }
       return i18n.tx(
         lang,
-        `Đã tự bật & đẩy thẳng prompt vào ${pushedSecCount} cửa sổ Antigravity độc lập!`,
-        `Đã tự bật và đẩy prompt vào ${pushedSecCount} cửa sổ Antigravity độc lập.`
+        `Đã tự bật & đẩy thẳng prompt vào ${pushedSec.length} cửa sổ Antigravity độc lập (${pushedNames})!`,
+        `Đã tự bật và đẩy prompt vào ${pushedSec.length} cửa sổ Antigravity độc lập (${pushedNames}).`
       );
     }
 
-    if (!winPlan.acc1 && winPlan.secondaryAgNicks.length > 0) {
+    if (hasPrimaryTarget && primary.error) {
+      const secErrPart = failedSec.length ? ` · Cửa sổ phụ lỗi: ${failedNames}` : '';
+      return i18n.tx(
+        lang,
+        `Chưa đẩy được vào Chat AG chính (${primary.error})${secErrPart} — đã copy sẵn prompt vào clipboard.`,
+        `Không đẩy được vào Chat AG chính (${primary.error})${secErrPart}; đã sao chép prompt vào clipboard.`
+      );
+    }
+
+    if (!(winPlan && winPlan.acc1) && ((winPlan && winPlan.secondaryAgNicks && winPlan.secondaryAgNicks.length > 0) || failedSec.length > 0)) {
+      if (failedSec.length > 0) {
+        return i18n.tx(
+          lang,
+          `Cửa sổ phụ chưa đẩy được (${failedNames}) — đã copy sẵn prompt, hãy bấm Mở cửa sổ riêng & Copy riêng AG #2!`,
+          `Cửa sổ phụ lỗi (${failedNames}) — đã copy prompt, hãy mở cửa sổ riêng và dán chạy.`
+        );
+      }
       return i18n.tx(
         lang,
         'Việc dùng cửa sổ Antigravity cô lập — đã copy sẵn prompt, hãy mở cửa sổ riêng & bấm "Copy riêng AG #2" để dán chạy!',

@@ -8,7 +8,7 @@
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   padding: 0 10px;
   border-bottom: 1px solid var(--line);
   background-color: var(--surface);
@@ -21,7 +21,7 @@
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  padding-right: 10px;
+  padding-right: 8px;
   border-right: 1px solid var(--line);
   flex-shrink: 0;
 }
@@ -201,7 +201,7 @@
   margin-left: auto;
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex-shrink: 0;
 }
 .top-right .btn.small {
@@ -210,7 +210,7 @@
   white-space: nowrap;
 }
 .top-right .btn.primary {
-  padding: 5px 11px;
+  padding: 5px 10px;
   font-size: 12px;
   white-space: nowrap;
 }
@@ -299,25 +299,39 @@
 }
 
 @media (max-width: 1460px) {
+  .topbar {
+    gap: 4px;
+    padding: 0 8px;
+  }
   #brand-sub {
     display: none;
   }
+  .tab-btn {
+    padding: 4px 8px;
+  }
   .top-active-nick {
-    min-width: 132px;
-    max-width: 185px;
+    min-width: 96px;
+    max-width: 152px;
+    padding: 3px 8px;
   }
   .top-nick-pct {
     display: none;
+  }
+  .top-right .btn.small {
+    padding: 4px 7px;
+  }
+  .ag-launch-btn {
+    padding: 4px 6px;
   }
 }
 
 @media (max-width: 1260px) {
   .top-active-nick {
-    min-width: 92px;
-    max-width: 132px;
+    min-width: 80px;
+    max-width: 120px;
   }
   .ag-launch-btn {
-    padding: 4px 6px;
+    padding: 4px 5px;
   }
 }
 
