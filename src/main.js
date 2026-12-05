@@ -678,51 +678,180 @@ async function resolveNickRecord(idOrObj) {
   return { nick, catalog, saved };
 }
 
-async function autoSwitchCockpitNickForTask(normalized, nicks, forceDirectSwitch = null) {
-  if (!cockpit || typeof cockpit.switchCockpitAccount !== 'function') return { switched: false, nicks };
-  if (!Array.isArray(nicks) || !Array.isArray(normalized.agents) || normalized.agents.length === 0) {
+function resolveAgWindowPlan(normalized, nicks) {
+  if (typeof prompt.planTaskAgExecution === 'function') {
+    return prompt.planTaskAgExecution(normalized, nicks);
+  }
+  const nickMap = new Map((Array.isArray(nicks) ? nicks : []).filter((n) => n && n.id).map((n) => [n.id, n]));
+  const distinctOAuthNicks = [];
+  for (const agent of (normalized && normalized.agents) || []) {
+    const n = agent && agent.nickId ? nickMap.get(agent.nickId) : null;
+    if (
+      n &&
+      n.provider === 'antigravity' &&
+      n.authMode !== 'ag-adc' &&
+      !distinctOAuthNicks.some((x) => x.id === n.id)
+    ) {
+      distinctOAuthNicks.push(n);
+    }
+  }
+  if (distinctOAuthNicks.length === 0) {
+    return { primarySwarmNickId: null, isolatedWindowNickIds: [] };
+  }
+  if (distinctOAuthNicks.length === 1) {
+    const only = distinctOAuthNicks[0];
+    const mech = typeof prompt.launchMechanismForNick === 'function' ? prompt.launchMechanismForNick(only) : 'swarm_worker';
+    if (mech === 'ag_isolated_instance') {
+      return { primarySwarmNickId: null, isolatedWindowNickIds: [only.id] };
+    }
+    return { primarySwarmNickId: only.id, isolatedWindowNickIds: [] };
+  }
+  const primary =
+    distinctOAuthNicks.find((n) => n.isCurrent === true) ||
+    distinctOAuthNicks.find((n) => n.id === 'ag-default') ||
+    distinctOAuthNicks[0];
+  return {
+    primarySwarmNickId: primary.id,
+    isolatedWindowNickIds: distinctOAuthNicks.filter((n) => n.id !== primary.id).map((n) => n.id),
+  };
+}
+
+function pickPrimarySwarmModel(normalized, nicks) {
+  const nickMap = new Map((Array.isArray(nicks) ? nicks : []).filter((n) => n && n.id).map((n) => [n.id, n]));
+  const plan = resolveAgWindowPlan(normalized, nicks);
+  const isolatedSet = new Set((plan && Array.isArray(plan.isolatedWindowNickIds) ? plan.isolatedWindowNickIds : []));
+
+  const isPrimarySwarmAgent = (agent) => {
+    if (!agent || typeof agent !== 'object') return false;
+    const rawNickId = typeof agent.nickId === 'string' ? agent.nickId.trim() : '';
+    if (!rawNickId) return true;
+    const nick = nickMap.get(rawNickId);
+    if (!nick) return rawNickId === 'ag-default';
+    if (nick.provider !== 'antigravity' || nick.authMode === 'ag-adc') return false;
+    if (isolatedSet.has(nick.id)) return false;
+    if (plan && plan.primarySwarmNickId) return nick.id === plan.primarySwarmNickId;
+    return typeof prompt.launchMechanismForNick === 'function'
+      ? prompt.launchMechanismForNick(nick) === 'swarm_worker'
+      : true;
+  };
+
+  const nativeAgent = ((normalized && normalized.agents) || []).find(
+    (a) =>
+      isPrimarySwarmAgent(a) &&
+      typeof a.model === 'string' &&
+      a.model.trim() &&
+      !a.model.toLowerCase().startsWith('byom/') &&
+      !/^(?:gpt|o1|o3|o4|codex)/i.test(a.model.trim())
+  );
+  return (nativeAgent && nativeAgent.model.trim()) || 'gemini-4-hydrogen-high';
+}
+
+async function autoSwitchCockpitNickForTask(normalized, nicks, forceDirectSwitch = null, deps = null) {
+  const ckImpl = (deps && deps.cockpit !== undefined) ? deps.cockpit : cockpit;
+  const resolveCatalogFn =
+    deps && typeof deps.resolveNickCatalog === 'function'
+      ? deps.resolveNickCatalog
+      : typeof status.resolveNickCatalog === 'function'
+      ? (savedList) => status.resolveNickCatalog(savedList)
+      : null;
+  const loadNicksFn =
+    deps && typeof deps.loadNicks === 'function'
+      ? deps.loadNicks
+      : typeof store.loadNicks === 'function'
+      ? () => store.loadNicks()
+      : () => [];
+  const refreshModelsFn =
+    deps && typeof deps.refreshModelsLive === 'function'
+      ? deps.refreshModelsLive
+      : typeof status.refreshModelsLive === 'function'
+      ? () => status.refreshModelsLive(store.FILES.models)
+      : null;
+  const retryDelayMs = deps && Number.isFinite(deps.retryDelayMs) ? Math.max(0, Number(deps.retryDelayMs)) : 250;
+
+  if (!ckImpl || typeof ckImpl.switchCockpitAccount !== 'function') return { switched: false, nicks };
+  if (!Array.isArray(nicks) || !normalized || !Array.isArray(normalized.agents) || normalized.agents.length === 0) {
     return { switched: false, nicks };
   }
   const nickMap = new Map(nicks.filter((n) => n && n.id).map((n) => [n.id, n]));
-  const agNicksInTask = [];
+  const agOAuthNicksInTask = [];
   for (const agent of normalized.agents) {
     const n = agent && agent.nickId ? nickMap.get(agent.nickId) : null;
-    if (n && n.provider === 'antigravity' && !agNicksInTask.some((x) => x.id === n.id)) {
-      agNicksInTask.push(n);
+    if (
+      n &&
+      n.provider === 'antigravity' &&
+      n.authMode !== 'ag-adc' &&
+      !agOAuthNicksInTask.some((x) => x.id === n.id)
+    ) {
+      agOAuthNicksInTask.push(n);
     }
   }
-  if (agNicksInTask.length === 0) return { switched: false, nicks };
+  if (agOAuthNicksInTask.length === 0) return { switched: false, nicks };
 
-  // Auto-switch ONLY when the task uses a single non-current Cockpit Antigravity account
-  // (never clobber active account if 2 different Antigravity accounts are paired in one task).
-  const hasCurrentAgInTask = agNicksInTask.some((n) => Boolean(n.isCurrent));
-  const candidate =
-    agNicksInTask.length === 1 && !hasCurrentAgInTask
-      ? agNicksInTask.find((n) => {
-          if (!n.cockpitAccountId || n.isCurrent) return false;
-          if (forceDirectSwitch === false) return false;
-          if (n.canSwitchAndPin && !n.loggedIn) return true;
-          if (n.cockpitReady === true || n.canSwitchAndPin) {
-            return n.authMode !== 'ag-profile' || Boolean(n.builtIn) || /^ag-ck-/i.test(String(n.id || '')) || forceDirectSwitch === true;
-          }
-          return false;
-        })
-      : null;
+  const hasCurrentAgInTask = agOAuthNicksInTask.some((n) => Boolean(n.isCurrent) || n.id === 'ag-default');
+  let candidate = null;
+  if (!hasCurrentAgInTask && forceDirectSwitch !== false) {
+    const firstOAuth = agOAuthNicksInTask[0];
+    if (firstOAuth && firstOAuth.cockpitAccountId && !firstOAuth.isCurrent && firstOAuth.canSwitchAndPin !== false) {
+      if (agOAuthNicksInTask.length >= 2) {
+        if (Boolean(firstOAuth.canSwitchAndPin)) {
+          candidate = firstOAuth;
+        }
+      } else if (firstOAuth.canSwitchAndPin && !firstOAuth.loggedIn) {
+        candidate = firstOAuth;
+      } else if (firstOAuth.cockpitReady === true || firstOAuth.canSwitchAndPin) {
+        if (
+          firstOAuth.authMode !== 'ag-profile' ||
+          Boolean(firstOAuth.builtIn) ||
+          /^ag-ck-/i.test(String(firstOAuth.id || '')) ||
+          forceDirectSwitch === true
+        ) {
+          candidate = firstOAuth;
+        }
+      }
+    }
+  }
 
   if (!candidate) return { switched: false, nicks };
 
-  await cockpit.switchCockpitAccount(candidate.cockpitAccountId);
-  if (typeof ag.invalidateDaemonCache === 'function') ag.invalidateDaemonCache();
-  if (typeof status.refreshModelsLive === 'function') {
-    await status.refreshModelsLive(store.FILES.models).catch(() => {});
+  const targetDisplay = candidate.email || candidate.label || candidate.id;
+  const swRes = await ckImpl.switchCockpitAccount(candidate.cockpitAccountId);
+  if (!swRes || swRes.ok === false) {
+    throw new Error(
+      (swRes && swRes.error) || `Không chuyển được sang tài khoản ${targetDisplay} qua Cockpit Tools.`
+    );
   }
-  const saved = typeof store.loadNicks === 'function' ? store.loadNicks() : [];
-  const refreshedNicks = typeof status.resolveNickCatalog === 'function' ? await status.resolveNickCatalog(saved) : nicks;
-  const remappedTarget = Array.isArray(refreshedNicks)
-    ? refreshedNicks.find((rn) => rn && rn.cockpitAccountId === candidate.cockpitAccountId) ||
-      refreshedNicks.find((rn) => rn && rn.id === 'ag-default' && rn.isCurrent)
-    : null;
-  if (remappedTarget && remappedTarget.id && remappedTarget.id !== candidate.id) {
+  if (typeof ag.invalidateDaemonCache === 'function') ag.invalidateDaemonCache();
+  if (refreshModelsFn) {
+    await Promise.resolve(refreshModelsFn()).catch(() => {});
+  }
+
+  const saved = loadNicksFn();
+  let refreshedNicks = nicks;
+  let remappedTarget = null;
+  const maxRetries = 3;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (attempt > 0 && retryDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, retryDelayMs));
+    }
+    refreshedNicks = resolveCatalogFn ? await resolveCatalogFn(saved) : nicks;
+    remappedTarget = Array.isArray(refreshedNicks)
+      ? refreshedNicks.find(
+          (rn) =>
+            rn &&
+            rn.cockpitAccountId === candidate.cockpitAccountId &&
+            (Boolean(rn.isCurrent) || rn.id === 'ag-default')
+        ) || null
+      : null;
+    if (remappedTarget) break;
+  }
+
+  if (!remappedTarget || remappedTarget.cockpitAccountId !== candidate.cockpitAccountId) {
+    throw new Error(
+      `Cockpit Tools chưa xác nhận tài khoản chính khớp ${targetDisplay}; đã dừng để tránh gửi nhầm sang tài khoản cũ.`
+    );
+  }
+
+  if (remappedTarget.id && remappedTarget.id !== candidate.id) {
     for (const agent of normalized.agents) {
       if (agent && agent.nickId === candidate.id) {
         agent.nickId = remappedTarget.id;
@@ -731,8 +860,8 @@ async function autoSwitchCockpitNickForTask(normalized, nicks, forceDirectSwitch
   }
   return {
     switched: true,
-    switchedTo: candidate.email || candidate.label || candidate.id,
-    remappedNickId: remappedTarget ? remappedTarget.id : candidate.id,
+    switchedTo: targetDisplay,
+    remappedNickId: remappedTarget.id || candidate.id,
     nicks: refreshedNicks,
   };
 }
@@ -881,7 +1010,7 @@ function registerIpc() {
 
       if (nick.isCurrent) {
         try {
-          accounts.openNickWindow(nick);
+          await accounts.openNickWindow(nick);
         } catch {
           // ignore if app binary is absent
         }
@@ -898,7 +1027,7 @@ function registerIpc() {
         const safeId = ensureSafeNickId(nick);
         nick = { ...nick, id: safeId, profileDir: createIsolatedNickProfileDir(safeId) };
       }
-      const openRes = accounts.openNickWindow(nick);
+      const openRes = await accounts.openNickWindow(nick);
       return {
         ok: Boolean(openRes && openRes.ok !== false),
         switchedTo: nick.email || nick.label || nick.id,
@@ -918,7 +1047,7 @@ function registerIpc() {
         const safeId = ensureSafeNickId(nick);
         nick = { ...nick, id: safeId, profileDir: createIsolatedNickProfileDir(safeId) };
       }
-      const r = accounts.openNickWindow(nick);
+      const r = await accounts.openNickWindow(nick);
       return {
         ok: Boolean(r && r.ok !== false),
         mode: (r && r.mode) || null,
@@ -1053,15 +1182,7 @@ function registerIpc() {
         clipboard.writeText(lastClipboardWrite);
       }
 
-      const nativeAgent = (normalized.agents || []).find(
-        (a) =>
-          a &&
-          typeof a.model === 'string' &&
-          a.model.trim() &&
-          !a.model.toLowerCase().startsWith('byom/') &&
-          !/^(?:gpt|o1|o3|o4|codex)/i.test(a.model.trim())
-      );
-      const primaryNativeModel = (nativeAgent && nativeAgent.model) || 'gemini-4-hydrogen-high';
+      const primaryNativeModel = pickPrimarySwarmModel(normalized, nicks);
 
       try {
         const dispatchRes = await ag.dispatchPromptToChat({
@@ -1201,13 +1322,29 @@ function registerIpc() {
 
   handleIpc('acct:loginChatGPT', () => accounts.loginChatGPT());
   handleIpc('acct:loginCodex', () => accounts.loginCodex());
-  handleIpc('acct:openAgIde', (_e, projectDir) =>
-    accounts.openAgIde(projectDir && typeof projectDir === 'object' ? projectDir : { projectDir })
-  );
-  handleIpc('acct:openAgAgent', (_e, opts) => accounts.openAgentApp(opts && typeof opts === 'object' ? opts : {}));
-  handleIpc('acct:openAgCli', (_e, projectDir) =>
-    accounts.openAgCli(projectDir && typeof projectDir === 'object' ? projectDir : { projectDir })
-  );
+  handleIpc('acct:openAgIde', (_e, rawArg) => {
+    const projectDir =
+      typeof rawArg === 'string'
+        ? rawArg
+        : rawArg && typeof rawArg === 'object' && typeof rawArg.projectDir === 'string'
+        ? rawArg.projectDir
+        : undefined;
+    const newWindow = Boolean(rawArg && typeof rawArg === 'object' && rawArg.newWindow === true);
+    return accounts.openAgIde({ projectDir, newWindow });
+  });
+  handleIpc('acct:openAgAgent', (_e, rawArg) => {
+    const newWindow = Boolean(rawArg && typeof rawArg === 'object' && rawArg.newWindow === true);
+    return accounts.openAgentApp({ newWindow });
+  });
+  handleIpc('acct:openAgCli', (_e, rawArg) => {
+    const projectDir =
+      typeof rawArg === 'string'
+        ? rawArg
+        : rawArg && typeof rawArg === 'object' && typeof rawArg.projectDir === 'string'
+        ? rawArg.projectDir
+        : undefined;
+    return accounts.openAgCli({ projectDir });
+  });
   handleIpc('acct:openAntigravity', () => accounts.openAgentApp());
   handleIpc('acct:openCockpit', () => accounts.openCockpitTools());
   handleIpc('acct:verifyWeb', (_e, idOrObj) =>
@@ -1597,6 +1734,9 @@ module.exports = {
   isOfficeOrigin,
   isTrustedIpcEvent,
   purgeLegacyByomDataOnDisk,
+  resolveAgWindowPlan,
+  pickPrimarySwarmModel,
+  autoSwitchCockpitNickForTask,
   registerIpc,
   createWindow,
   ensureOfficeView,

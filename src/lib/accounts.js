@@ -118,8 +118,42 @@ function isFileSafe(candidate) {
   }
 }
 
-/** Open a visible console window running an interactive login or CLI session. */
-function openConsole(title, exe, args = [], extraEnv = null, cwd = null) {
+function resolveExecutableOnPath(cmdName, baseEnv = process.env) {
+  if (!cmdName || typeof cmdName !== 'string') return null;
+  const trimmed = cmdName.trim();
+  if (!trimmed) return null;
+  if (path.isAbsolute(trimmed)) {
+    return isFileSafe(trimmed) ? trimmed : null;
+  }
+  const hasExt = Boolean(path.extname(trimmed));
+  const rawExts = String((baseEnv && (baseEnv.PATHEXT || baseEnv.PathExt)) || '.COM;.EXE;.BAT;.CMD')
+    .split(';')
+    .map((e) => e.trim())
+    .filter(Boolean);
+  const exts = hasExt ? [''] : ['', ...rawExts];
+  const rawPath = String((baseEnv && (baseEnv.PATH || baseEnv.Path)) || '');
+  const sysRoot = (baseEnv && (baseEnv.SystemRoot || baseEnv.WINDIR)) || 'C:\\Windows';
+  const dirs = [
+    ...rawPath
+      .split(path.delimiter)
+      .map((d) => d.trim().replace(/^"+|"+$/g, '').trim())
+      .filter(Boolean),
+    path.join(sysRoot, 'System32'),
+  ];
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const full = path.join(dir, `${trimmed}${ext}`);
+      if (isFileSafe(full)) return full;
+    }
+  }
+  return null;
+}
+
+/**
+ * Open a visible console window running an interactive login or CLI session.
+ * Input validation throws synchronously; spawn lifecycle returns a Promise that rejects if spawn fails.
+ */
+function openConsole(title, exe, args = [], extraEnv = null, cwd = null, internalOpts = null) {
   if (typeof title !== 'string' || !title.trim() || !TITLE_RE.test(title)) {
     throw new Error('Tiêu đề cửa sổ không hợp lệ');
   }
@@ -143,46 +177,87 @@ function openConsole(title, exe, args = [], extraEnv = null, cwd = null) {
     throw new Error('Biến môi trường không hợp lệ');
   }
 
+  const childEnv = cleanDesktopLaunchEnv(extraEnv);
+  if (!path.isAbsolute(exe) && !(internalOpts && typeof internalOpts.spawnFn === 'function')) {
+    const resolvedRelative = resolveExecutableOnPath(exe, childEnv);
+    if (!resolvedRelative) {
+      return Promise.reject(new Error(`Không tìm thấy ${exe}`));
+    }
+  }
+
   const validCwd = resolveSafeDirectory(cwd);
   const homeCwd = resolveSafeDirectory(os.homedir());
   const safeCwd = validCwd || homeCwd || os.homedir();
   const quotedArgs = args.map((a) => `"${a}"`).join(' ');
   const innerCmd = `title ${title} & "${exe}"${quotedArgs ? ` ${quotedArgs}` : ''}`;
+  const minPart = internalOpts && internalOpts.minimized === true ? ' /min' : '';
   const startDirPart = validCwd || homeCwd ? ` /d "${validCwd || homeCwd}"` : '';
-  const outerCmd = `"start "${title}"${startDirPart} cmd.exe /d /s /k "${innerCmd}""`;
+  const isBatchMode = internalOpts && internalOpts.closeOnExit === true ? '/c' : '/k';
+  const outerCmd = `"start "${title}"${minPart}${startDirPart} cmd.exe /d /s ${isBatchMode} "${innerCmd}""`;
 
-  const child = spawn('cmd.exe', ['/d', '/s', '/c', outerCmd], {
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: true,
-    windowsVerbatimArguments: true,
-    cwd: safeCwd,
-    env: cleanDesktopLaunchEnv(extraEnv),
+  const comSpec =
+    (internalOpts && typeof internalOpts.comSpec === 'string' && internalOpts.comSpec) ||
+    process.env.ComSpec ||
+    'cmd.exe';
+  const spawnImpl = internalOpts && typeof internalOpts.spawnFn === 'function' ? internalOpts.spawnFn : spawn;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let child;
+    try {
+      child = spawnImpl(comSpec, ['/d', '/s', '/c', outerCmd], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+        windowsVerbatimArguments: true,
+        cwd: safeCwd,
+        env: childEnv,
+      });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    if (!child || typeof child.once !== 'function') {
+      reject(new Error('Không khởi tạo được tiến trình console'));
+      return;
+    }
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const onSpawn = () => {
+      if (settled) return;
+      settled = true;
+      child.removeListener('error', onError);
+      child.on('error', () => {});
+      if (typeof child.unref === 'function') child.unref();
+      resolve({ ok: true, pid: child.pid || null });
+    };
+    child.once('error', onError);
+    child.once('spawn', onSpawn);
   });
-  child.on('error', () => {});
-  child.unref();
-  return { ok: true };
 }
 
-function loginCodex() {
+async function loginCodex() {
   const exe = status.resolveCodexBin();
   if (!exe) throw new Error('Không tìm thấy codex.exe');
   return openConsole('Dang nhap Codex', exe, ['login']);
 }
 
-function loginChatGPT() {
+async function loginChatGPT() {
   return loginCodex();
 }
 
-function loginGitHub() {
+async function loginGitHub() {
   return openConsole('Dang nhap GitHub CLI', status.resolveGh(), ['auth', 'login', '--hostname', 'github.com', '--git-protocol', 'https', '--web', '-c']);
 }
 
-function loginGitCredential() {
+async function loginGitCredential() {
   return openConsole('Dang nhap Git IDE', 'git', ['credential-manager', 'github', 'login']);
 }
 
-function bringWindowToFrontWin32(processHints = []) {
+function bringWindowToFrontWin32(processHints = [], opts = {}) {
   if (process.platform !== 'win32') return false;
   if (
     process.argv.includes('--selftest') ||
@@ -191,18 +266,37 @@ function bringWindowToFrontWin32(processHints = []) {
   ) {
     return false;
   }
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const targetPid = Number.isInteger(safeOpts.targetPid) && safeOpts.targetPid > 0 ? safeOpts.targetPid : 0;
+  const strictPid = Boolean(safeOpts.strictPid && targetPid > 0);
   const hints = (Array.isArray(processHints) ? processHints : [processHints])
     .filter((h) => typeof h === 'string' && TITLE_RE.test(h.trim()))
     .map((h) => h.trim());
-  if (!hints.length) return false;
+  if (!hints.length && targetPid <= 0) return false;
 
   const psArray = hints.map((h) => `'${h.replace(/'/g, "''")}'`).join(',');
   const psScript = [
+    `$targetPid = ${targetPid}`,
+    `$strictPid = $${strictPid ? 'true' : 'false'}`,
     `$hints = @(${psArray})`,
     `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class AgyWin32Fg { [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow); [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd); }' -ErrorAction SilentlyContinue`,
     `$ws = New-Object -ComObject WScript.Shell`,
-    `for ($attempt = 0; $attempt -lt 5; $attempt++) {`,
+    `for ($attempt = 0; $attempt -lt 6; $attempt++) {`,
     `  $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and $_.ProcessName -ne 'AGY Team Console' }`,
+    `  if ($targetPid -gt 0) {`,
+    `    $exact = $procs | Where-Object { $_.Id -eq $targetPid } | Select-Object -First 1`,
+    `    if (-not $exact) {`,
+    `      $childPids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $targetPid" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessId)`,
+    `      if ($childPids.Count -gt 0) { $exact = $procs | Where-Object { $childPids -contains $_.Id } | Select-Object -First 1 }`,
+    `    }`,
+    `    if ($exact) {`,
+    `      if ([AgyWin32Fg]::IsIconic($exact.MainWindowHandle)) { [void][AgyWin32Fg]::ShowWindowAsync($exact.MainWindowHandle, 9) } else { [void][AgyWin32Fg]::ShowWindowAsync($exact.MainWindowHandle, 5) }`,
+    `      [void]$ws.AppActivate($exact.Id)`,
+    `      [void][AgyWin32Fg]::SetForegroundWindow($exact.MainWindowHandle)`,
+    `      exit 0`,
+    `    }`,
+    `    if ($strictPid) { Start-Sleep -Milliseconds 250; continue }`,
+    `  }`,
     `  foreach ($h in $hints) {`,
     `    $m = $null`,
     `    if ($h -eq 'Antigravity IDE') {`,
@@ -221,7 +315,7 @@ function bringWindowToFrontWin32(processHints = []) {
     `  }`,
     `  Start-Sleep -Milliseconds 220`,
     `}`,
-    `foreach ($h in $hints) { if ($ws.AppActivate($h)) { exit 0 } }`,
+    `if (-not $strictPid) { foreach ($h in $hints) { if ($ws.AppActivate($h)) { exit 0 } } }`,
   ].join('; ');
 
   const timer = setTimeout(() => {
@@ -268,7 +362,7 @@ function spawnDesktopBinary(exePath, args = [], cwd = null, extraEnv = null) {
     });
     child.on('error', () => {});
     child.unref();
-    return;
+    return { pid: child.pid || null };
   }
   const child = spawn(exePath, args, {
     detached: true,
@@ -278,6 +372,7 @@ function spawnDesktopBinary(exePath, args = [], cwd = null, extraEnv = null) {
   });
   child.on('error', () => {});
   child.unref();
+  return { pid: child.pid || null };
 }
 
 function openApp(exePath) {
@@ -476,6 +571,7 @@ function resolveAgCliExe(opts = {}) {
 
   const pathDirs = String(pathEnv || '')
     .split(path.delimiter)
+    .map((d) => d.trim().replace(/^"+|"+$/g, '').trim())
     .filter(Boolean);
   for (const dir of pathDirs) {
     const full = path.join(dir, 'agy.exe');
@@ -493,7 +589,10 @@ function resolveGcloudExe() {
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
   }
-  const pathDirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const pathDirs = String(process.env.PATH || '')
+    .split(path.delimiter)
+    .map((d) => d.trim().replace(/^"+|"+$/g, '').trim())
+    .filter(Boolean);
   for (const d of pathDirs) {
     for (const name of ['gcloud.cmd', 'gcloud.exe', 'gcloud']) {
       const full = path.join(d, name);
@@ -504,17 +603,24 @@ function resolveGcloudExe() {
 }
 
 function openAgIde(opts = {}) {
-  const safeOpts = typeof opts === 'string' ? { projectDir: opts } : opts && typeof opts === 'object' ? opts : {};
-  const exe = resolveAgIdeExe(safeOpts);
+  const rawProjectDir =
+    typeof opts === 'string'
+      ? opts
+      : opts && typeof opts === 'object' && typeof opts.projectDir === 'string'
+      ? opts.projectDir
+      : undefined;
+  const newWindow = Boolean(opts && typeof opts === 'object' && opts.newWindow === true);
+  // Never pass untrusted caller opts into resolveAgIdeExe()
+  const exe = resolveAgIdeExe();
   if (!exe) {
     throw new Error('Không tìm thấy Antigravity IDE trên máy');
   }
-  const validProjectDir = resolveWorkspaceProjectDir(safeOpts.projectDir);
+  const validProjectDir = resolveWorkspaceProjectDir(rawProjectDir);
   const ideArgs = [];
-  if (safeOpts.newWindow) ideArgs.push('--new-window');
+  if (newWindow) ideArgs.push('--new-window');
   if (validProjectDir) ideArgs.push(validProjectDir);
-  spawnDesktopBinary(exe, ideArgs, validProjectDir || os.homedir());
-  bringWindowToFrontWin32(['Antigravity IDE']);
+  const spawned = spawnDesktopBinary(exe, ideArgs, validProjectDir || os.homedir());
+  bringWindowToFrontWin32(['Antigravity IDE'], { targetPid: spawned.pid, strictPid: false });
   return {
     ok: true,
     surface: 'ide',
@@ -524,14 +630,15 @@ function openAgIde(opts = {}) {
 }
 
 function openAgentApp(opts = {}) {
-  const safeOpts = opts && typeof opts === 'object' ? opts : {};
-  const exe = resolveAgAgentExe(safeOpts);
+  const newWindow = Boolean(opts && typeof opts === 'object' && opts.newWindow === true);
+  // Never pass untrusted caller opts into resolveAgAgentExe()
+  const exe = resolveAgAgentExe();
   if (!exe) {
     throw new Error('Không tìm thấy AG Agent gốc (Antigravity.exe) trên máy');
   }
-  const agentArgs = safeOpts.newWindow ? ['--new-window'] : [];
-  spawnDesktopBinary(exe, agentArgs, os.homedir());
-  bringWindowToFrontWin32(['Antigravity']);
+  const agentArgs = newWindow ? ['--new-window'] : [];
+  const spawned = spawnDesktopBinary(exe, agentArgs, os.homedir());
+  bringWindowToFrontWin32(['Antigravity'], { targetPid: spawned.pid, strictPid: false });
   return {
     ok: true,
     surface: 'agent',
@@ -540,14 +647,20 @@ function openAgentApp(opts = {}) {
   };
 }
 
-function openAgCli(opts = {}) {
-  const safeOpts = typeof opts === 'string' ? { projectDir: opts } : opts && typeof opts === 'object' ? opts : {};
-  const cliExe = resolveAgCliExe(safeOpts);
+async function openAgCli(opts = {}) {
+  const rawProjectDir =
+    typeof opts === 'string'
+      ? opts
+      : opts && typeof opts === 'object' && typeof opts.projectDir === 'string'
+      ? opts.projectDir
+      : undefined;
+  // Never pass untrusted caller opts into resolveAgCliExe()
+  const cliExe = resolveAgCliExe();
   if (!cliExe) {
     throw new Error('Không tìm thấy Antigravity CLI (agy.exe) trên máy');
   }
-  const validProjectDir = resolveWorkspaceProjectDir(safeOpts.projectDir);
-  openConsole('Antigravity CLI', cliExe, [], null, validProjectDir || os.homedir());
+  const validProjectDir = resolveWorkspaceProjectDir(rawProjectDir);
+  await openConsole('Antigravity CLI', cliExe, [], null, validProjectDir || os.homedir());
   return {
     ok: true,
     surface: 'cli',
@@ -567,12 +680,14 @@ function openIsolatedAntigravity(nick) {
   if (!exe) {
     throw new Error('Không tìm thấy Antigravity.exe để mở cửa sổ độc lập');
   }
-  spawnDesktopBinary(exe, ['--user-data-dir', profileDir, '--new-window'], os.homedir());
-  bringWindowToFrontWin32(['Antigravity', 'Antigravity IDE']);
+  const spawned = spawnDesktopBinary(exe, ['--user-data-dir', profileDir, '--new-window'], os.homedir());
+  if (spawned && spawned.pid) {
+    bringWindowToFrontWin32(['Antigravity', 'Antigravity IDE'], { targetPid: spawned.pid, strictPid: true });
+  }
   return { ok: true, profileDir };
 }
 
-function openNickWindow(nick) {
+async function openNickWindow(nick) {
   if (!nick || typeof nick !== 'object') {
     throw new Error('Hồ sơ nick không hợp lệ');
   }
@@ -604,7 +719,7 @@ function openNickWindow(nick) {
     const agyExe = resolveAgCliExe() || (fs.existsSync(status.PATHS.agy) ? status.PATHS.agy : 'agy');
     const extraEnv = { CLOUDSDK_CONFIG: profileDir };
     if (nick.gcpProject) extraEnv.GOOGLE_CLOUD_QUOTA_PROJECT = String(nick.gcpProject);
-    const r = openConsole('Antigravity ADC', agyExe, [], extraEnv);
+    const r = await openConsole('Antigravity ADC', agyExe, [], extraEnv);
     return {
       ...r,
       mode: 'ag-adc',
@@ -627,7 +742,7 @@ function openNickWindow(nick) {
     }
     if (authMode === 'codex-home' || (nick.profileDir && authMode !== 'codex-default' && !nick.isCurrent)) {
       const profileDir = resolveProfileDir(nick);
-      const r = openConsole('GPT Codex Profile', codexExe, [], { CODEX_HOME: profileDir });
+      const r = await openConsole('GPT Codex Profile', codexExe, [], { CODEX_HOME: profileDir });
       return {
         ...r,
         mode: 'codex-isolated',
@@ -635,7 +750,7 @@ function openNickWindow(nick) {
         hint: `Đã mở cửa sổ GPT · Codex độc lập cho ${display}.`,
       };
     }
-    const r = openConsole('GPT Codex', codexExe, []);
+    const r = await openConsole('GPT Codex', codexExe, []);
     return {
       ...r,
       mode: 'codex-default',
@@ -657,17 +772,18 @@ function openNickWindow(nick) {
  */
 async function surfaceLogin(provider, surface, info = {}) {
   const safeInfo = info && typeof info === 'object' ? info : {};
+  const safeProjectDir = typeof safeInfo.projectDir === 'string' ? safeInfo.projectDir : undefined;
   const key = `${provider}:${surface}`;
   switch (key) {
     case 'antigravity:ide':
     case 'claude:ide':
-      return openAgIde({ projectDir: safeInfo.projectDir });
+      return openAgIde({ projectDir: safeProjectDir });
     case 'antigravity:agent':
     case 'claude:agent':
       return openAgentApp();
     case 'antigravity:cli':
     case 'claude:cli':
-      return openAgCli({ projectDir: safeInfo.projectDir });
+      return openAgCli({ projectDir: safeProjectDir });
     case 'gpt:cli':
     case 'gpt:agent':
     case 'chatgpt:cli':
@@ -675,24 +791,24 @@ async function surfaceLogin(provider, surface, info = {}) {
     case 'chatgpt:ide':
     case 'codex:cli':
     case 'codex:agent':
-      return { ...loginCodex(), hint: 'Đăng nhập GPT · Codex trong cửa sổ vừa mở (app và CLI dùng chung đăng nhập).' };
+      return { ...(await loginCodex()), hint: 'Đăng nhập GPT · Codex trong cửa sổ vừa mở (app và CLI dùng chung đăng nhập).' };
     case 'gpt:ide':
     case 'codex:ide':
       if (!safeInfo.ideInstalled) {
         await openExternalSafe('https://marketplace.visualstudio.com/items?itemName=openai.chatgpt');
         return { ok: true, hint: 'Cài extension GPT · Codex cho IDE rồi bấm đăng nhập lại.' };
       }
-      return { ...loginCodex(), hint: 'Extension IDE dùng chung đăng nhập với GPT · Codex CLI.' };
+      return { ...(await loginCodex()), hint: 'Extension IDE dùng chung đăng nhập với GPT · Codex CLI.' };
     case 'github:cli':
     case 'github:agent': {
       const gh = await status.getGhStatus();
       if (gh.loggedIn && !safeInfo.forceRelogin) {
         return { ok: true, hint: `Đã kết nối tài khoản GitHub (${gh.account || 'OK'}) cho CLI & Văn phòng.` };
       }
-      return { ...loginGitHub(), hint: 'Mã một lần đã copy vào clipboard: trong cửa sổ bấm Enter, dán mã trên github.com và bấm Authorize.' };
+      return { ...(await loginGitHub()), hint: 'Mã một lần đã copy vào clipboard: trong cửa sổ bấm Enter, dán mã trên github.com và bấm Authorize.' };
     }
     case 'github:ide':
-      return { ...loginGitCredential(), hint: 'Đăng nhập GitHub cho git trong cửa sổ vừa mở.' };
+      return { ...(await loginGitCredential()), hint: 'Đăng nhập GitHub cho git trong cửa sổ vừa mở.' };
     default:
       throw new Error(`Không hỗ trợ ${key}`);
   }
@@ -807,7 +923,7 @@ async function loginNick(nick) {
   switch (nick.authMode) {
     case 'codex-default': {
       return {
-        ...loginCodex(),
+        ...(await loginCodex()),
         hint: 'Đã mở cửa sổ login cho GPT · Codex #1 (phiên mặc định ~/.codex).',
       };
     }
@@ -816,7 +932,7 @@ async function loginNick(nick) {
       const codexExe = status.resolveCodexBin();
       if (!codexExe) throw new Error('Không tìm thấy codex.exe');
       return {
-        ...openConsole('Dang nhap Nick Codex', codexExe, ['login'], { CODEX_HOME: profileDir }),
+        ...(await openConsole('Dang nhap Nick Codex', codexExe, ['login'], { CODEX_HOME: profileDir })),
         hint: 'Đã mở cửa sổ login cho GPT · Codex độc lập (cô lập qua CODEX_HOME riêng, chạy song song cùng Codex #1).',
       };
     }
@@ -840,7 +956,7 @@ async function loginNick(nick) {
         };
       }
       return {
-        ...openConsole('Dang nhap Google Cloud ADC', gcloudExe, ['auth', 'application-default', 'login'], { CLOUDSDK_CONFIG: profileDir }),
+        ...(await openConsole('Dang nhap Google Cloud ADC', gcloudExe, ['auth', 'application-default', 'login'], { CLOUDSDK_CONFIG: profileDir })),
         hint: 'Đăng nhập Google Cloud ADC trong cửa sổ vừa mở.',
       };
     }
@@ -852,7 +968,7 @@ async function loginNick(nick) {
         };
       } catch {
         return {
-          ...openAgCli(),
+          ...(await openAgCli()),
           hint: 'Làm theo hướng dẫn đăng nhập trong cửa sổ agy.',
         };
       }

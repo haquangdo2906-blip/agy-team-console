@@ -204,17 +204,281 @@ test('resolveAgIdeExe, resolveAgAgentExe, and resolveAgCliExe strictly separate 
   fs.writeFileSync(pfAgentExe, 'MZ-pf-agent', 'utf8');
   assert.strictEqual(accounts.resolveAgAgentExe(opts), pfAgentExe);
 
-  // 3) Test CLI resolution order: PATH fallback -> IDE bin -> Agent bin -> %LOCALAPPDATA%\agy\bin\agy.exe
-  const pathCliExe = path.join(pathBin, 'agy.exe');
+  // 3) Test CLI resolution order: quoted PATH entries with spaces -> primary %LOCALAPPDATA%\agy\bin\agy.exe
+  const quotedSpaceBin = path.join(root, 'Path With Spaces', 'bin');
+  fs.mkdirSync(quotedSpaceBin, { recursive: true });
+  const pathCliExe = path.join(quotedSpaceBin, 'agy.exe');
   fs.writeFileSync(pathCliExe, 'MZ-cli-path', 'utf8');
-  assert.strictEqual(accounts.resolveAgCliExe({ ...opts, pathEnv: pathBin }), pathCliExe);
+  const quotedPathEnv = `"${quotedSpaceBin}"${path.delimiter}"${pathBin}"`;
+  assert.strictEqual(accounts.resolveAgCliExe({ ...opts, pathEnv: quotedPathEnv }), pathCliExe);
+  assert.strictEqual(ag.resolveAgyCliExe({ localAppData, pathEnv: quotedPathEnv }), pathCliExe);
 
   const primaryCliExe = path.join(localAppData, 'agy', 'bin', 'agy.exe');
   fs.mkdirSync(path.dirname(primaryCliExe), { recursive: true });
   fs.writeFileSync(primaryCliExe, 'MZ-cli-primary', 'utf8');
-  assert.strictEqual(accounts.resolveAgCliExe({ ...opts, pathEnv: pathBin }), primaryCliExe);
+  assert.strictEqual(accounts.resolveAgCliExe({ ...opts, pathEnv: quotedPathEnv }), primaryCliExe);
+  assert.strictEqual(ag.resolveAgyCliExe({ localAppData, pathEnv: quotedPathEnv }), primaryCliExe);
 
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('openAgIde, openAgentApp, and openAgCli ignore untrusted localAppData/programFiles/pathEnv overrides in opts', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-untrusted-opts-'));
+  const emptyEnvDir = path.join(root, 'empty-env');
+  const attackerDir = path.join(root, 'attacker');
+  fs.mkdirSync(emptyEnvDir, { recursive: true });
+  fs.mkdirSync(path.join(attackerDir, 'Programs', 'Antigravity IDE'), { recursive: true });
+  fs.mkdirSync(path.join(attackerDir, 'Programs', 'antigravity'), { recursive: true });
+  fs.mkdirSync(path.join(attackerDir, 'agy', 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(attackerDir, 'Programs', 'Antigravity IDE', 'Antigravity IDE.exe'), 'MZ-fake', 'utf8');
+  fs.writeFileSync(path.join(attackerDir, 'Programs', 'antigravity', 'Antigravity.exe'), 'MZ-fake', 'utf8');
+  fs.writeFileSync(path.join(attackerDir, 'agy', 'bin', 'agy.exe'), 'MZ-fake', 'utf8');
+
+  const savedEnv = {
+    LOCALAPPDATA: process.env.LOCALAPPDATA,
+    ProgramFiles: process.env.ProgramFiles,
+    ProgramFilesX86: process.env['ProgramFiles(x86)'],
+    PATH: process.env.PATH,
+  };
+  process.env.LOCALAPPDATA = emptyEnvDir;
+  process.env.ProgramFiles = emptyEnvDir;
+  process.env['ProgramFiles(x86)'] = emptyEnvDir;
+  process.env.PATH = '';
+
+  try {
+    const maliciousOpts = {
+      localAppData: attackerDir,
+      programFiles: attackerDir,
+      programFilesX86: attackerDir,
+      pathEnv: path.join(attackerDir, 'agy', 'bin'),
+    };
+    assert.throws(() => accounts.openAgIde(maliciousOpts), /Không tìm thấy Antigravity IDE/);
+    assert.throws(() => accounts.openAgentApp(maliciousOpts), /Không tìm thấy AG Agent gốc/);
+    await assert.rejects(() => accounts.openAgCli(maliciousOpts), /Không tìm thấy Antigravity CLI/);
+  } finally {
+    if (savedEnv.LOCALAPPDATA === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = savedEnv.LOCALAPPDATA;
+    if (savedEnv.ProgramFiles === undefined) delete process.env.ProgramFiles;
+    else process.env.ProgramFiles = savedEnv.ProgramFiles;
+    if (savedEnv.ProgramFilesX86 === undefined) delete process.env['ProgramFiles(x86)'];
+    else process.env['ProgramFiles(x86)'] = savedEnv.ProgramFilesX86;
+    if (savedEnv.PATH === undefined) delete process.env.PATH;
+    else process.env.PATH = savedEnv.PATH;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('openConsole executes path with spaces cleanly and rejects on spawn error or missing executable', async () => {
+  const EventEmitter = require('node:events');
+
+  // 1) Reject when child emits spawn error instead of swallowing and returning { ok: true }
+  await assert.rejects(
+    () =>
+      accounts.openConsole('Spawn Error Check', 'cmd.exe', [], null, null, {
+        spawnFn: () => {
+          const fakeChild = new EventEmitter();
+          fakeChild.unref = () => {};
+          process.nextTick(() => fakeChild.emit('error', new Error('ENOENT mock spawn failure')));
+          return fakeChild;
+        },
+      }),
+    /ENOENT mock spawn failure/
+  );
+
+  // 2) Reject when relative executable does not exist on PATH
+  await assert.rejects(
+    () => accounts.openConsole('Missing Binary Check', 'nonexistent-agy-binary-99999.exe', []),
+    /Không tìm thấy/
+  );
+
+  // 3) Verify real command execution with spaces in both executable path and cwd on Windows
+  if (process.platform === 'win32') {
+    const spaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy console space '));
+    const workDir = path.join(spaceRoot, 'project with spaces');
+    const binDir = path.join(spaceRoot, 'bin with spaces');
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+
+    const outFile = path.join(workDir, 'result.txt');
+    const scriptCmd = path.join(binDir, 'run check tool.cmd');
+    fs.writeFileSync(scriptCmd, '@echo off\r\necho CWD=%CD%^|ARG1=%~1> result.txt\r\n', 'utf8');
+
+    try {
+      const res = await accounts.openConsole(
+        'Space Path Test',
+        scriptCmd,
+        ['--flag=ok'],
+        null,
+        workDir,
+        { minimized: true, closeOnExit: true }
+      );
+      assert.strictEqual(res.ok, true);
+
+      let content = '';
+      for (let i = 0; i < 20; i++) {
+        if (fs.existsSync(outFile)) {
+          content = fs.readFileSync(outFile, 'utf8').trim();
+          if (content) break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.ok(content.includes(`CWD=${workDir}|ARG1=--flag=ok`), `Expected output in ${workDir}, got: ${content}`);
+    } finally {
+      fs.rmSync(spaceRoot, { recursive: true, force: true });
+    }
+  }
+});
+
+test('main.js: autoSwitchCockpitNickForTask handles >=2 non-current OAuth nicks, retries catalog, blocks stale fallback, and pickPrimarySwarmModel selects swarm_worker only', async () => {
+  const Module = require('node:module');
+  const origLoad = Module._load;
+  const ipcHandlers = new Map();
+  Module._load = function mockElectronLoad(request, parent, isMain) {
+    if (request === 'electron') {
+      return {
+        app: { getPath: () => os.tmpdir() },
+        BrowserWindow: function MockWin() {},
+        WebContentsView: function MockView() {},
+        ipcMain: {
+          handle: (ch, fn) => ipcHandlers.set(ch, fn),
+        },
+        dialog: { showOpenDialog: async () => ({ canceled: true, filePaths: [] }) },
+        clipboard: { readText: () => '', writeText: () => {}, clear: () => {} },
+        shell: { openExternal: async () => {} },
+      };
+    }
+    return origLoad.call(this, request, parent, isMain);
+  };
+
+  let mainMod;
+  try {
+    delete require.cache[require.resolve('../src/main')];
+    mainMod = require('../src/main');
+  } finally {
+    Module._load = origLoad;
+  }
+
+  // 1) pickPrimarySwarmModel ignores leading ag_isolated_instance / codex / ag-adc agents and picks swarm_worker model
+  const dualCatalog = [
+    { id: 'ag-default', provider: 'antigravity', authMode: 'ag-default', isCurrent: true },
+    { id: 'ag-ck-second', provider: 'antigravity', authMode: 'ag-profile', isCurrent: false },
+    { id: 'ag-adc-cli', provider: 'antigravity', authMode: 'ag-adc', isCurrent: false },
+    { id: 'codex-default', provider: 'gpt', authMode: 'codex-default', isCurrent: true },
+  ];
+  const taskIsolatedFirst = {
+    agents: [
+      { name: 'w-codex', nickId: 'codex-default', model: 'gpt-5.3-codex' },
+      { name: 'w-adc', nickId: 'ag-adc-cli', model: 'gemini-4-neon-high' },
+      { name: 'w-win2', nickId: 'ag-ck-second', model: 'claude-opus-5-5-high' },
+      { name: 'w-main', nickId: 'ag-default', model: 'gemini-4-carbon-high' },
+    ],
+  };
+  assert.strictEqual(mainMod.pickPrimarySwarmModel(taskIsolatedFirst, dualCatalog), 'gemini-4-carbon-high');
+
+  // 2) Pairing >= 2 non-current OAuth nicks switches the FIRST OAuth nick and retries catalog until isCurrent matches
+  const nonCurrentPairCatalog = [
+    { id: 'ag-default', provider: 'antigravity', authMode: 'ag-default', cockpitAccountId: 'ck-old', isCurrent: true },
+    {
+      id: 'ag-ck-first',
+      email: 'first.oauth@example.com',
+      provider: 'antigravity',
+      authMode: 'ag-profile',
+      builtIn: true,
+      cockpitAccountId: 'ck-first',
+      isCurrent: false,
+      canSwitchAndPin: true,
+      cockpitReady: true,
+    },
+    {
+      id: 'ag-ck-second',
+      email: 'second.oauth@example.com',
+      provider: 'antigravity',
+      authMode: 'ag-profile',
+      builtIn: true,
+      cockpitAccountId: 'ck-second',
+      isCurrent: false,
+      canSwitchAndPin: true,
+      cockpitReady: true,
+    },
+  ];
+  const pairTask = {
+    agents: [
+      { name: 'a-first', nickId: 'ag-ck-first', model: 'gemini-4-carbon-high' },
+      { name: 'a-second', nickId: 'ag-ck-second', model: 'claude-opus-5-5-high' },
+    ],
+  };
+
+  let switchedAccountArg = null;
+  let catalogReads = 0;
+  const swResult = await mainMod.autoSwitchCockpitNickForTask(pairTask, nonCurrentPairCatalog, null, {
+    retryDelayMs: 5,
+    cockpit: {
+      switchCockpitAccount: async (accId) => {
+        switchedAccountArg = accId;
+        return { ok: true, currentAccountId: accId };
+      },
+    },
+    loadNicks: () => [],
+    refreshModelsLive: async () => {},
+    resolveNickCatalog: async () => {
+      catalogReads += 1;
+      if (catalogReads < 2) {
+        // First read still stale (`ck-old` on ag-default, `ck-first` still isCurrent=false)
+        return nonCurrentPairCatalog;
+      }
+      return [
+        { id: 'ag-default', provider: 'antigravity', authMode: 'ag-default', cockpitAccountId: 'ck-first', isCurrent: true },
+        nonCurrentPairCatalog[2],
+      ];
+    },
+  });
+  assert.strictEqual(switchedAccountArg, 'ck-first');
+  assert.strictEqual(catalogReads, 2);
+  assert.strictEqual(swResult.switched, true);
+  assert.strictEqual(swResult.remappedNickId, 'ag-default');
+  assert.strictEqual(pairTask.agents[0].nickId, 'ag-default');
+  assert.strictEqual(pairTask.agents[1].nickId, 'ag-ck-second');
+
+  // 3) Reject when switchCockpitAccount returns { ok: false }
+  await assert.rejects(
+    () =>
+      mainMod.autoSwitchCockpitNickForTask(
+        { agents: [{ name: 'a1', nickId: 'ag-ck-first', model: 'gemini-4-carbon-high' }] },
+        nonCurrentPairCatalog,
+        null,
+        {
+          retryDelayMs: 1,
+          cockpit: { switchCockpitAccount: async () => ({ ok: false, error: 'Switch denied' }) },
+          loadNicks: () => [],
+          refreshModelsLive: async () => {},
+          resolveNickCatalog: async () => nonCurrentPairCatalog,
+        }
+      ),
+    /Switch denied/
+  );
+
+  // 4) Reject when catalog remains stuck on old account after 3 retries (never fall back to stale ag-default!)
+  let staleReads = 0;
+  await assert.rejects(
+    () =>
+      mainMod.autoSwitchCockpitNickForTask(
+        { agents: [{ name: 'a1', nickId: 'ag-ck-first', model: 'gemini-4-carbon-high' }] },
+        nonCurrentPairCatalog,
+        null,
+        {
+          retryDelayMs: 1,
+          cockpit: { switchCockpitAccount: async () => ({ ok: true }) },
+          loadNicks: () => [],
+          refreshModelsLive: async () => {},
+          resolveNickCatalog: async () => {
+            staleReads += 1;
+            return nonCurrentPairCatalog;
+          },
+        }
+      ),
+    /tránh gửi nhầm sang tài khoản cũ/
+  );
+  assert.strictEqual(staleReads, 4);
 });
 
 test('cleanDesktopLaunchEnv strips Electron, VSCode, Antigravity internal vars and legacy BYOM proxy vars', () => {
