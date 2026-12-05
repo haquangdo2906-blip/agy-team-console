@@ -9,8 +9,8 @@ Bảng điều phối đa tài khoản & đa mô hình (**Antigravity: Gemini ·
 ## Tải ứng dụng (Windows x64 · v1.0.0)
 
 - **Trang chủ sản phẩm & tải về:** <https://haquangdo2906-blip.github.io/agy-team-console/>
-- **Link tải trực tiếp bản đóng gói (`.zip`, ~151.4 MB):** [**Tải AGY-Team-Console-win32-x64.zip**](https://github.com/haquangdo2906-blip/agy-team-console/releases/latest/download/AGY-Team-Console-win32-x64.zip)
-- **SHA-256:** `b3d7b7c97b5b8911cdf503233201b5936c0aa9526a68032f57c5b75e2d569173`
+- **Link tải trực tiếp bản đóng gói (`.zip`, ~151.5 MB):** [**Tải AGY-Team-Console-win32-x64.zip**](https://github.com/haquangdo2906-blip/agy-team-console/releases/latest/download/AGY-Team-Console-win32-x64.zip)
+- **SHA-256:** `abd44ad83ce520d402af022cd7bfee9a7caa321b588e340d6f97c7a6818381db`
 - **Tất cả bản phát hành:** <https://github.com/haquangdo2906-blip/agy-team-console/releases/latest>
 
 > Giải nén gói `.zip` và chạy `AGY Team Console.exe`. Ứng dụng tự động phát hiện tất cả tiến trình **Antigravity Daemon** đang chạy theo từng email (`ls-daemon-registry`) và giữ kết nối **Cockpit Tools WebSocket** thường trực để tự động bơm lệnh vào cả cửa sổ chính lẫn cửa sổ phụ.
