@@ -27,7 +27,9 @@ const eventBus = tryRequireModule('../src/core/event-bus');
 const lsDaemonRegistry = tryRequireModule('../src/providers/ls-daemon-registry');
 const multiDispatch = tryRequireModule('../src/orchestrator/multi-dispatch');
 const sessionWatcher = tryRequireModule('../src/orchestrator/session-watcher');
+const registerIpcMod = tryRequireModule('../src/ipc/register-ipc');
 const store = require('../src/lib/store');
+const swarm = require('../src/lib/swarm');
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
@@ -162,11 +164,18 @@ test(
         assert.ok(byKey.has('antigravityUnifiedStateSync.enterprisePreferences'));
         const authStatus = JSON.parse(String(byKey.get('antigravityAuthStatus')));
         assert.strictEqual(authStatus.email, personalGmail);
+        // #9: Dynamic Protobuf varint length for `g1-ultra-tier` (13 bytes, never hardcoded 0x12)
+        const tierProtoBuf = Buffer.from(authStatus.userStatusProtoBinaryBase64, 'base64');
+        assert.strictEqual(tierProtoBuf[0], 0x0a);
+        const lenDec = vscdbInjector.readVarint(tierProtoBuf, 1);
+        assert.strictEqual(lenDec.value, 'g1-ultra-tier'.length);
+        assert.strictEqual(tierProtoBuf.subarray(lenDec.nextOffset).toString('utf8'), 'g1-ultra-tier');
       } finally {
         db.close();
       }
 
-      // Workspace/custom domain retains isGcpTos: true
+      // Workspace/custom domain with long tier (> 18 bytes) uses exact varint length and retains isGcpTos: true
+      const longTier = 'custom-enterprise-tier-v2';
       const corpRes = vscdbInjector.injectAccountToProfile(
         path.join(tmpDir, 'corp'),
         {
@@ -176,12 +185,24 @@ test(
           refreshToken: expectedRefresh,
           expiryTimestamp: 1796500000,
           isGcpTos: true,
-          subscriptionTier: 'g1-pro-tier',
+          subscriptionTier: longTier,
         },
         { copyTemplate: false }
       );
       assert.strictEqual(corpRes.ok, true);
       assert.strictEqual(corpRes.isGcpTos, true);
+      const dbCorp = new DatabaseSync(corpRes.dbPath, { readOnly: true });
+      try {
+        const corpRow = dbCorp.prepare("SELECT value FROM ItemTable WHERE key = 'antigravityAuthStatus'").get();
+        const corpAuth = JSON.parse(String(corpRow.value));
+        const corpProto = Buffer.from(corpAuth.userStatusProtoBinaryBase64, 'base64');
+        assert.strictEqual(corpProto[0], 0x0a);
+        const corpLen = vscdbInjector.readVarint(corpProto, 1);
+        assert.strictEqual(corpLen.value, Buffer.byteLength(longTier));
+        assert.strictEqual(corpProto.subarray(corpLen.nextOffset).toString('utf8'), longTier);
+      } finally {
+        dbCorp.close();
+      }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -310,8 +331,17 @@ test(
     });
 
     try {
+      // #1: Boolean automation readiness contract (never leaks raw auth_token)
+      const autoSt = cockpitWsClient.getAutomationStatus({ cockpitDir: ckDir });
+      assert.strictEqual(autoSt.connected, true);
+      assert.strictEqual(autoSt.hasAuthToken, true);
+      assert.strictEqual(autoSt.canAutomate, true);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(autoSt, 'authToken'), false);
+      assert.strictEqual(cockpitWsClient.hasAutomationReady({ cockpitDir: ckDir }), true);
+
       const connected = await client.connect();
       assert.strictEqual(connected, true);
+      assert.strictEqual(client.hasAutomationReady({ cockpitDir: ckDir }), true);
 
       const tokRes = await client.getAccountsWithTokens();
       assert.strictEqual(tokRes.ok, true);
@@ -331,6 +361,46 @@ test(
       assert.strictEqual(sentAuto.payload.authToken, authToken);
       assert.strictEqual(sentAuto.payload.command.operation, 'quota');
       assert.strictEqual(sentAuto.payload.command.refresh, true);
+
+      // #1: registerIpc nicks:refreshQuota reads boolean readiness contract even without authToken on readServerConfig
+      if (registerIpcMod) {
+        const handlers = new Map();
+        const mainHtml = path.join(__dirname, '..', 'src', 'renderer', 'index.html');
+        const fakeUrl = require('node:url').pathToFileURL(mainHtml).href;
+        const fakeWin = {
+          isDestroyed: () => false,
+          webContents: { isDestroyed: () => false, mainFrame: { url: fakeUrl }, send: () => {} },
+        };
+        fakeWin.webContents.mainFrame.url = fakeUrl;
+        const autoCalls = [];
+        const dispose = registerIpcMod.registerIpc({
+          electron: {
+            ipcMain: { handle: (ch, fn) => handlers.set(ch, fn), removeHandler: (ch) => handlers.delete(ch) },
+            dialog: {},
+            clipboard: { writeText: () => {} },
+            shell: {},
+          },
+          getMainWin: () => fakeWin,
+          cockpitWsClient: {
+            hasAutomationReady: () => true,
+            getAutomationStatus: () => ({ connected: true, hasAuthToken: true, canAutomate: true }),
+            sendAutomation: async (cmd) => {
+              autoCalls.push(cmd);
+              return { ok: true };
+            },
+          },
+          eventBus: { onStateEvent: () => () => {}, emitStateEvent: () => {} },
+        });
+        try {
+          const fakeEvent = { sender: fakeWin.webContents, senderFrame: fakeWin.webContents.mainFrame };
+          const refreshFn = handlers.get('nicks:refreshQuota');
+          assert.ok(typeof refreshFn === 'function');
+          await refreshFn(fakeEvent, '');
+          assert.ok(autoCalls.some((c) => c.operation === 'quota' && c.platform === 'antigravity' && c.refresh === true));
+        } finally {
+          dispose();
+        }
+      }
 
       // Server pushes event.data_changed & event.account_switched
       const serverSock = [...sockets][0];
@@ -427,6 +497,28 @@ test(
       const writtenAlpha = JSON.parse(fs.readFileSync(path.join(targetHome, 'auth.json'), 'utf8'));
       assert.strictEqual(writtenAlpha.tokens.refresh_token, 'RT_ROTATED_NEW');
       assert.strictEqual(writtenAlpha.tokens.access_token, 'AT_ROTATED_NEW');
+
+      // #6: Vault must NOT be overwritten by older incoming token, and sync switchCodexAuthFromProfile snapshots outgoing first!
+      const alphaSnapAfterStale = codexManager.readCodexVaultSnapshot('alpha@example.com', { vaultDir });
+      assert.strictEqual(alphaSnapAfterStale.auth.tokens.refresh_token, 'RT_ROTATED_NEW');
+      fs.writeFileSync(
+        path.join(targetHome, 'auth.json'),
+        JSON.stringify({
+          last_refresh: '2026-12-05T14:00:00Z',
+          tokens: {
+            id_token: makeJwt('alpha@example.com'),
+            access_token: 'AT_ROTATED_SYNC',
+            refresh_token: 'RT_ROTATED_SYNC',
+          },
+        }),
+        'utf8'
+      );
+      const syncSw = codexManager.switchCodexAuthFromProfile(profileB, targetHome, { vaultDir });
+      assert.strictEqual(syncSw.ok, true);
+      assert.strictEqual(
+        codexManager.readCodexVaultSnapshot('alpha@example.com', { vaultDir }).auth.tokens.refresh_token,
+        'RT_ROTATED_SYNC'
+      );
 
       // Shared asset sync: AGENTS.md, rules/, skills/ copied without overwriting auth.json or newer files
       const defaultHome = path.join(tmpRoot, 'default-codex');
@@ -623,6 +715,106 @@ test(
 
       const seededDbPath = path.join(betaProfileDir, 'User', 'globalStorage', 'state.vscdb');
       assert.strictEqual(vscdbInjector.extractRefreshTokenFromVscdb(seededDbPath), '1//BETA_SEEDED_REFRESH');
+      assert.ok(res.primary && res.primary.pushed === true && res.primary.conversationId === res.conversationId);
+      assert.ok(Array.isArray(res.secondary) && res.secondary.length === 1 && res.secondary[0].pushed === true);
+      assert.ok(res.task.primarySession && res.task.primarySession.daemonPid === process.pid);
+      assert.strictEqual(res.task.runVersion, 1);
+      assert.ok(typeof res.task.runStartedAt === 'string' && res.task.runStartedAt.length > 10);
+
+      // #2 & #12: Partial failure saves secondarySessions + retry skips already-confirmed secondary window!
+      let persistedTask = null;
+      const partialRes = await multiDispatch.dispatchChatCore(
+        {
+          title: 'Partial Failure Then Retry',
+          project: projDir,
+          agents: [
+            { name: 'lead-a', nickId: 'ag-default', model: 'gemini-4-hydrogen-high', mission: 'Build backend' },
+            { name: 'lead-b', nickId: 'ag-ck-beta', model: 'claude-opus-5-5-high', mission: 'Build UI' },
+          ],
+        },
+        {
+          selftest: true,
+          daemonDir,
+          env: {},
+          secondaryWaitTimeoutMs: 1000,
+          secondaryWaitPollMs: 50,
+          status: {
+            resolveNickCatalog: async () => catalog,
+            redactSecrets: (s) => String(s || ''),
+            getCodexStatus: async () => ({ loggedIn: false }),
+          },
+          store: {
+            ...store,
+            loadNicks: () => [],
+            loadModels: () => ({ models: [{ id: 'gemini-4-hydrogen-high' }, { id: 'claude-opus-5-5-high' }] }),
+            availableModels: (ms) => ms,
+            upsertTask: (t) => {
+              persistedTask = t;
+              return t;
+            },
+            loadTasks: () => (persistedTask ? [persistedTask] : []),
+            saveTasks: (arr) => {
+              persistedTask = arr[0] || persistedTask;
+              return arr;
+            },
+          },
+          cockpit: { switchCockpitAccount: async () => ({ ok: true }) },
+          ag: {
+            ...lsDaemonRegistry,
+            dispatchPromptToChat: async () => {
+              throw new Error('Primary daemon offline');
+            },
+          },
+          lsDaemonRegistry,
+        }
+      );
+      assert.strictEqual(partialRes.pushed, false);
+      assert.strictEqual(partialRes.primary.pushed, false);
+      assert.match(partialRes.primary.error, /Primary daemon offline/);
+      assert.strictEqual(partialRes.secondary.length, 1);
+      assert.strictEqual(partialRes.secondary[0].pushed, true);
+      assert.strictEqual(persistedTask.secondarySessions.length, 1);
+      assert.strictEqual(persistedTask.secondarySessions[0].pushed, true);
+      assert.strictEqual(persistedTask.primarySession.pushed, false);
+      assert.strictEqual(betaCalls.length, 2);
+
+      // Retry on persistedTask: primary now succeeds, secondary (already confirmed) is NOT re-dispatched!
+      const retryRes = await multiDispatch.dispatchChatCore(persistedTask, {
+        selftest: true,
+        daemonDir,
+        env: {},
+        secondaryWaitTimeoutMs: 1000,
+        secondaryWaitPollMs: 50,
+        status: {
+          resolveNickCatalog: async () => catalog,
+          redactSecrets: (s) => String(s || ''),
+          getCodexStatus: async () => ({ loggedIn: false }),
+        },
+        store: {
+          ...store,
+          loadNicks: () => [],
+          loadModels: () => ({ models: [{ id: 'gemini-4-hydrogen-high' }, { id: 'claude-opus-5-5-high' }] }),
+          availableModels: (ms) => ms,
+          upsertTask: (t) => {
+            persistedTask = t;
+            return t;
+          },
+          loadTasks: () => (persistedTask ? [persistedTask] : []),
+          saveTasks: (arr) => {
+            persistedTask = arr[0] || persistedTask;
+            return arr;
+          },
+        },
+        cockpit: { switchCockpitAccount: async () => ({ ok: true }) },
+        lsDaemonRegistry,
+        ag: lsDaemonRegistry,
+      });
+      assert.strictEqual(retryRes.primary.pushed, true);
+      assert.strictEqual(retryRes.secondary[0].pushed, true);
+      assert.strictEqual(retryRes.secondary[0].conversationId, partialRes.secondary[0].conversationId);
+      assert.strictEqual(betaCalls.length, 2, 'Confirmed secondary session must not be re-dispatched on partial retry');
+      assert.strictEqual(alphaCalls.length, 2);
+      assert.strictEqual(retryRes.runVersion, 2);
     } finally {
       await alphaSrv.close();
       await betaSrv.close();
@@ -704,6 +896,155 @@ test(
     } finally {
       watcher.stop();
       await srv.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }
+);
+
+test(
+  '6. session-watcher Round 2 (#3, #4, #5): requires all sessions terminal, ignores stale [done], enforces PID/email pinning & CAS guard',
+  { skip: !sessionWatcher || !lsDaemonRegistry ? 'src/orchestrator/session-watcher.js not merged in this worktree' : false },
+  async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'v100-watcher-r2-'));
+    const daemonDir = path.join(tmpRoot, 'daemon');
+    const brainRoot = path.join(tmpRoot, 'brain');
+    fs.mkdirSync(daemonDir, { recursive: true });
+    fs.mkdirSync(brainRoot, { recursive: true });
+
+    let stateA = 'RUN_STATE_RUNNING';
+    let stateB = 'RUN_STATE_RUNNING';
+    let failB = false;
+    const srvA = startLoopbackDaemonMock({ email: 'alpha@example.com', getRunStateFn: () => stateA });
+    const srvB = startLoopbackDaemonMock({
+      email: 'beta@example.com',
+      getRunStateFn: () => {
+        if (failB) throw new Error('simulated drop');
+        return stateB;
+      },
+    });
+    const portA = await srvA.listen();
+    const portB = await srvB.listen();
+
+    fs.writeFileSync(
+      path.join(daemonDir, 'hub_a.json'),
+      JSON.stringify({ pid: process.pid, httpPort: portA, csrfToken: 'csrf-a' }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(daemonDir, 'hub_b.json'),
+      JSON.stringify({ pid: process.pid, httpPort: portB, csrfToken: 'csrf-b' }),
+      'utf8'
+    );
+
+    // Plant a stale [done] message BEFORE runStartedAt on the swarm board (#3)
+    const convA = 'conv-dual-a';
+    const swarmDir = path.join(brainRoot, convA, '.system_generated', 'swarm');
+    fs.mkdirSync(swarmDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(swarmDir, 'board.json'),
+      JSON.stringify({
+        messages: [
+          { seq: 1, agent: 'coordinator', text: '@all [done] old run finished', time: '2026-12-05T08:00:00.000Z' },
+        ],
+      }),
+      'utf8'
+    );
+    assert.strictEqual(
+      swarm.inspectSwarmProgress(brainRoot, convA, 0, { minTime: '2026-12-05T10:00:00.000Z' }).hasCoordinatorDone,
+      false
+    );
+
+    let storedTask = {
+      id: 'task-dual-watch',
+      title: 'Dual Watch',
+      status: 'running',
+      conversationId: convA,
+      runVersion: 1,
+      runStartedAt: '2026-12-05T10:00:00.000Z',
+      updatedAt: '2026-12-05T10:00:00.000Z',
+      primarySession: { nickId: 'ag-default', email: 'alpha@example.com', daemonPid: process.pid, conversationId: convA, pushed: true },
+      secondarySessions: [
+        { nickId: 'ag-ck-beta', email: 'beta@example.com', daemonPid: process.pid, conversationId: 'conv-dual-b', pushed: true },
+      ],
+    };
+
+    try {
+      const watcher = sessionWatcher.createSessionWatcher({
+        daemonDir,
+        brainRoot,
+        env: {},
+        lsDaemonRegistry,
+        swarm,
+        store: {
+          loadTasks: () => [storedTask],
+          upsertTask: (p) => {
+            storedTask = { ...storedTask, ...p };
+            return storedTask;
+          },
+        },
+      });
+
+      // Poll 1: Both running
+      await watcher.pollOnce();
+      assert.strictEqual(storedTask.status, 'running');
+
+      // Poll 2 (#3): Primary IDLE, secondary still RUNNING -> MUST stay running!
+      stateA = 'RUN_STATE_IDLE';
+      await watcher.pollOnce();
+      assert.strictEqual(storedTask.status, 'running');
+
+      // Poll 3 (#3 + #5): Secondary becomes unreachable / missing daemon -> MUST stay running (never poll wrong daemon or assume done)!
+      failB = true;
+      await srvB.close();
+      fs.unlinkSync(path.join(daemonDir, 'hub_b.json'));
+      await watcher.pollOnce();
+      assert.strictEqual(storedTask.status, 'running');
+
+      // #4: CAS guard aborts stale commit when task runVersion/updatedAt changed concurrently mid-poll
+      let mutatedDuringPoll = false;
+      const casWatcher = sessionWatcher.createSessionWatcher({
+        daemonDir,
+        brainRoot,
+        env: {},
+        swarm,
+        lsDaemonRegistry: {
+          listActiveDaemonsWithIdentity: async () => [{ daemonPid: process.pid, ok: true, email: 'alpha@example.com', conn: { address: `127.0.0.1:${portA}`, csrfToken: 'csrf-a' } }],
+          getRunState: async () => {
+            if (stateA === 'RUN_STATE_IDLE' && !mutatedDuringPoll) {
+              mutatedDuringPoll = true;
+              // Simulate concurrent re-dispatch bumping runVersion while RPC was in flight
+              storedTask = { ...storedTask, runVersion: 2, updatedAt: '2026-12-05T10:05:00.000Z' };
+            }
+            return { runState: stateA };
+          },
+        },
+        store: {
+          loadTasks: () => [storedTask],
+          upsertTask: () => {
+            throw new Error('upsertTask MUST NOT be called when CAS runVersion mismatches');
+          },
+        },
+      });
+
+      storedTask = {
+        ...storedTask,
+        secondarySessions: [],
+        runVersion: 1,
+        updatedAt: '2026-12-05T10:00:00.000Z',
+      };
+      stateA = 'RUN_STATE_RUNNING';
+      await casWatcher.pollOnce();
+      stateA = 'RUN_STATE_IDLE';
+      await casWatcher.pollOnce();
+      assert.strictEqual(storedTask.status, 'running');
+      assert.strictEqual(storedTask.runVersion, 2);
+    } finally {
+      await srvA.close();
+      try {
+        await srvB.close();
+      } catch {
+        // already closed
+      }
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   }

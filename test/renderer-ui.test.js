@@ -626,6 +626,51 @@ test(
     assert.strictEqual(root.querySelector('#d-agents').getAttribute('style'), null);
     assert.ok(documentMock.adoptedStyleSheets.length >= 1);
     assert.match(documentMock.adoptedStyleSheets[0].cssText, /--agent-tile-min/);
+
+    // #12: formatDispatchToast handles { primary, secondary } outcomes accurately
+    const toastCases = vm.runInContext(`
+      (() => {
+        const winPlanDual = { acc1: { id: 'ag-default' }, secondaryAgNicks: [{ id: 'ag-ck-beta', email: 'beta@example.com' }] };
+        const winPlanIsoOnly = { acc1: null, secondaryAgNicks: [{ id: 'ag-ck-beta', email: 'beta@example.com' }] };
+        const bothOk = AGY.boardView.formatDispatchToast(
+          { primary: { ok: true, pushed: true }, secondary: [{ email: 'beta@example.com', pushed: true }] },
+          winPlanDual,
+          {},
+          'genz'
+        );
+        const partialSecFail = AGY.boardView.formatDispatchToast(
+          { primary: { ok: true, pushed: true }, secondary: [{ email: 'beta@example.com', pushed: false, error: 'Timeout' }] },
+          winPlanDual,
+          {},
+          'genz'
+        );
+        const primaryFailSecOk = AGY.boardView.formatDispatchToast(
+          { primary: { ok: false, pushed: false, error: 'Daemon offline' }, secondary: [{ email: 'beta@example.com', pushed: true }] },
+          winPlanDual,
+          {},
+          'genz'
+        );
+        const secOnlyOk = AGY.boardView.formatDispatchToast(
+          { primary: { ok: true, pushed: false, mode: 'isolated-only' }, secondary: [{ email: 'beta@example.com', pushed: true }] },
+          winPlanIsoOnly,
+          {},
+          'genz'
+        );
+        const bothFail = AGY.boardView.formatDispatchToast(
+          { primary: { ok: false, pushed: false, error: 'No daemon' }, secondary: [{ email: 'beta@example.com', pushed: false, error: 'No token' }] },
+          winPlanDual,
+          {},
+          'genz'
+        );
+        return { bothOk, partialSecFail, primaryFailSecOk, secOnlyOk, bothFail };
+      })()
+    `, ctx);
+    assert.match(toastCases.bothOk, /song song cả cửa sổ chính lẫn 1 cửa sổ AG phụ/);
+    assert.match(toastCases.partialSecFail, /beta@example\.com \(Timeout\)/);
+    assert.match(toastCases.primaryFailSecOk, /cửa sổ AG phụ.*beta@example\.com/);
+    assert.match(toastCases.primaryFailSecOk, /Daemon offline/);
+    assert.match(toastCases.secOnlyOk, /cửa sổ Antigravity độc lập/);
+    assert.match(toastCases.bothFail, /copy sẵn prompt|clipboard/i);
   }
 );
 
