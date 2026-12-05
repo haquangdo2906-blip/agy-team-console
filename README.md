@@ -10,7 +10,7 @@ Bảng điều phối đa tài khoản & đa mô hình (**Antigravity: Gemini ·
 
 - **Trang chủ sản phẩm & tải về:** <https://haquangdo2906-blip.github.io/agy-team-console/>
 - **Link tải trực tiếp bản đóng gói (`.zip`, ~151.4 MB):** [**Tải AGY-Team-Console-win32-x64.zip**](https://github.com/haquangdo2906-blip/agy-team-console/releases/latest/download/AGY-Team-Console-win32-x64.zip)
-- **SHA-256:** `7551fd6f2fc40d7a319247b89ebdd53ad81a7ca18cb1c95b40358d08115f9827`
+- **SHA-256:** `b3d7b7c97b5b8911cdf503233201b5936c0aa9526a68032f57c5b75e2d569173`
 - **Tất cả bản phát hành:** <https://github.com/haquangdo2906-blip/agy-team-console/releases/latest>
 
 > Giải nén gói `.zip` và chạy `AGY Team Console.exe`. Ứng dụng tự động phát hiện tiến trình **Antigravity Daemon** đang chạy trên máy để bật trạng thái **`AG Trực tiếp`** và đẩy thẳng lệnh vào khung chat mà không cần cấu hình biến môi trường thủ công.
