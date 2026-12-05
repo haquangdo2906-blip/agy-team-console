@@ -4,305 +4,54 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+const atomicStore = require('../core/atomic-store');
+const schema = require('../core/schema');
+
 const DATA_DIR = process.env.AGY_TEAM_DATA || path.join(os.homedir(), '.agy-team');
 const FILES = {
   tasks: path.join(DATA_DIR, 'tasks.json'),
   models: path.join(DATA_DIR, 'models.json'),
   nicks: path.join(DATA_DIR, 'nicks.json'),
 };
-const STATUSES = ['todo', 'running', 'done'];
-const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 
-const NICK_PROVIDERS = ['antigravity', 'gpt', 'claude'];
-const NICK_AUTH_MODES = ['ag-default', 'ag-profile', 'ag-adc', 'codex-default', 'codex-home', 'ag-windows-user'];
-const NICK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
-
-const MAX_RENAME_ATTEMPTS = 6;
-
-const BLOCKED_BRAND_RE = /bdv?devlab/i;
-const BLOCKED_NICK_IDS = new Set(['bddevlab', 'bdvdevlab', 'chatgpt1', 'gpt-5812f5', '5812f5']);
-const BLOCKED_NICK_LABELS_RE = /\bbddevlab\b|\bbdvdevlab\b|\bchatgpt\s*1\b|^nick\s+chatgpt\s*1$|^nick\s+api\s*\(byom\)$/i;
-
-function normalizeDriveLetter(p) {
-  return process.platform === 'win32' ? String(p).replace(/^[a-z]:/, (m) => m.toUpperCase()) : String(p);
-}
-
-function isSubPath(parentPath, childPath) {
-  const p = normalizeDriveLetter(parentPath);
-  const c = normalizeDriveLetter(childPath);
-  const rel = path.relative(p, c);
-  return Boolean(rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !rel.startsWith('../') && !path.isAbsolute(rel));
-}
-
-function resolveRealWithMissingTail(targetPath) {
-  const resolved = path.resolve(targetPath);
-  let probe = resolved;
-  for (;;) {
-    let st = null;
-    try {
-      st = fs.lstatSync(probe);
-    } catch (err) {
-      if (err && err.code === 'ENOENT') st = null;
-      else throw err;
-    }
-    if (st) {
-      const realProbe = fs.realpathSync(probe);
-      const tail = path.relative(probe, resolved);
-      return tail ? path.join(realProbe, tail) : realProbe;
-    }
-    const parent = path.dirname(probe);
-    if (parent === probe) return resolved;
-    probe = parent;
-  }
-}
-
-/**
- * Verify that `targetDir` is lexically inside `nicksRoot` AND that the nearest existing
- * ancestor of `targetDir` resolves via `fs.realpathSync` strictly inside `fs.realpathSync(nicksRoot)`
- * BEFORE any directory creation takes place. Returns the canonical effective real path.
- */
-function verifySafeNickPath(nicksRoot, targetDir) {
-  if (!nicksRoot || typeof nicksRoot !== 'string' || !targetDir || typeof targetDir !== 'string') {
-    throw new Error('Đường dẫn kiểm tra nick không hợp lệ');
-  }
-  const resolvedRoot = path.resolve(nicksRoot);
-  const resolvedTarget = path.resolve(targetDir);
-  if (!isSubPath(resolvedRoot, resolvedTarget)) {
-    throw new Error('Đường dẫn profile nick nằm ngoài thư mục gốc nicks');
-  }
-
-  let realRoot;
-  try {
-    realRoot = resolveRealWithMissingTail(resolvedRoot);
-  } catch {
-    throw new Error('Không xác minh được đường dẫn thực của thư mục gốc nicks');
-  }
-
-  let probe = resolvedTarget;
-  for (;;) {
-    let st = null;
-    try {
-      st = fs.lstatSync(probe);
-    } catch (err) {
-      if (err && err.code === 'ENOENT') st = null;
-      else throw err;
-    }
-    if (st) {
-      let realProbe;
-      try {
-        realProbe = fs.realpathSync(probe);
-      } catch {
-        throw new Error('Đường dẫn nick chứa symlink/junction lỗi không hợp lệ');
-      }
-      if (isSubPath(resolvedRoot, probe)) {
-        if (!isSubPath(realRoot, realProbe)) {
-          throw new Error('Đường dẫn thực của tổ tiên profile nick trỏ ra ngoài thư mục nicks cho phép');
-        }
-      } else {
-        const expectedRealRoot = probe === resolvedRoot ? realProbe : path.join(realProbe, path.relative(probe, resolvedRoot));
-        const sameRoot =
-          process.platform === 'win32'
-            ? expectedRealRoot.toLowerCase() === realRoot.toLowerCase()
-            : expectedRealRoot === realRoot;
-        if (!sameRoot) {
-          throw new Error('Thư mục gốc nicks không khớp đường dẫn thực');
-        }
-      }
-      const tail = path.relative(probe, resolvedTarget);
-      const effectiveReal = tail ? path.join(realProbe, tail) : realProbe;
-      if (!isSubPath(realRoot, effectiveReal)) {
-        throw new Error('Đường dẫn thực của profile nick nằm ngoài thư mục nicks cho phép');
-      }
-      return effectiveReal;
-    }
-    const parent = path.dirname(probe);
-    if (parent === probe) break;
-    probe = parent;
-  }
-
-  throw new Error('Không tìm thấy thư mục tổ tiên hợp lệ cho profile nick');
-}
+const {
+  STATUSES,
+  NAME_RE,
+  NICK_PROVIDERS,
+  NICK_AUTH_MODES,
+  NICK_ID_RE,
+  sanitizeEmail,
+  sanitizeNickname,
+  uniqueAgentNames,
+  normalizeProvider,
+  providerOf,
+  parsePercent,
+  normalizePlanTier,
+  isBlockedModelEntry,
+  sanitizeModelsList,
+  isBlockedNickEntry,
+  sanitizeNicksList,
+  isSafeTaskProjectDir,
+  isSubPath,
+  verifySafeNickPath,
+} = schema;
 
 function ensureDir(dir = DATA_DIR) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
 function readJson(file, fallback) {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return fallback;
-  }
-}
-
-function makeTmpPath(file) {
-  return `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-}
-
-function isRetryableRenameError(err) {
-  return Boolean(err && (err.code === 'EPERM' || err.code === 'EACCES' || err.code === 'EBUSY'));
-}
-
-function sleepSync(ms) {
-  if (ms <= 0) return;
-  try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  } catch {
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-      // short fallback spin if Atomics.wait is unavailable
-    }
-  }
+  return atomicStore.readJson(file, fallback);
 }
 
 function writeJson(file, data) {
   ensureDir();
-  ensureDir(path.dirname(file));
-  const tmp = makeTmpPath(file);
-  const payload = JSON.stringify(data, null, 2) + '\n';
-  fs.writeFileSync(tmp, payload, 'utf8');
-  for (let attempt = 1; attempt <= MAX_RENAME_ATTEMPTS; attempt++) {
-    try {
-      fs.renameSync(tmp, file);
-      return;
-    } catch (err) {
-      if (isRetryableRenameError(err) && attempt < MAX_RENAME_ATTEMPTS) {
-        sleepSync(15 * attempt);
-        continue;
-      }
-      try {
-        fs.unlinkSync(tmp);
-      } catch {
-        // ignore cleanup failure
-      }
-      throw err;
-    }
-  }
+  atomicStore.writeJson(file, data);
 }
-
-const writeLocks = new Map();
 
 function writeJsonAsync(file, data) {
-  const key = path.resolve(file);
-  const prev = writeLocks.get(key) || Promise.resolve();
-  const runWrite = async () => {
-    await fs.promises.mkdir(DATA_DIR, { recursive: true });
-    await fs.promises.mkdir(path.dirname(key), { recursive: true });
-    const tmp = makeTmpPath(key);
-    const payload = JSON.stringify(data, null, 2) + '\n';
-    await fs.promises.writeFile(tmp, payload, 'utf8');
-    for (let attempt = 1; attempt <= MAX_RENAME_ATTEMPTS; attempt++) {
-      try {
-        await fs.promises.rename(tmp, key);
-        return;
-      } catch (err) {
-        if (isRetryableRenameError(err) && attempt < MAX_RENAME_ATTEMPTS) {
-          await new Promise((r) => setTimeout(r, 15 * attempt));
-          continue;
-        }
-        try {
-          await fs.promises.unlink(tmp);
-        } catch {
-          // ignore cleanup failure
-        }
-        throw err;
-      }
-    }
-  };
-  const next = prev.then(runWrite, runWrite);
-  const tracked = next.finally(() => {
-    if (writeLocks.get(key) === tracked) writeLocks.delete(key);
-  });
-  writeLocks.set(key, tracked);
-  return next;
-}
-
-function normalizeProvider(raw) {
-  const s = String(raw || '').trim().toLowerCase();
-  if (s === 'gpt' || s === 'codex' || s === 'chatgpt' || s === 'openai') return 'gpt';
-  if (s === 'claude' || s === 'anthropic') return 'claude';
-  if (s === 'antigravity' || s === 'gemini' || s === 'google') return 'antigravity';
-  return '';
-}
-
-function providerOf(id) {
-  const s = String(id || '').trim().toLowerCase();
-  if (
-    s.includes('gpt') ||
-    s.includes('codex') ||
-    /(?:^|\/)(?:o1|o3|o4)(?:$|[-._]|pro|mini|preview)/.test(s)
-  ) {
-    return 'gpt';
-  }
-  if (s.includes('gemini') || s.includes('orchestrator')) return 'gemini';
-  if (s.includes('claude') || s.includes('opus') || s.includes('sonnet')) return 'claude';
-  return 'other';
-}
-
-function parsePercent(v) {
-  if (v == null) return null;
-  const n = parseFloat(String(v).replace('%', ''));
-  return Number.isFinite(n) ? n : null;
-}
-
-function isBlockedModelEntry(m) {
-  if (!m) return true;
-  const id = typeof m === 'string' ? m.trim() : String(m.id || '').trim();
-  if (!id) return true;
-  if (/^byom\//i.test(id)) return true;
-  const display = typeof m === 'object' ? String(m.displayName || m.name || m.label || '') : '';
-  if (BLOCKED_BRAND_RE.test(id) || BLOCKED_BRAND_RE.test(display)) return true;
-  return false;
-}
-
-function sanitizeModelsList(list) {
-  if (!Array.isArray(list)) return [];
-  return list.filter((m) => !isBlockedModelEntry(m));
-}
-
-function isBlockedNickEntry(item) {
-  if (!item || typeof item !== 'object') return true;
-  const authMode = String(item.authMode || '').trim().toLowerCase();
-  if (authMode === 'byom-api' || authMode === 'byom-chatgpt') return true;
-
-  const id = String(item.id || '').trim().toLowerCase();
-  const label = String(item.label || item.accountName || '').trim();
-  const byomAcc = String(item.byomAccountId || '').trim().toLowerCase();
-  const byomProv = String(item.byomProviderId || '').trim().toLowerCase();
-
-  if (id && (BLOCKED_NICK_IDS.has(id) || /^byom-/i.test(id) || BLOCKED_BRAND_RE.test(id) || /\bchatgpt1\b/i.test(id))) {
-    return true;
-  }
-  if (byomAcc && (BLOCKED_NICK_IDS.has(byomAcc) || BLOCKED_BRAND_RE.test(byomAcc) || byomAcc === '5812f5')) {
-    return true;
-  }
-  if (byomProv && BLOCKED_BRAND_RE.test(byomProv)) {
-    return true;
-  }
-  if (label && BLOCKED_NICK_LABELS_RE.test(label)) {
-    return true;
-  }
-  return false;
-}
-
-function sanitizeNicksList(list) {
-  if (!Array.isArray(list)) return [];
-  const out = [];
-  for (const item of list) {
-    if (isBlockedNickEntry(item)) continue;
-    const next = { ...item };
-    const normProv = normalizeProvider(next.provider);
-    if (normProv) {
-      next.provider = normProv;
-    } else if (next.authMode === 'codex-default' || next.authMode === 'codex-home') {
-      next.provider = 'gpt';
-    }
-    if (Array.isArray(next.modelIds)) {
-      next.modelIds = next.modelIds.filter((mid) => !isBlockedModelEntry(mid));
-    }
-    out.push(next);
-  }
-  return out;
+  ensureDir();
+  return atomicStore.writeJsonAsync(file, data);
 }
 
 /* ---------- models ---------- */
@@ -388,12 +137,6 @@ function inferNickProvider(nick, authMode) {
   return 'antigravity';
 }
 
-function sanitizeEmail(raw) {
-  if (raw == null) return null;
-  const cleaned = String(raw).trim().replace(/[\r\n\t<>'"`\\]/g, '');
-  return cleaned ? cleaned : null;
-}
-
 function normalizeNick(nick, { allowAutoId = true } = {}) {
   const src = nick && typeof nick === 'object' ? nick : {};
   let id = src.id != null ? String(src.id).trim().toLowerCase() : '';
@@ -443,7 +186,6 @@ function normalizeNick(nick, { allowAutoId = true } = {}) {
   }
 
   const now = new Date().toISOString();
-  // Whitelist-only object: never persist apiKey, token, password, secret, or credentials.
   return {
     id,
     label,
@@ -538,9 +280,10 @@ function availableNickModels(catalogNicks) {
       : [];
   return sanitizeNicksList(list)
     .filter((n) => {
-      const canDispatch = Boolean((n.loggedIn && n.canPin) || n.canSwitchAndPin);
+      const canDispatch = Boolean((n.loggedIn && n.canPin) || n.canSwitchAndPin || n.canAutoSeedWindow);
       return Boolean(
         canDispatch &&
+          !n.disabled &&
           n.readyState !== 'needs_verification' &&
           n.readyState !== 'exhausted' &&
           n.readyState !== 'offline'
@@ -550,7 +293,7 @@ function availableNickModels(catalogNicks) {
       const baseModels = Array.isArray(n.models) ? n.models : Array.isArray(n.availableModels) ? n.availableModels : [];
       const filtered = filterQuotaAvailableModels(baseModels);
       const readyState = n.readyState || (filtered.length > 0 || baseModels.length === 0 ? 'ready' : 'exhausted');
-      const canDispatch = Boolean((n.loggedIn && n.canPin) || n.canSwitchAndPin);
+      const canDispatch = Boolean((n.loggedIn && n.canPin) || n.canSwitchAndPin || n.canAutoSeedWindow);
       const isReady = n.isReady !== undefined ? Boolean(n.isReady) : Boolean(readyState === 'ready' && canDispatch);
       let profileDir = n.profileDir || null;
       if (
@@ -579,6 +322,7 @@ function availableNickModels(catalogNicks) {
         isCurrent: Boolean(n.isCurrent),
         canActivate: Boolean(n.canActivate),
         canSwitchAndPin: Boolean(n.canSwitchAndPin),
+        canAutoSeedWindow: Boolean(n.canAutoSeedWindow),
         readyQuotaPct,
         quotaGrid: Array.isArray(n.quotaGrid) ? n.quotaGrid : null,
         models: filtered,
@@ -612,33 +356,12 @@ function normalizeAgent(a, i) {
   };
 }
 
-function uniqueAgentNames(agents) {
-  const seen = new Map();
-  return agents.map((a) => {
-    let name = a.name;
-    if (seen.has(name)) {
-      let n = seen.get(name) + 1;
-      let suffix = `-${n}`;
-      let candidate = `${a.name.slice(0, 24 - suffix.length)}${suffix}`;
-      while (seen.has(candidate)) {
-        n++;
-        suffix = `-${n}`;
-        candidate = `${a.name.slice(0, 24 - suffix.length)}${suffix}`;
-      }
-      seen.set(a.name, n);
-      name = candidate;
-    }
-    seen.set(name, seen.get(name) || 1);
-    return { ...a, name };
-  });
-}
-
 function normalizeTask(t) {
   const src = t && typeof t === 'object' ? t : {};
   const agents = uniqueAgentNames((Array.isArray(src.agents) ? src.agents : []).map(normalizeAgent));
   const conversationId = src.conversationId ? String(src.conversationId).trim() || null : null;
   const chatMode = src.chatMode === 'new' ? 'new' : src.chatMode === 'existing' || Boolean(conversationId) ? 'existing' : 'new';
-  return {
+  const out = {
     id: src.id || newId(),
     title: String(src.title || '').trim(),
     project: String(src.project || '').trim(),
@@ -651,20 +374,30 @@ function normalizeTask(t) {
     createdAt: src.createdAt || new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
+  if (Array.isArray(src.secondarySessions)) {
+    out.secondarySessions = src.secondarySessions;
+  }
+  return out;
 }
 
 function toNickMap(nickCatalog) {
   if (!nickCatalog) return null;
-  if (nickCatalog instanceof Map) {
-    const m = new Map(nickCatalog);
-    for (const n of nickCatalog.values()) {
-      if (n && Array.isArray(n.aliasIds)) {
-        for (const al of n.aliasIds) {
-          const clean = typeof al === 'string' ? al.trim() : '';
-          if (clean && !m.has(clean)) m.set(clean, n);
-        }
+  const registerNickAliases = (m, n) => {
+    if (!n || typeof n !== 'object') return;
+    if (n.accountKey && typeof n.accountKey === 'string') {
+      const ak = n.accountKey.trim();
+      if (ak && !m.has(ak)) m.set(ak, n);
+    }
+    if (Array.isArray(n.aliasIds)) {
+      for (const al of n.aliasIds) {
+        const clean = typeof al === 'string' ? al.trim() : '';
+        if (clean && !m.has(clean)) m.set(clean, n);
       }
     }
+  };
+  if (nickCatalog instanceof Map) {
+    const m = new Map(nickCatalog);
+    for (const n of nickCatalog.values()) registerNickAliases(m, n);
     return m;
   }
   if (Array.isArray(nickCatalog)) {
@@ -672,26 +405,12 @@ function toNickMap(nickCatalog) {
     for (const n of nickCatalog) {
       if (n && n.id) m.set(n.id, n);
     }
-    for (const n of nickCatalog) {
-      if (n && Array.isArray(n.aliasIds)) {
-        for (const al of n.aliasIds) {
-          const clean = typeof al === 'string' ? al.trim() : '';
-          if (clean && !m.has(clean)) m.set(clean, n);
-        }
-      }
-    }
+    for (const n of nickCatalog) registerNickAliases(m, n);
     return m;
   }
   if (typeof nickCatalog === 'object') {
     const m = new Map(Object.entries(nickCatalog));
-    for (const n of Object.values(nickCatalog)) {
-      if (n && Array.isArray(n.aliasIds)) {
-        for (const al of n.aliasIds) {
-          const clean = typeof al === 'string' ? al.trim() : '';
-          if (clean && !m.has(clean)) m.set(clean, n);
-        }
-      }
-    }
+    for (const n of Object.values(nickCatalog)) registerNickAliases(m, n);
     return m;
   }
   return null;
@@ -772,6 +491,8 @@ function validateTask(t, availableIds = null, nickCatalog = null) {
   if (!t.title) errors.push('Đặt tên cho việc.');
   if (!t.project) {
     errors.push('Chọn thư mục app / project.');
+  } else if (!isSafeTaskProjectDir(t.project, { mustExist: false })) {
+    errors.push('Đường dẫn project không hợp lệ.');
   } else if (!fs.existsSync(t.project)) {
     errors.push('Thư mục project không tồn tại.');
   } else {
@@ -837,16 +558,34 @@ function validateTask(t, availableIds = null, nickCatalog = null) {
       }
 
       const isPlannedSecondaryWindow = Boolean(isAntigravityNick(nick) && isolatedNickIdSet.has(String(nick.id)));
+      const hasAutoSeed = Boolean(
+        nick.canAutoSeedWindow === true &&
+          !nick.emailMismatch &&
+          !nick.dupProfile &&
+          !nick.disabled &&
+          nick.readyState !== 'needs_verification' &&
+          nick.readyState !== 'exhausted' &&
+          nick.readyState !== 'offline'
+      );
       const canDispatchNick = isPlannedSecondaryWindow
-        ? Boolean(nick.loggedIn && nick.canPin)
+        ? Boolean((nick.loggedIn && nick.canPin) || hasAutoSeed)
         : Boolean((nick.loggedIn && nick.canPin) || nick.canSwitchAndPin);
+
       if (nick.readyState === 'needs_verification') {
         errors.push(`Agent ${i + 1}: nick "${nick.email || nick.label}" cần xác minh web trước khi dùng.`);
         if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
       } else if (nick.readyState === 'exhausted') {
         errors.push(`Agent ${i + 1}: nick "${nick.email || nick.label}" đã hết lượt khả dụng.`);
         if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
-      } else if (isPlannedSecondaryWindow && (!nick.loggedIn || !nick.canPin)) {
+      } else if (nick.disabled) {
+        errors.push(`Agent ${i + 1}: nick "${nick.email || nick.label}" đang bị vô hiệu hoá trong Cockpit Tools.`);
+        if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
+      } else if (nick.emailMismatch) {
+        errors.push(
+          `Agent ${i + 1}: nick "${nick.email || nick.label}" đang lệch email trong hồ sơ riêng (${nick.pinReason || 'email mismatch'}).`
+        );
+        if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
+      } else if (isPlannedSecondaryWindow && !canDispatchNick) {
         const detail =
           (nick.loggedIn || nick.emailMismatch) && nick.pinReason
             ? nick.pinReason
@@ -855,7 +594,7 @@ function validateTask(t, availableIds = null, nickCatalog = null) {
           `Agent ${i + 1}: nick "${nick.email || nick.label}" được xếp vào cửa sổ phụ nhưng hồ sơ riêng chưa sẵn sàng (${detail}).`
         );
         if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
-      } else if (!nick.loggedIn && !nick.canSwitchAndPin) {
+      } else if (!nick.loggedIn && !nick.canSwitchAndPin && !hasAutoSeed) {
         errors.push(`Agent ${i + 1}: nick "${nick.label}" chưa đăng nhập.`);
         if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
       } else if (!canDispatchNick) {
@@ -918,11 +657,15 @@ module.exports = {
   NICK_PROVIDERS,
   NICK_AUTH_MODES,
   NICK_ID_RE,
+  sanitizeNickname,
+  uniqueAgentNames,
   normalizeProvider,
   providerOf,
   parsePercent,
+  normalizePlanTier,
   sanitizeModelsList,
   sanitizeNicksList,
+  isSafeTaskProjectDir,
   loadModels,
   availableModels,
   verifySafeNickPath,
@@ -941,6 +684,7 @@ module.exports = {
   saveTasks,
   upsertTask,
   deleteTask,
+  readJson,
   writeJson,
   writeJsonAsync,
 };
