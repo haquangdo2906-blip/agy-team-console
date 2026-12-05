@@ -20,6 +20,16 @@ const {
   NICK_PROVIDERS,
   NICK_AUTH_MODES,
   NICK_ID_RE,
+  MAX_AGENTS,
+  MAX_TASK_TITLE_LEN,
+  MAX_TASK_PROJECT_LEN,
+  MAX_TASK_GOAL_LEN,
+  MAX_AGENT_MISSION_LEN,
+  MAX_AGENT_MODEL_LEN,
+  MAX_NICK_ID_LEN,
+  MAX_CONV_ID_LEN,
+  clampText,
+  sanitizeTaskFromRenderer,
   sanitizeEmail,
   sanitizeNickname,
   uniqueAgentNames,
@@ -343,29 +353,30 @@ function agentName(provider, index) {
 
 function normalizeAgent(a, i) {
   const src = a && typeof a === 'object' ? a : {};
-  const model = String(src.model || '').trim();
+  const model = clampText(src.model || '', MAX_AGENT_MODEL_LEN);
   const provider = providerOf(model);
   let name = String(src.name || '').trim().toLowerCase();
   if (!NAME_RE.test(name)) name = agentName(provider, i);
-  const rawNick = src.nickId != null ? String(src.nickId).trim() : '';
+  const rawNick = src.nickId != null ? clampText(src.nickId, MAX_NICK_ID_LEN) : '';
   return {
     name,
     model,
-    mission: String(src.mission || '').trim(),
+    mission: clampText(src.mission || '', MAX_AGENT_MISSION_LEN),
     nickId: rawNick ? rawNick : null,
   };
 }
 
 function normalizeTask(t) {
   const src = t && typeof t === 'object' ? t : {};
-  const agents = uniqueAgentNames((Array.isArray(src.agents) ? src.agents : []).map(normalizeAgent));
-  const conversationId = src.conversationId ? String(src.conversationId).trim() || null : null;
+  const rawAgents = Array.isArray(src.agents) ? src.agents.slice(0, MAX_AGENTS) : [];
+  const agents = uniqueAgentNames(rawAgents.map(normalizeAgent));
+  const conversationId = src.conversationId ? clampText(src.conversationId, MAX_CONV_ID_LEN) || null : null;
   const chatMode = src.chatMode === 'new' ? 'new' : src.chatMode === 'existing' || Boolean(conversationId) ? 'existing' : 'new';
   const out = {
-    id: src.id || newId(),
-    title: String(src.title || '').trim(),
-    project: String(src.project || '').trim(),
-    goal: String(src.goal || '').trim(),
+    id: src.id ? clampText(src.id, 64) : newId(),
+    title: clampText(src.title || '', MAX_TASK_TITLE_LEN),
+    project: clampText(src.project || '', MAX_TASK_PROJECT_LEN),
+    goal: clampText(src.goal || '', MAX_TASK_GOAL_LEN),
     agents,
     codexReview: src.codexReview !== false,
     status: STATUSES.includes(src.status) ? src.status : 'todo',
@@ -376,6 +387,15 @@ function normalizeTask(t) {
   };
   if (Array.isArray(src.secondarySessions)) {
     out.secondarySessions = src.secondarySessions;
+  }
+  if (src.primarySession && typeof src.primarySession === 'object' && !Array.isArray(src.primarySession)) {
+    out.primarySession = src.primarySession;
+  }
+  if (typeof src.runVersion === 'number' && Number.isFinite(src.runVersion)) {
+    out.runVersion = src.runVersion;
+  }
+  if (typeof src.runStartedAt === 'string' && src.runStartedAt.trim()) {
+    out.runStartedAt = src.runStartedAt.trim();
   }
   return out;
 }
@@ -507,6 +527,7 @@ function validateTask(t, availableIds = null, nickCatalog = null) {
 
   const agents = Array.isArray(t.agents) ? t.agents : [];
   if (!agents.length) errors.push('Thêm ít nhất 1 agent.');
+  else if (agents.length > MAX_AGENTS) errors.push(`Tối đa ${MAX_AGENTS} agent trong một việc.`);
 
   const nickMap = toNickMap(nickCatalog);
   const agCtx = inspectTaskAgNicks(agents, nickMap);
@@ -657,6 +678,12 @@ module.exports = {
   NICK_PROVIDERS,
   NICK_AUTH_MODES,
   NICK_ID_RE,
+  MAX_AGENTS,
+  MAX_TASK_TITLE_LEN,
+  MAX_TASK_PROJECT_LEN,
+  MAX_TASK_GOAL_LEN,
+  MAX_AGENT_MISSION_LEN,
+  sanitizeTaskFromRenderer,
   sanitizeNickname,
   uniqueAgentNames,
   normalizeProvider,

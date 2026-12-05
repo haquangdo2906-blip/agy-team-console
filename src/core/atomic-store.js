@@ -39,12 +39,19 @@ function withFileLock(file, fn) {
   const key = lockKeyForPath(file);
   const prev = writeLocks.get(key) || Promise.resolve();
   const next = prev.then(() => fn(key), () => fn(key));
-  const tracked = next.finally(() => {
-    if (writeLocks.get(key) === tracked) {
-      writeLocks.delete(key);
+  const settled = next.then(
+    () => {
+      if (writeLocks.get(key) === settled) {
+        writeLocks.delete(key);
+      }
+    },
+    () => {
+      if (writeLocks.get(key) === settled) {
+        writeLocks.delete(key);
+      }
     }
-  });
-  writeLocks.set(key, tracked);
+  );
+  writeLocks.set(key, settled);
   return next;
 }
 

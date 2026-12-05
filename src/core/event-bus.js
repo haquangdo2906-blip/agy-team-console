@@ -11,32 +11,104 @@ const STATE_EVENTS = Object.freeze([
   'nick:updated',
 ]);
 
+const COCKPIT_EVENT_ALLOWED_KEYS = new Map([
+  [
+    'cockpit:changed',
+    new Set([
+      'source',
+      'event',
+      'reason',
+      'version',
+      'platform',
+      'operation',
+      'accountId',
+      'account_id',
+      'currentAccountId',
+      'current_account_id',
+      'updatedAt',
+      'refreshedAt',
+    ]),
+  ],
+  [
+    'cockpit:switched',
+    new Set([
+      'source',
+      'event',
+      'operation',
+      'accountId',
+      'account_id',
+      'currentAccountId',
+      'current_account_id',
+      'email',
+      'label',
+    ]),
+  ],
+  [
+    'cockpit:error',
+    new Set([
+      'source',
+      'event',
+      'operation',
+      'accountId',
+      'account_id',
+      'error',
+      'message',
+      'code',
+    ]),
+  ],
+]);
+
 const bus = new EventEmitter();
 bus.setMaxListeners(50);
 
-function sanitizeEventPayload(payload) {
+function redactStringsDeep(value, seen = new WeakSet()) {
+  if (typeof value === 'string') return redactSecrets(value);
+  if (value == null || typeof value !== 'object') return value;
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array || value instanceof Date || value instanceof RegExp) {
+    return value;
+  }
+  if (seen.has(value)) return undefined;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => redactStringsDeep(item, seen));
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    out[k] = redactStringsDeep(v, seen);
+  }
+  return out;
+}
+
+function applyEventAllowlist(eventName, obj) {
+  const allowed = COCKPIT_EVENT_ALLOWED_KEYS.get(eventName);
+  if (!allowed || !obj || typeof obj !== 'object' || Array.isArray(obj)) return obj;
+  const out = {};
+  for (const key of allowed) {
+    if (Object.prototype.hasOwnProperty.call(obj, key) && obj[key] !== undefined) {
+      out[key] = obj[key];
+    }
+  }
+  return out;
+}
+
+function sanitizeEventPayload(payload, eventName = '') {
   if (payload == null) return null;
   if (typeof payload === 'string') return redactSecrets(payload);
   if (typeof payload === 'object') {
     const stripped = stripSensitiveFields(payload);
-    if (stripped && typeof stripped.message === 'string') {
-      stripped.message = redactSecrets(stripped.message);
-    }
-    if (stripped && typeof stripped.error === 'string') {
-      stripped.error = redactSecrets(stripped.error);
-    }
-    return stripped;
+    const deepRedacted = redactStringsDeep(stripped);
+    return applyEventAllowlist(eventName, deepRedacted);
   }
   return payload;
 }
 
 /**
- * Emit a sanitized state event on the shared singleton EventEmitter.
+ * Emit a deep-redacted, allowlist-filtered state event on the shared singleton EventEmitter.
  */
 function emitStateEvent(eventName, payload = {}) {
   const cleanName = typeof eventName === 'string' ? eventName.trim() : '';
   if (!cleanName) return false;
-  const safePayload = sanitizeEventPayload(payload);
+  const safePayload = sanitizeEventPayload(payload, cleanName);
   const envelope = {
     type: cleanName,
     event: cleanName,
@@ -68,7 +140,9 @@ function onStateEvent(eventNameOrCb, maybeCb) {
 
 module.exports = {
   STATE_EVENTS,
+  COCKPIT_EVENT_ALLOWED_KEYS,
   bus,
+  sanitizeEventPayload,
   emitStateEvent,
   onStateEvent,
 };

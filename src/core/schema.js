@@ -10,6 +10,21 @@ const NICK_AUTH_MODES = ['ag-default', 'ag-profile', 'ag-adc', 'codex-default', 
 const NICK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const ACCOUNT_ID_RE = /^[A-Za-z0-9._:@-]{1,128}$/;
 
+const MAX_AGENTS = 16;
+const MAX_TASK_TITLE_LEN = 200;
+const MAX_TASK_PROJECT_LEN = 512;
+const MAX_TASK_GOAL_LEN = 4000;
+const MAX_AGENT_MISSION_LEN = 4000;
+const MAX_AGENT_MODEL_LEN = 128;
+const MAX_NICK_ID_LEN = 64;
+const MAX_CONV_ID_LEN = 128;
+const MAIN_MANAGED_TASK_FIELDS = Object.freeze([
+  'secondarySessions',
+  'primarySession',
+  'runVersion',
+  'runStartedAt',
+]);
+
 const BLOCKED_BRAND_RE = /bdv?devlab/i;
 const BLOCKED_NICK_IDS = new Set(['bddevlab', 'bdvdevlab', 'chatgpt1', 'gpt-5812f5', '5812f5']);
 const BLOCKED_NICK_LABELS_RE = /\bbddevlab\b|\bbdvdevlab\b|\bchatgpt\s*1\b|^nick\s+chatgpt\s*1$|^nick\s+api\s*\(byom\)$/i;
@@ -321,6 +336,49 @@ function verifySafeNickPath(nicksRoot, targetDir) {
   throw new Error('Không tìm thấy thư mục tổ tiên hợp lệ cho profile nick');
 }
 
+function clampText(val, maxLen) {
+  if (val == null) return '';
+  const str = String(val).trim();
+  return str.length > maxLen ? str.slice(0, maxLen) : str;
+}
+
+/**
+ * Sanitize a task DTO arriving from Renderer over IPC:
+ * drops Main-managed execution state (`secondarySessions`, `primarySession`, `runVersion`, `runStartedAt`),
+ * caps `agents` to `MAX_AGENTS`, and clamps string field lengths.
+ */
+function sanitizeTaskFromRenderer(rawTask) {
+  if (!rawTask || typeof rawTask !== 'object' || Array.isArray(rawTask)) {
+    return {};
+  }
+  const src = rawTask;
+  const out = {};
+  if (typeof src.id === 'string' && src.id.trim()) out.id = clampText(src.id, 64);
+  if (src.title !== undefined) out.title = clampText(src.title, MAX_TASK_TITLE_LEN);
+  if (src.project !== undefined) out.project = clampText(src.project, MAX_TASK_PROJECT_LEN);
+  if (src.goal !== undefined) out.goal = clampText(src.goal, MAX_TASK_GOAL_LEN);
+  if (src.codexReview !== undefined) out.codexReview = Boolean(src.codexReview);
+  if (typeof src.status === 'string' && STATUSES.includes(src.status.trim())) out.status = src.status.trim();
+  if (src.chatMode === 'new' || src.chatMode === 'existing') out.chatMode = src.chatMode;
+  if (src.conversationId !== undefined) {
+    out.conversationId = src.conversationId ? clampText(src.conversationId, MAX_CONV_ID_LEN) || null : null;
+  }
+  if (typeof src.createdAt === 'string' && src.createdAt.trim()) out.createdAt = clampText(src.createdAt, 64);
+  if (typeof src.autoLaunchSecondary === 'boolean') out.autoLaunchSecondary = src.autoLaunchSecondary;
+  if (Array.isArray(src.agents)) {
+    out.agents = src.agents.slice(0, MAX_AGENTS).map((a) => {
+      if (!a || typeof a !== 'object') return {};
+      return {
+        name: a.name != null ? clampText(a.name, 48) : '',
+        model: a.model != null ? clampText(a.model, MAX_AGENT_MODEL_LEN) : '',
+        mission: a.mission != null ? clampText(a.mission, MAX_AGENT_MISSION_LEN) : '',
+        nickId: a.nickId != null && String(a.nickId).trim() ? clampText(a.nickId, MAX_NICK_ID_LEN) : null,
+      };
+    });
+  }
+  return out;
+}
+
 module.exports = {
   STATUSES,
   NAME_RE,
@@ -328,10 +386,21 @@ module.exports = {
   NICK_AUTH_MODES,
   NICK_ID_RE,
   ACCOUNT_ID_RE,
+  MAX_AGENTS,
+  MAX_TASK_TITLE_LEN,
+  MAX_TASK_PROJECT_LEN,
+  MAX_TASK_GOAL_LEN,
+  MAX_AGENT_MISSION_LEN,
+  MAX_AGENT_MODEL_LEN,
+  MAX_NICK_ID_LEN,
+  MAX_CONV_ID_LEN,
+  MAIN_MANAGED_TASK_FIELDS,
   BLOCKED_BRAND_RE,
   BLOCKED_NICK_IDS,
   BLOCKED_NICK_LABELS_RE,
   COCKPIT_BUCKET_METRICS,
+  clampText,
+  sanitizeTaskFromRenderer,
   sanitizeEmail,
   sanitizeNickname,
   uniqueAgentNames,
