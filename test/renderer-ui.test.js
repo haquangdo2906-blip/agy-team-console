@@ -347,3 +347,122 @@ test('renderAccounts separates GitHub CLI (gh.loggedIn) from Git trên IDE (surf
   assert.strictEqual(byTitle.get('Git trên IDE').done, false);
   assert.strictEqual(byTitle.get('Git trên IDE').badgeText, 'Chưa đăng nhập');
 });
+
+test('planTaskAgWindows matches backend planTaskAgExecution for single isolated ag-profile vs switchable Cockpit nick', async () => {
+  const prompt = require('../src/lib/prompt');
+  const catalogNicks = [
+    {
+      id: 'agwin-local-only',
+      label: 'Local Isolated Window',
+      email: 'isolated.local@example.com',
+      provider: 'antigravity',
+      authMode: 'ag-profile',
+      loggedIn: true,
+      canPin: true,
+      isCurrent: false,
+      canSwitchAndPin: false,
+      cockpitAccountId: null,
+      models: [{ id: 'gemini-4-hydrogen-high', displayName: 'Gemini 4 Hydrogen', quotaPercent: 90 }],
+      availableModels: [{ id: 'gemini-4-hydrogen-high', displayName: 'Gemini 4 Hydrogen', quotaPercent: 90 }],
+    },
+    {
+      id: 'ag-ck-switchable',
+      label: 'Cockpit Switchable',
+      email: 'cockpit.switch@example.com',
+      provider: 'antigravity',
+      authMode: 'ag-profile',
+      loggedIn: true,
+      canPin: true,
+      isCurrent: false,
+      cockpitReady: true,
+      canSwitchAndPin: true,
+      cockpitAccountId: 'ck-acc-02',
+      models: [{ id: 'claude-sonnet-5', displayName: 'Claude Sonnet 5', quotaPercent: 85 }],
+      availableModels: [{ id: 'claude-sonnet-5', displayName: 'Claude Sonnet 5', quotaPercent: 85 }],
+    },
+    {
+      id: 'adc-cli-01',
+      label: 'ADC CLI',
+      provider: 'antigravity',
+      authMode: 'ag-adc',
+      loggedIn: true,
+      canPin: true,
+      gcpProject: 'demo-proj-01',
+      models: [{ id: 'gemini-4-hydrogen-high', displayName: 'Gemini 4 Hydrogen', quotaPercent: 100 }],
+      availableModels: [{ id: 'gemini-4-hydrogen-high', displayName: 'Gemini 4 Hydrogen', quotaPercent: 100 }],
+    },
+  ];
+
+  let capturedSecArgs = null;
+  const { ctx, root } = createRendererHarness({
+    nickCatalog: async () => ({ nicks: catalogNicks, availableNickModels: catalogNicks }),
+    secondaryAgPrompt: async (taskSnap, specificId) => {
+      capturedSecArgs = { taskSnap, specificId };
+      return '/swarm isolated prompt';
+    },
+  });
+
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // Case A: Single non-switchable local ag-profile -> secondary isolated window (Copy riêng AG #2 + Mở cửa sổ riêng visible!)
+  const taskIsolatedOnly = {
+    id: 't-iso',
+    title: 'Isolated Single Nick Task',
+    agents: [{ name: 'worker-iso', nickId: 'agwin-local-only', model: 'gemini-4-hydrogen-high', mission: 'Test' }],
+  };
+  const backendPlanA = prompt.planTaskAgExecution(taskIsolatedOnly, catalogNicks);
+  const uiPlanA = vm.runInContext(`planTaskAgWindows(${JSON.stringify(taskIsolatedOnly)})`, ctx);
+  assert.strictEqual(backendPlanA.primarySwarmNickId, null);
+  assert.deepStrictEqual(backendPlanA.isolatedWindowNickIds, ['agwin-local-only']);
+  assert.strictEqual(uiPlanA.acc1, null);
+  assert.deepStrictEqual(
+    Array.from(uiPlanA.secondaryAgNicks, (n) => n.id),
+    ['agwin-local-only']
+  );
+
+  // Open drawer with this single local isolated nick -> #d-copy-ag2 and #d-dual-ag-notice must both show
+  vm.runInContext(
+    `S.tasks = [${JSON.stringify(taskIsolatedOnly)}]; openDrawer('t-iso');`,
+    ctx
+  );
+  assert.strictEqual(root.querySelector('#d-copy-ag2').hidden, false);
+  const noticeA = root.querySelector('#d-dual-ag-notice');
+  assert.strictEqual(noticeA.hidden, false);
+  assert.match(noticeA.textContent, /Mở cửa sổ riêng/);
+  assert.match(noticeA.textContent, /Copy riêng AG #2/);
+
+  // Case B: Single Cockpit-switchable nick (+ ag-adc ignored) -> primary swarm window, zero secondary AG window
+  const taskCockpitSingle = {
+    id: 't-ck',
+    title: 'Cockpit Switchable Task',
+    agents: [
+      { name: 'worker-ck', nickId: 'ag-ck-switchable', model: 'claude-sonnet-5', mission: 'Main' },
+      { name: 'worker-adc', nickId: 'adc-cli-01', model: 'gemini-4-hydrogen-high', mission: 'ADC' },
+    ],
+  };
+  const backendPlanB = prompt.planTaskAgExecution(taskCockpitSingle, catalogNicks);
+  const uiPlanB = vm.runInContext(`planTaskAgWindows(${JSON.stringify(taskCockpitSingle)})`, ctx);
+  assert.strictEqual(backendPlanB.primarySwarmNickId, 'ag-ck-switchable');
+  assert.deepStrictEqual(backendPlanB.isolatedWindowNickIds, []);
+  assert.strictEqual(uiPlanB.acc1.id, 'ag-ck-switchable');
+  assert.strictEqual(uiPlanB.secondaryAgNicks.length, 0);
+
+  // Case C: Dual nicks (Cockpit switchable + local isolated) -> copySecondaryAgPrompt sends FULL unfiltered task
+  const taskDual = {
+    id: 't-dual',
+    title: 'Dual Task',
+    agents: [
+      { name: 'w1', nickId: 'ag-ck-switchable', model: 'claude-sonnet-5', mission: 'M1' },
+      { name: 'w2', nickId: 'agwin-local-only', model: 'gemini-4-hydrogen-high', mission: 'M2' },
+    ],
+  };
+  await vm.runInContext(
+    `S.tasks = [${JSON.stringify(taskDual)}]; openDrawer('t-dual'); copySecondaryAgPrompt('agwin-local-only');`,
+    ctx
+  );
+  assert.ok(capturedSecArgs, 'secondaryAgPrompt must be called');
+  assert.strictEqual(capturedSecArgs.specificId, 'agwin-local-only');
+  assert.strictEqual(capturedSecArgs.taskSnap.agents.length, 2);
+});
+
