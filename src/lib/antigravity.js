@@ -261,13 +261,20 @@ async function createConversation({ title, model, prompt }, env = process.env) {
   return { id: r.conversation && r.conversation.id, conversation: r.conversation || null };
 }
 
-function resolveAgyCliExe() {
-  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-  const candidates = [
-    path.join(localAppData, 'agy', 'bin', 'agy.exe'),
-    path.join(localAppData, 'Programs', 'antigravity', 'bin', 'agy.exe'),
-    path.join(localAppData, 'Programs', 'Antigravity IDE', 'bin', 'agy.exe'),
-  ];
+function resolveAgyCliExe(opts = {}) {
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const localAppData =
+    safeOpts.localAppData !== undefined
+      ? safeOpts.localAppData
+      : process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  const pathEnv = safeOpts.pathEnv !== undefined ? safeOpts.pathEnv : process.env.PATH;
+  const candidates = localAppData
+    ? [
+        path.join(localAppData, 'agy', 'bin', 'agy.exe'),
+        path.join(localAppData, 'Programs', 'antigravity', 'bin', 'agy.exe'),
+        path.join(localAppData, 'Programs', 'Antigravity IDE', 'bin', 'agy.exe'),
+      ]
+    : [];
   for (const c of candidates) {
     try {
       if (c && fs.existsSync(c) && fs.statSync(c).isFile()) return c;
@@ -275,7 +282,10 @@ function resolveAgyCliExe() {
       // ignore
     }
   }
-  const pathDirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const pathDirs = String(pathEnv || '')
+    .split(path.delimiter)
+    .map((d) => d.trim().replace(/^"+|"+$/g, '').trim())
+    .filter(Boolean);
   for (const dir of pathDirs) {
     const full = path.join(dir, 'agy.exe');
     try {
