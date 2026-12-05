@@ -178,18 +178,23 @@ function openConsole(title, exe, args = [], extraEnv = null, cwd = null, interna
   }
 
   const childEnv = cleanDesktopLaunchEnv(extraEnv);
-  if (!path.isAbsolute(exe) && !(internalOpts && typeof internalOpts.spawnFn === 'function')) {
-    const resolvedRelative = resolveExecutableOnPath(exe, childEnv);
+  let targetExe = exe.trim();
+  if (!path.isAbsolute(targetExe) && !(internalOpts && typeof internalOpts.spawnFn === 'function')) {
+    const resolvedRelative = resolveExecutableOnPath(targetExe, childEnv);
     if (!resolvedRelative) {
-      return Promise.reject(new Error(`Không tìm thấy ${exe}`));
+      return Promise.reject(new Error(`Không tìm thấy ${targetExe}`));
     }
+    if (EXE_UNSAFE_RE.test(resolvedRelative)) {
+      return Promise.reject(new Error('Đường dẫn thực thi không hợp lệ'));
+    }
+    targetExe = resolvedRelative;
   }
 
   const validCwd = resolveSafeDirectory(cwd);
   const homeCwd = resolveSafeDirectory(os.homedir());
   const safeCwd = validCwd || homeCwd || os.homedir();
   const quotedArgs = args.map((a) => `"${a}"`).join(' ');
-  const innerCmd = `title ${title} & "${exe}"${quotedArgs ? ` ${quotedArgs}` : ''}`;
+  const innerCmd = `title ${title} & "${targetExe}"${quotedArgs ? ` ${quotedArgs}` : ''}`;
   const minPart = internalOpts && internalOpts.minimized === true ? ' /min' : '';
   const startDirPart = validCwd || homeCwd ? ` /d "${validCwd || homeCwd}"` : '';
   const isBatchMode = internalOpts && internalOpts.closeOnExit === true ? '/c' : '/k';
@@ -259,6 +264,17 @@ async function loginGitCredential() {
 
 function bringWindowToFrontWin32(processHints = [], opts = {}) {
   if (process.platform !== 'win32') return false;
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const targetPid = Number.isInteger(safeOpts.targetPid) && safeOpts.targetPid > 0 ? safeOpts.targetPid : 0;
+  const strictPid = Boolean(safeOpts.strictPid);
+  const walkAncestors = Boolean(safeOpts.walkAncestors);
+  if (strictPid && targetPid <= 0) {
+    return false;
+  }
+  const hints = (Array.isArray(processHints) ? processHints : [processHints])
+    .filter((h) => typeof h === 'string' && TITLE_RE.test(h.trim()))
+    .map((h) => h.trim());
+  if (!hints.length && targetPid <= 0) return false;
   if (
     process.argv.includes('--selftest') ||
     process.env.NODE_TEST_CONTEXT ||
@@ -266,29 +282,33 @@ function bringWindowToFrontWin32(processHints = [], opts = {}) {
   ) {
     return false;
   }
-  const safeOpts = opts && typeof opts === 'object' ? opts : {};
-  const targetPid = Number.isInteger(safeOpts.targetPid) && safeOpts.targetPid > 0 ? safeOpts.targetPid : 0;
-  const strictPid = Boolean(safeOpts.strictPid && targetPid > 0);
-  const hints = (Array.isArray(processHints) ? processHints : [processHints])
-    .filter((h) => typeof h === 'string' && TITLE_RE.test(h.trim()))
-    .map((h) => h.trim());
-  if (!hints.length && targetPid <= 0) return false;
 
   const psArray = hints.map((h) => `'${h.replace(/'/g, "''")}'`).join(',');
   const psScript = [
     `$targetPid = ${targetPid}`,
     `$strictPid = $${strictPid ? 'true' : 'false'}`,
+    `$walkAncestors = $${walkAncestors ? 'true' : 'false'}`,
     `$hints = @(${psArray})`,
     `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class AgyWin32Fg { [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow); [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd); }' -ErrorAction SilentlyContinue`,
     `$ws = New-Object -ComObject WScript.Shell`,
     `for ($attempt = 0; $attempt -lt 6; $attempt++) {`,
     `  $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and $_.ProcessName -ne 'AGY Team Console' }`,
     `  if ($targetPid -gt 0) {`,
-    `    $exact = $procs | Where-Object { $_.Id -eq $targetPid } | Select-Object -First 1`,
-    `    if (-not $exact) {`,
+    `    $candidatePids = New-Object System.Collections.Generic.HashSet[int]`,
+    `    [void]$candidatePids.Add($targetPid)`,
+    `    if ($walkAncestors) {`,
+    `      $cur = $targetPid`,
+    `      for ($hop = 0; $hop -lt 8 -and $cur -gt 0; $hop++) {`,
+    `        $wp = Get-CimInstance Win32_Process -Filter "ProcessId = $cur" -ErrorAction SilentlyContinue`,
+    `        if (-not $wp) { break }`,
+    `        if ($wp.Name -match '^Antigravity( IDE)?\\.exe$') { [void]$candidatePids.Add([int]$wp.ProcessId) }`,
+    `        $cur = [int]$wp.ParentProcessId`,
+    `      }`,
+    `    } else {`,
     `      $childPids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $targetPid" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessId)`,
-    `      if ($childPids.Count -gt 0) { $exact = $procs | Where-Object { $childPids -contains $_.Id } | Select-Object -First 1 }`,
+    `      foreach ($cp in $childPids) { [void]$candidatePids.Add([int]$cp) }`,
     `    }`,
+    `    $exact = $procs | Where-Object { $candidatePids.Contains([int]$_.Id) } | Select-Object -First 1`,
     `    if ($exact) {`,
     `      if ([AgyWin32Fg]::IsIconic($exact.MainWindowHandle)) { [void][AgyWin32Fg]::ShowWindowAsync($exact.MainWindowHandle, 9) } else { [void][AgyWin32Fg]::ShowWindowAsync($exact.MainWindowHandle, 5) }`,
     `      [void]$ws.AppActivate($exact.Id)`,
@@ -339,8 +359,21 @@ function bringWindowToFrontWin32(processHints = [], opts = {}) {
   return true;
 }
 
-function bringAgToFront() {
-  return bringWindowToFrontWin32(['Antigravity', 'Antigravity IDE']);
+/**
+ * Bring the exact Antigravity window that received a dispatched prompt to the foreground,
+ * scoped strictly by the receiving daemon/window PID. Never guesses by process name when PID is unknown.
+ */
+function bringAgToFront(opts = {}) {
+  const safeOpts = typeof opts === 'number' ? { targetPid: opts } : opts && typeof opts === 'object' ? opts : {};
+  const targetPid = Number.isInteger(safeOpts.targetPid) && safeOpts.targetPid > 0 ? safeOpts.targetPid : 0;
+  if (targetPid <= 0) {
+    return false;
+  }
+  return bringWindowToFrontWin32(['Antigravity', 'Antigravity IDE'], {
+    targetPid,
+    strictPid: true,
+    walkAncestors: true,
+  });
 }
 
 function spawnDesktopBinary(exePath, args = [], cwd = null, extraEnv = null) {
@@ -669,8 +702,18 @@ async function openAgCli(opts = {}) {
   };
 }
 
+function openDefaultAntigravitySurface(opts = {}) {
+  if (resolveAgAgentExe()) {
+    return openAgentApp(opts);
+  }
+  if (resolveAgIdeExe()) {
+    return openAgIde(opts);
+  }
+  throw new Error('Không tìm thấy Antigravity trên máy');
+}
+
 function openAntigravity(opts = {}) {
-  return openAgentApp(opts);
+  return openDefaultAntigravitySurface(opts);
 }
 
 function openIsolatedAntigravity(nick) {
@@ -697,7 +740,7 @@ async function openNickWindow(nick) {
   const authMode = String(nick.authMode || '').trim();
 
   if (authMode === 'ag-default' || (provider === 'antigravity' && nick.isCurrent && authMode !== 'ag-profile')) {
-    const r = openAgentApp();
+    const r = openDefaultAntigravitySurface();
     return {
       ...r,
       mode: 'ag-default',
@@ -758,7 +801,7 @@ async function openNickWindow(nick) {
     };
   }
 
-  const r = openAgentApp();
+  const r = openDefaultAntigravitySurface();
   return {
     ...r,
     mode: 'ag-default',
@@ -963,7 +1006,7 @@ async function loginNick(nick) {
     case 'ag-default': {
       try {
         return {
-          ...openAgentApp(),
+          ...openDefaultAntigravitySurface(),
           hint: 'Đã mở Antigravity #1 (Chính). Đăng nhập hoặc mở khung chat trực tiếp trong app.',
         };
       } catch {

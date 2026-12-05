@@ -137,11 +137,13 @@ function discoverLiveDaemon(daemonDir = DEFAULT_DAEMON_DIR) {
 function resolveConnection(env = process.env) {
   const validAddr = Boolean(env && isLoopbackLsAddress(env.ANTIGRAVITY_LS_ADDRESS));
   const rawToken = env && typeof env.ANTIGRAVITY_CSRF_TOKEN === 'string' ? env.ANTIGRAVITY_CSRF_TOKEN.trim() : '';
+  const envPid = env && env.ANTIGRAVITY_DAEMON_PID ? Number(env.ANTIGRAVITY_DAEMON_PID) : NaN;
   if (validAddr && rawToken) {
     return {
       address: env.ANTIGRAVITY_LS_ADDRESS,
       csrfToken: rawToken,
       projectId: (env && env.ANTIGRAVITY_PROJECT_ID) || null,
+      daemonPid: Number.isInteger(envPid) && envPid > 0 ? envPid : null,
       fromDaemon: false,
     };
   }
@@ -154,6 +156,7 @@ function resolveConnection(env = process.env) {
         address: daemon.address,
         csrfToken: daemon.csrfToken,
         projectId: (env && env.ANTIGRAVITY_PROJECT_ID) || null,
+        daemonPid: Number.isInteger(daemon.pid) && daemon.pid > 0 ? daemon.pid : null,
         fromDaemon: true,
       };
     }
@@ -396,7 +399,13 @@ async function dispatchPromptToChat({ title, model, prompt, chatMode, conversati
   const cid = typeof conversationId === 'string' ? conversationId.trim() : '';
   if (chatMode === 'existing' && cid) {
     await sendToExistingConversation({ conversationId: cid, prompt }, env);
-    return { ok: true, mode: 'existing', conversationId: cid };
+    const conn = resolveConnection(env);
+    return {
+      ok: true,
+      mode: 'existing',
+      conversationId: cid,
+      daemonPid: (conn && conn.daemonPid) || null,
+    };
   }
   const safeModel = pickSafeAgModel(model);
   const safeTitle = typeof title === 'string' && title.trim() ? title.trim() : 'Việc mới';
@@ -404,7 +413,14 @@ async function dispatchPromptToChat({ title, model, prompt, chatMode, conversati
   if (!res || !res.id) {
     throw new Error('Antigravity không trả về ID cuộc trò chuyện mới.');
   }
-  return { ok: true, mode: 'created', id: res.id, conversationId: res.id };
+  const conn = resolveConnection(env);
+  return {
+    ok: true,
+    mode: 'created',
+    id: res.id,
+    conversationId: res.id,
+    daemonPid: (conn && conn.daemonPid) || null,
+  };
 }
 
 async function getRunState(conversationId, env = process.env) {

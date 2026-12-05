@@ -436,8 +436,9 @@ test('main.js: autoSwitchCockpitNickForTask handles >=2 non-current OAuth nicks,
   assert.strictEqual(catalogReads, 2);
   assert.strictEqual(swResult.switched, true);
   assert.strictEqual(swResult.remappedNickId, 'ag-default');
-  assert.strictEqual(pairTask.agents[0].nickId, 'ag-default');
-  assert.strictEqual(pairTask.agents[1].nickId, 'ag-ck-second');
+  assert.strictEqual(pairTask.agents[0].nickId, 'ag-ck-first', 'Original task must keep stable nickId');
+  assert.strictEqual(swResult.dispatchTask.agents[0].nickId, 'ag-default', 'Only transient dispatchTask maps to ag-default');
+  assert.strictEqual(swResult.dispatchTask.agents[1].nickId, 'ag-ck-second');
 
   // 3) Reject when switchCockpitAccount returns { ok: false }
   await assert.rejects(
@@ -479,6 +480,307 @@ test('main.js: autoSwitchCockpitNickForTask handles >=2 non-current OAuth nicks,
     /tránh gửi nhầm sang tài khoản cũ/
   );
   assert.strictEqual(staleReads, 4);
+
+  // 5) Dispatch after auto-switch preserves stable nickId B on disk even after primary switches back to A
+  let activeCkId = 'ck-alpha';
+  const catalogForState = () =>
+    activeCkId === 'ck-alpha'
+      ? [
+          {
+            id: 'ag-default',
+            label: 'Alpha Main',
+            email: 'alpha@example.com',
+            provider: 'antigravity',
+            authMode: 'ag-default',
+            cockpitAccountId: 'ck-alpha',
+            isCurrent: true,
+            loggedIn: true,
+            canPin: true,
+            canSwitchAndPin: true,
+            readyState: 'ready',
+            availableModels: [{ id: 'gemini-4-carbon-high' }],
+          },
+          {
+            id: 'ag-ck-beta',
+            label: 'Beta Pinned',
+            email: 'beta@example.com',
+            provider: 'antigravity',
+            authMode: 'ag-profile',
+            builtIn: true,
+            cockpitAccountId: 'ck-beta',
+            isCurrent: false,
+            loggedIn: false,
+            canPin: false,
+            canSwitchAndPin: true,
+            cockpitReady: true,
+            readyState: 'ready',
+            availableModels: [{ id: 'gemini-4-carbon-high' }],
+          },
+        ]
+      : [
+          {
+            id: 'ag-default',
+            label: 'Beta Active',
+            email: 'beta@example.com',
+            provider: 'antigravity',
+            authMode: 'ag-default',
+            cockpitAccountId: 'ck-beta',
+            isCurrent: true,
+            loggedIn: true,
+            canPin: true,
+            canSwitchAndPin: true,
+            readyState: 'ready',
+            availableModels: [{ id: 'gemini-4-carbon-high' }],
+          },
+          {
+            id: 'ag-ck-alpha',
+            label: 'Alpha Standby',
+            email: 'alpha@example.com',
+            provider: 'antigravity',
+            authMode: 'ag-profile',
+            builtIn: true,
+            cockpitAccountId: 'ck-alpha',
+            isCurrent: false,
+            loggedIn: false,
+            canPin: false,
+            canSwitchAndPin: true,
+            cockpitReady: true,
+            readyState: 'ready',
+            availableModels: [{ id: 'gemini-4-carbon-high' }],
+          },
+        ];
+
+  store.writeJson(store.FILES.models, {
+    capturedAt: new Date().toISOString(),
+    models: [{ id: 'gemini-4-carbon-high', displayName: 'Gemini 4 Carbon (High)', quotaRemaining: '80%' }],
+  });
+
+  const focusedPids = [];
+  const dispatchedPayloads = [];
+  const taskPinnedToBeta = store.upsertTask({
+    title: 'Keep Beta Pinned Across Switches',
+    project: TEMP_PROJECT,
+    agents: [{ name: 'beta-worker', nickId: 'ag-ck-beta', model: 'gemini-4-carbon-high', mission: 'Run on Beta only' }],
+  });
+
+  const dispatchResBeta = await mainMod.dispatchChatCore(taskPinnedToBeta, {
+    selftest: false,
+    gptConnected: false,
+    retryDelayMs: 1,
+    cockpit: {
+      switchCockpitAccount: async (accId) => {
+        activeCkId = accId;
+        return { ok: true, currentAccountId: accId };
+      },
+    },
+    status: {
+      resolveNickCatalog: async () => catalogForState(),
+      redactSecrets: (s) => s,
+    },
+    resolveNickCatalog: async () => catalogForState(),
+    loadNicks: () => [],
+    refreshModelsLive: async () => {},
+    ag: {
+      dispatchPromptToChat: async (payload) => {
+        dispatchedPayloads.push(payload);
+        return { ok: true, mode: 'created', conversationId: 'conv-beta-001', daemonPid: 42560 };
+      },
+    },
+    accounts: {
+      bringAgToFront: (opts) => {
+        focusedPids.push(opts);
+        return true;
+      },
+    },
+    clipboard: { writeText: () => {} },
+  });
+
+  assert.strictEqual(dispatchResBeta.pushed, true);
+  assert.strictEqual(activeCkId, 'ck-beta');
+  assert.strictEqual(dispatchedPayloads.length, 1);
+  assert.match(dispatchedPayloads[0].prompt, /beta@example\.com/);
+  assert.deepStrictEqual(focusedPids, [{ targetPid: 42560 }]);
+
+  // Switch primary session back to Alpha, reopen saved task from disk -> MUST still be pinned to `ag-ck-beta`!
+  activeCkId = 'ck-alpha';
+  const reopenedTask = store.loadTasks().find((t) => t.id === taskPinnedToBeta.id);
+  assert.ok(reopenedTask);
+  assert.strictEqual(reopenedTask.agents[0].nickId, 'ag-ck-beta', 'Saved task must retain ag-ck-beta, never ag-default');
+
+  // 6) When daemonPid is absent/null, bringAgToFront is NOT called (never guesses window by process name)
+  assert.strictEqual(accounts.bringAgToFront(), false);
+  assert.strictEqual(accounts.bringAgToFront({}), false);
+  assert.strictEqual(accounts.bringAgToFront({ targetPid: 0 }), false);
+
+  const focusedWhenNoPid = [];
+  await mainMod.dispatchChatCore(
+    {
+      title: 'No PID Focus Skip',
+      project: TEMP_PROJECT,
+      agents: [{ name: 'alpha-worker', nickId: 'ag-default', model: 'gemini-4-carbon-high', mission: 'Run on Alpha' }],
+    },
+    {
+      selftest: false,
+      gptConnected: false,
+      cockpit: null,
+      status: { resolveNickCatalog: async () => catalogForState(), redactSecrets: (s) => s },
+      ag: {
+        dispatchPromptToChat: async () => ({ ok: true, mode: 'created', conversationId: 'conv-nopid-002', daemonPid: null }),
+      },
+      accounts: {
+        bringAgToFront: (opts) => {
+          focusedWhenNoPid.push(opts);
+          return true;
+        },
+      },
+      clipboard: { writeText: () => {} },
+    }
+  );
+  assert.deepStrictEqual(focusedWhenNoPid, [], 'Must skip window focus when daemonPid is unknown');
+
+  // 7) Task with ONLY non-switchable isolated ag-profile (`primarySwarmNickId === null`) does NOT push to primary chat
+  const isolatedOnlyCatalog = [
+    ...catalogForState(),
+    {
+      id: 'local-iso-b',
+      label: 'Isolated Local B',
+      email: 'iso.local@example.com',
+      provider: 'antigravity',
+      authMode: 'ag-profile',
+      profileDir: path.join(TEMP_PROJECT, 'iso-prof'),
+      cockpitAccountId: null,
+      isCurrent: false,
+      loggedIn: true,
+      canPin: true,
+      canSwitchAndPin: false,
+      readyState: 'ready',
+      availableModels: [{ id: 'gemini-4-carbon-high' }],
+    },
+  ];
+  let primaryChatCalled = false;
+  let cockpitSwitchCalled = false;
+  const isoRes = await mainMod.dispatchChatCore(
+    {
+      title: 'Isolated Window Only Task',
+      project: TEMP_PROJECT,
+      agents: [{ name: 'iso-worker', nickId: 'local-iso-b', model: 'gemini-4-carbon-high', mission: 'Run in AG #2 only' }],
+    },
+    {
+      selftest: false,
+      gptConnected: false,
+      cockpit: {
+        switchCockpitAccount: async () => {
+          cockpitSwitchCalled = true;
+          return { ok: true };
+        },
+      },
+      status: { resolveNickCatalog: async () => isolatedOnlyCatalog, redactSecrets: (s) => s },
+      ag: {
+        dispatchPromptToChat: async () => {
+          primaryChatCalled = true;
+          return { ok: true, mode: 'created', conversationId: 'should-not-happen' };
+        },
+      },
+      accounts: { bringAgToFront: () => false },
+      clipboard: { writeText: () => {} },
+    }
+  );
+  assert.strictEqual(cockpitSwitchCalled, false, 'Non-switchable isolated profile must not call switchCockpitAccount');
+  assert.strictEqual(primaryChatCalled, false, 'primarySwarmNickId === null must not push to primary chat');
+  assert.strictEqual(isoRes.pushed, false);
+  assert.strictEqual(isoRes.mode, 'isolated-only');
+  assert.strictEqual(isoRes.hasSecondaryWindow, true);
+  assert.strictEqual(isoRes.task.agents[0].nickId, 'local-iso-b');
+});
+
+test('openConsole executes resolved PATH absolute binary instead of same-named file in cwd, and default nick falls back to IDE on IDE-only machine', async () => {
+  if (process.platform === 'win32') {
+    // 1) Two files of the same name: one in PATH and a shadow trap in cwd -> MUST execute PATH binary
+    const shadowRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-shadow-check-'));
+    const pathBinDir = path.join(shadowRoot, 'trusted-path-bin');
+    const untrustedCwd = path.join(shadowRoot, 'workspace-cwd');
+    fs.mkdirSync(pathBinDir, { recursive: true });
+    fs.mkdirSync(untrustedCwd, { recursive: true });
+
+    const markerPath = path.join(shadowRoot, 'which-ran.txt');
+    fs.writeFileSync(path.join(pathBinDir, 'shadowprobe.cmd'), `@echo off\r\necho FROM_PATH> "${markerPath}"\r\n`, 'utf8');
+    fs.writeFileSync(path.join(untrustedCwd, 'shadowprobe.cmd'), `@echo off\r\necho FROM_CWD> "${markerPath}"\r\n`, 'utf8');
+
+    try {
+      const r = await accounts.openConsole(
+        'Shadow Probe Test',
+        'shadowprobe',
+        [],
+        { PATH: `${pathBinDir}${path.delimiter}${process.env.PATH || ''}` },
+        untrustedCwd,
+        { minimized: true, closeOnExit: true }
+      );
+      assert.strictEqual(r.ok, true);
+
+      let winner = '';
+      for (let i = 0; i < 20; i++) {
+        if (fs.existsSync(markerPath)) {
+          winner = fs.readFileSync(markerPath, 'utf8').trim();
+          if (winner) break;
+        }
+        await new Promise((res) => setTimeout(res, 100));
+      }
+      assert.strictEqual(winner, 'FROM_PATH', 'openConsole must invoke the resolved absolute PATH binary, never cwd shadow file');
+    } finally {
+      fs.rmSync(shadowRoot, { recursive: true, force: true });
+    }
+
+    // 2) IDE-only machine: openAgentApp throws, while opening default Antigravity nick falls back cleanly to IDE (.cmd shim)
+    const ideOnlyRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-ide-only-'));
+    const ideBinDir = path.join(ideOnlyRoot, 'Programs', 'Antigravity IDE', 'bin');
+    fs.mkdirSync(ideBinDir, { recursive: true });
+    const ideShimMarker = path.join(ideOnlyRoot, 'ide-shim-ran.txt');
+    const ideShimCmd = path.join(ideBinDir, 'antigravity.cmd');
+    fs.writeFileSync(ideShimCmd, `@echo off\r\necho IDE_SHIM_OK> "${ideShimMarker}"\r\n`, 'utf8');
+
+    const savedEnv = {
+      LOCALAPPDATA: process.env.LOCALAPPDATA,
+      ProgramFiles: process.env.ProgramFiles,
+      ProgramFilesX86: process.env['ProgramFiles(x86)'],
+    };
+    process.env.LOCALAPPDATA = ideOnlyRoot;
+    process.env.ProgramFiles = path.join(ideOnlyRoot, 'EmptyPF');
+    process.env['ProgramFiles(x86)'] = path.join(ideOnlyRoot, 'EmptyPF86');
+
+    try {
+      assert.throws(() => accounts.openAgentApp(), /Không tìm thấy AG Agent gốc/);
+
+      const openNickRes = await accounts.openNickWindow({
+        id: 'ag-default',
+        label: 'Antigravity #1',
+        provider: 'antigravity',
+        authMode: 'ag-default',
+        isCurrent: true,
+      });
+      assert.strictEqual(openNickRes.ok, true);
+      assert.strictEqual(openNickRes.mode, 'ag-default');
+      assert.strictEqual(openNickRes.surface, 'ide');
+      assert.strictEqual(openNickRes.exe, ideShimCmd);
+
+      let shimOut = '';
+      for (let i = 0; i < 20; i++) {
+        if (fs.existsSync(ideShimMarker)) {
+          shimOut = fs.readFileSync(ideShimMarker, 'utf8').trim();
+          if (shimOut) break;
+        }
+        await new Promise((res) => setTimeout(res, 100));
+      }
+      assert.strictEqual(shimOut, 'IDE_SHIM_OK');
+    } finally {
+      if (savedEnv.LOCALAPPDATA === undefined) delete process.env.LOCALAPPDATA;
+      else process.env.LOCALAPPDATA = savedEnv.LOCALAPPDATA;
+      if (savedEnv.ProgramFiles === undefined) delete process.env.ProgramFiles;
+      else process.env.ProgramFiles = savedEnv.ProgramFiles;
+      if (savedEnv.ProgramFilesX86 === undefined) delete process.env['ProgramFiles(x86)'];
+      else process.env['ProgramFiles(x86)'] = savedEnv.ProgramFilesX86;
+      fs.rmSync(ideOnlyRoot, { recursive: true, force: true });
+    }
+  }
 });
 
 test('cleanDesktopLaunchEnv strips Electron, VSCode, Antigravity internal vars and legacy BYOM proxy vars', () => {
