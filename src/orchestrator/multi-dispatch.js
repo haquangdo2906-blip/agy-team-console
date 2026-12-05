@@ -320,16 +320,41 @@ async function seedAndLaunchSecondaryWindow(item, normalized, context) {
   return null;
 }
 
-async function dispatchSecondaryWindowItem(item, normalized, context) {
-  const { registryImpl, statusImpl, daemonDir, env } = context;
-  const previousSessions = Array.isArray(normalized.secondarySessions) ? normalized.secondarySessions : [];
-  const prevMatch = previousSessions.find(
-    (s) => s && (s.nickId === item.nickId || (item.accountKey && s.accountKey === item.accountKey))
+function findPrevSecondarySession(prevSessions, item) {
+  if (!Array.isArray(prevSessions)) return null;
+  return (
+    prevSessions.find(
+      (s) =>
+        s &&
+        ((item.nickId && s.nickId === item.nickId) ||
+          (item.accountKey && s.accountKey === item.accountKey) ||
+          (item.email && s.email && String(s.email).toLowerCase() === String(item.email).toLowerCase()))
+    ) || null
   );
-  const existingConvId =
-    normalized.chatMode === 'existing' && prevMatch && typeof prevMatch.conversationId === 'string' && prevMatch.conversationId.trim()
+}
+
+async function dispatchSecondaryWindowItem(item, normalized, context) {
+  const { registryImpl, statusImpl, daemonDir, env, retryPartialOnly } = context;
+  const previousSessions = Array.isArray(normalized.secondarySessions) ? normalized.secondarySessions : [];
+  const prevMatch = findPrevSecondarySession(previousSessions, item);
+  const prevConvId =
+    prevMatch && typeof prevMatch.conversationId === 'string' && prevMatch.conversationId.trim()
       ? prevMatch.conversationId.trim()
       : null;
+
+  if (retryPartialOnly && prevMatch && prevMatch.pushed === true && prevConvId) {
+    return {
+      nickId: prevMatch.nickId || item.nickId,
+      accountKey: prevMatch.accountKey || item.accountKey,
+      email: prevMatch.email || item.email,
+      conversationId: prevConvId,
+      daemonPid: Number.isInteger(prevMatch.daemonPid) ? prevMatch.daemonPid : null,
+      pushed: true,
+      error: null,
+    };
+  }
+
+  const existingConvId = normalized.chatMode === 'existing' && prevConvId ? prevConvId : null;
 
   try {
     let targetDaemon = null;
@@ -379,36 +404,90 @@ async function dispatchSecondaryWindowItem(item, normalized, context) {
   }
 }
 
-function persistTaskWithSecondary(storeImpl, taskPatch) {
+function sanitizeSecondarySessionsList(list) {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((s) => s && typeof s === 'object')
+    .map((s) => ({
+      nickId: s.nickId || null,
+      accountKey: s.accountKey || null,
+      email: s.email || null,
+      conversationId: s.conversationId || null,
+      daemonPid: Number.isInteger(s.daemonPid) ? s.daemonPid : null,
+      pushed: Boolean(s.pushed),
+      error: s.error || null,
+    }));
+}
+
+function sanitizePrimarySession(ps) {
+  if (!ps || typeof ps !== 'object') return null;
+  return {
+    nickId: ps.nickId || null,
+    accountKey: ps.accountKey || null,
+    email: ps.email || null,
+    daemonPid: Number.isInteger(ps.daemonPid) ? ps.daemonPid : null,
+    conversationId: ps.conversationId || null,
+    pushed: Boolean(ps.pushed),
+    error: ps.error || null,
+  };
+}
+
+function persistTaskWithMetadata(storeImpl, taskPatch) {
   const savedTask = storeImpl.upsertTask(taskPatch);
-  const secs = Array.isArray(taskPatch && taskPatch.secondarySessions) ? taskPatch.secondarySessions : [];
-  if (!secs.length || !savedTask) return savedTask;
-  if (Array.isArray(savedTask.secondarySessions) && savedTask.secondarySessions.length === secs.length) {
-    return savedTask;
-  }
-  const cleanSecs = secs.map((s) => ({
-    nickId: s.nickId || null,
-    accountKey: s.accountKey || null,
-    email: s.email || null,
-    conversationId: s.conversationId || null,
-    daemonPid: Number.isInteger(s.daemonPid) ? s.daemonPid : null,
-    pushed: Boolean(s.pushed),
-    error: s.error || null,
-  }));
-  const withSec = { ...savedTask, secondarySessions: cleanSecs };
-  if (typeof storeImpl.loadTasks === 'function' && typeof storeImpl.saveTasks === 'function') {
+  if (!savedTask) return savedTask;
+
+  const cleanSecs = Array.isArray(taskPatch.secondarySessions)
+    ? sanitizeSecondarySessionsList(taskPatch.secondarySessions)
+    : undefined;
+  const cleanPrim = taskPatch.primarySession ? sanitizePrimarySession(taskPatch.primarySession) : undefined;
+  const runVersion = Number.isInteger(taskPatch.runVersion) ? taskPatch.runVersion : undefined;
+  const runStartedAt = typeof taskPatch.runStartedAt === 'string' ? taskPatch.runStartedAt : undefined;
+
+  const extra = {
+    ...(cleanSecs && cleanSecs.length ? { secondarySessions: cleanSecs } : {}),
+    ...(cleanPrim ? { primarySession: cleanPrim } : {}),
+    ...(runVersion !== undefined ? { runVersion } : {}),
+    ...(runStartedAt !== undefined ? { runStartedAt } : {}),
+  };
+
+  const merged = { ...savedTask, ...extra };
+  const needsFallbackSave =
+    (extra.secondarySessions && !Array.isArray(savedTask.secondarySessions)) ||
+    (extra.primarySession && !savedTask.primarySession) ||
+    (extra.runVersion !== undefined && savedTask.runVersion !== extra.runVersion) ||
+    (extra.runStartedAt !== undefined && savedTask.runStartedAt !== extra.runStartedAt);
+
+  if (needsFallbackSave && typeof storeImpl.loadTasks === 'function' && typeof storeImpl.saveTasks === 'function') {
     try {
       const all = storeImpl.loadTasks();
       const idx = all.findIndex((t) => t && t.id === savedTask.id);
       if (idx >= 0) {
-        all[idx] = { ...all[idx], secondarySessions: cleanSecs };
+        all[idx] = { ...all[idx], ...extra };
         storeImpl.saveTasks(all);
       }
     } catch {
-      // ignore if custom mock store does not support saveTasks
+      // ignore if mock store does not support saveTasks
     }
   }
-  return withSec;
+  return merged;
+}
+
+function detectPartialRetryState(normalized, rawInput) {
+  if (rawInput && typeof rawInput === 'object' && rawInput.forceResendAll === true) {
+    return false;
+  }
+  if (rawInput && typeof rawInput === 'object' && rawInput.retryUnconfirmed === true) {
+    return true;
+  }
+  const prevPrimary = normalized && normalized.primarySession && typeof normalized.primarySession === 'object'
+    ? normalized.primarySession
+    : null;
+  const prevSecs = Array.isArray(normalized && normalized.secondarySessions) ? normalized.secondarySessions : [];
+  const hasFailedPrimary = Boolean(prevPrimary && prevPrimary.pushed === false);
+  const hasFailedSec = prevSecs.some((s) => s && s.pushed === false);
+  const hasConfirmedPrimary = Boolean(prevPrimary && prevPrimary.pushed === true && prevPrimary.conversationId);
+  const hasConfirmedSec = prevSecs.some((s) => s && s.pushed === true && s.conversationId);
+  return Boolean((hasFailedPrimary || hasFailedSec) && (hasConfirmedPrimary || hasConfirmedSec));
 }
 
 async function dispatchChatCore(rawInput, deps = null) {
@@ -455,6 +534,16 @@ async function dispatchChatCore(rawInput, deps = null) {
   const normalized = storeImpl.normalizeTask(healed);
   if (!normalized.project) normalized.project = defaultAgConversationsDir();
 
+  // Carry forward runtime session metadata when caller passed a previously dispatched task
+  if (healed && typeof healed === 'object') {
+    if (healed.primarySession && !normalized.primarySession) normalized.primarySession = healed.primarySession;
+    if (Array.isArray(healed.secondarySessions) && !normalized.secondarySessions) {
+      normalized.secondarySessions = healed.secondarySessions;
+    }
+    if (Number.isInteger(healed.runVersion)) normalized.runVersion = healed.runVersion;
+    if (typeof healed.runStartedAt === 'string') normalized.runStartedAt = healed.runStartedAt;
+  }
+
   const savedNicks = typeof storeImpl.loadNicks === 'function' ? storeImpl.loadNicks() : [];
   let nicks = typeof statusImpl.resolveNickCatalog === 'function' ? await statusImpl.resolveNickCatalog(savedNicks) : [];
   const switchRes = await autoSwitchCockpitNickForTask(normalized, nicks, forceDirectSwitch, deps);
@@ -479,6 +568,7 @@ async function dispatchChatCore(rawInput, deps = null) {
           pushPrimary: planner.shouldPushTaskToPrimaryChat(dispatchTask, nicks, { afterSwitch: true }),
           primarySwarmNickId: null,
           isolatedWindowNickIds: [],
+          primaryNick: null,
           expectedEmail: null,
           primaryModel: planner.pickPrimarySwarmModel(dispatchTask, nicks, { afterSwitch: true }),
           prompt: promptImpl.buildTaskPrompt(dispatchTask, modelsPath, nicks),
@@ -504,6 +594,15 @@ async function dispatchChatCore(rawInput, deps = null) {
     typeof registryImpl.findDaemonByEmail === 'function' &&
     typeof registryImpl.dispatchToDaemon === 'function';
 
+  const retryPartialOnly = detectPartialRetryState(normalized, rawInput);
+  const prevRunVersion = Number.isInteger(normalized.runVersion) && normalized.runVersion > 0 ? normalized.runVersion : 0;
+  const runVersion = prevRunVersion + 1;
+  const runStartedAt = new Date().toISOString();
+
+  const primaryNickObj = primaryPlan.primaryNick || null;
+  const primaryAccountKey =
+    (primaryNickObj && (primaryNickObj.accountKey || planner.canonicalAgAccountKey(primaryNickObj))) || null;
+
   const secondaryContext = {
     registryImpl,
     launcherImpl,
@@ -514,6 +613,7 @@ async function dispatchChatCore(rawInput, deps = null) {
     env,
     waitTimeoutMs,
     waitPollMs,
+    retryPartialOnly,
   };
 
   if (!primaryPlan.pushPrimary) {
@@ -529,25 +629,40 @@ async function dispatchChatCore(rawInput, deps = null) {
       : [];
     const anySecPushed = secondarySessions.some((s) => s && s.pushed);
 
-    const taskPatch = {
+    const savedTask = persistTaskWithMetadata(storeImpl, {
       ...normalized,
       status: 'running',
+      runVersion,
+      runStartedAt,
       ...(secondarySessions.length ? { secondarySessions } : {}),
-    };
-    const savedTask = persistTaskWithSecondary(storeImpl, taskPatch);
+    });
     emitStateEventSafe(eventBusImpl, 'task:progress', {
       taskId: savedTask.id,
       status: savedTask.status,
+      runVersion,
+      runStartedAt,
       secondarySessions,
     });
+    const mode = anySecPushed ? 'isolated-auto-pushed' : 'isolated-only';
     return {
       ok: true,
       pushed: anySecPushed,
-      mode: anySecPushed ? 'isolated-auto-pushed' : 'isolated-only',
+      mode,
       conversationId: normalized.conversationId || null,
       switchedTo: switchRes.switchedTo || null,
       hasSecondaryWindow: true,
       secondarySessions,
+      primary: {
+        ok: true,
+        pushed: false,
+        mode: 'isolated-only',
+        conversationId: normalized.conversationId || null,
+        daemonPid: null,
+        error: null,
+      },
+      secondary: secondarySessions,
+      runVersion,
+      runStartedAt,
       prompt: isolatedOut,
       task: savedTask,
     };
@@ -556,6 +671,13 @@ async function dispatchChatCore(rawInput, deps = null) {
   if (String(promptText || '').length > 0 && clipboardImpl && typeof clipboardImpl.writeText === 'function') {
     clipboardImpl.writeText(String(promptText || ''));
   }
+
+  const prevPrimary = normalized.primarySession && typeof normalized.primarySession === 'object'
+    ? normalized.primarySession
+    : null;
+  const skipPrimaryRetry = Boolean(
+    retryPartialOnly && prevPrimary && prevPrimary.pushed === true && prevPrimary.conversationId
+  );
 
   const requireAccountMatch = Boolean(switchRes.switched && primaryPlan.expectedEmail);
   const primaryPayload = {
@@ -569,10 +691,17 @@ async function dispatchChatCore(rawInput, deps = null) {
     ...(daemonDir ? { daemonDir } : {}),
   };
 
-  const primaryPromise =
-    deps && deps.env !== undefined
-      ? agImpl.dispatchPromptToChat(primaryPayload, env)
-      : agImpl.dispatchPromptToChat(primaryPayload);
+  const primaryPromise = skipPrimaryRetry
+    ? Promise.resolve({
+        ok: true,
+        mode: 'existing',
+        conversationId: prevPrimary.conversationId,
+        daemonPid: prevPrimary.daemonPid || null,
+        skippedRetry: true,
+      })
+    : deps && deps.env !== undefined
+    ? agImpl.dispatchPromptToChat(primaryPayload, env)
+    : agImpl.dispatchPromptToChat(primaryPayload);
 
   const secondaryPromise = canRunSecondaryRpc
     ? Promise.all(secondaryDispatches.map((item) => dispatchSecondaryWindowItem(item, normalized, secondaryContext)))
@@ -588,16 +717,38 @@ async function dispatchChatCore(rawInput, deps = null) {
 
   if (!primaryOutcome.ok) {
     const err = primaryOutcome.error;
+    const rawErr = (err && err.message) || String(err || 'Không kết nối được Antigravity daemon');
+    const safeErr = redactTextSafe(rawErr, statusImpl);
+    const failedPrimarySession = {
+      nickId: primaryPlan.primarySwarmNickId || null,
+      accountKey: primaryAccountKey,
+      email: primaryPlan.expectedEmail || null,
+      daemonPid: null,
+      conversationId: normalized.conversationId || null,
+      pushed: false,
+      error: safeErr,
+    };
+    const savedTask = persistTaskWithMetadata(storeImpl, {
+      ...normalized,
+      status: 'running',
+      runVersion,
+      runStartedAt,
+      primarySession: failedPrimarySession,
+      ...(secondarySessions.length ? { secondarySessions } : {}),
+    });
+
     if (err && (err.code === 'AG_ACCOUNT_MISMATCH' || err.code === 'AG_ACCOUNT_UNVERIFIED')) {
       throw err;
     }
-    const rawErr = (err && err.message) || String(err || 'Không kết nối được Antigravity daemon');
-    const safeErr = redactTextSafe(rawErr, statusImpl);
-    const savedTask = persistTaskWithSecondary(storeImpl, {
-      ...normalized,
-      status: 'running',
-      ...(secondarySessions.length ? { secondarySessions } : {}),
-    });
+
+    const primarySummary = {
+      ok: false,
+      pushed: false,
+      mode: 'clipboard',
+      conversationId: normalized.conversationId || null,
+      daemonPid: null,
+      error: safeErr,
+    };
     return {
       ok: true,
       pushed: false,
@@ -605,7 +756,12 @@ async function dispatchChatCore(rawInput, deps = null) {
       conversationId: normalized.conversationId || null,
       switchedTo: switchRes.switchedTo || null,
       hasSecondaryWindow,
+      primarySession: failedPrimarySession,
       secondarySessions,
+      primary: primarySummary,
+      secondary: secondarySessions,
+      runVersion,
+      runStartedAt,
       prompt: promptText,
       error: safeErr,
       task: savedTask,
@@ -614,12 +770,26 @@ async function dispatchChatCore(rawInput, deps = null) {
 
   const dispatchRes = primaryOutcome.value;
   const finalConvId = dispatchRes.conversationId || dispatchRes.id || normalized.conversationId || null;
+  const targetDaemonPid = Number.isInteger(dispatchRes && dispatchRes.daemonPid) ? dispatchRes.daemonPid : 0;
+  const primarySession = {
+    nickId: primaryPlan.primarySwarmNickId || null,
+    accountKey: primaryAccountKey,
+    email: primaryPlan.expectedEmail || null,
+    daemonPid: targetDaemonPid || null,
+    conversationId: finalConvId,
+    pushed: true,
+    error: null,
+  };
+
   // Persist `normalized` (original stable nickIds), NEVER `dispatchTask` with dynamic `ag-default` alias!
-  const savedTask = persistTaskWithSecondary(storeImpl, {
+  const savedTask = persistTaskWithMetadata(storeImpl, {
     ...normalized,
     status: 'running',
     conversationId: finalConvId,
     chatMode: finalConvId ? 'existing' : normalized.chatMode,
+    runVersion,
+    runStartedAt,
+    primarySession,
     ...(secondarySessions.length ? { secondarySessions } : {}),
   });
 
@@ -627,24 +797,41 @@ async function dispatchChatCore(rawInput, deps = null) {
     taskId: savedTask.id,
     status: savedTask.status,
     conversationId: finalConvId,
+    runVersion,
+    runStartedAt,
+    primarySession,
     secondarySessions,
   });
 
   const shouldFocusAg = !isSelftest && !(rawInput && typeof rawInput === 'object' && rawInput.focusAgApp === false);
-  const targetDaemonPid = Number.isInteger(dispatchRes && dispatchRes.daemonPid) ? dispatchRes.daemonPid : 0;
   if (shouldFocusAg && targetDaemonPid > 0 && typeof launcherImpl.bringAgToFront === 'function') {
     launcherImpl.bringAgToFront({ targetPid: targetDaemonPid });
   }
 
+  const resolvedMode = dispatchRes.mode || (normalized.chatMode === 'existing' ? 'existing' : 'created');
+  const primarySummary = {
+    ok: true,
+    pushed: true,
+    mode: resolvedMode,
+    conversationId: finalConvId,
+    daemonPid: targetDaemonPid || null,
+    error: null,
+  };
+
   return {
     ok: true,
     pushed: true,
-    mode: dispatchRes.mode || (normalized.chatMode === 'existing' ? 'existing' : 'created'),
+    mode: resolvedMode,
     conversationId: finalConvId,
     daemonPid: targetDaemonPid || null,
     switchedTo: switchRes.switchedTo || null,
     hasSecondaryWindow,
+    primarySession,
     secondarySessions,
+    primary: primarySummary,
+    secondary: secondarySessions,
+    runVersion,
+    runStartedAt,
     prompt: promptText,
     task: savedTask,
   };

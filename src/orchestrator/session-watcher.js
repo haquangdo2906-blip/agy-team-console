@@ -21,6 +21,59 @@ function isIdleRunState(runState) {
   return /idle|done|completed|finished|stopped|success|failed|cancelled/i.test(runState);
 }
 
+function commitTaskProgressIfUnchanged(storeImpl, snapshotTask, progressPatch) {
+  if (!storeImpl || typeof storeImpl.loadTasks !== 'function') return null;
+  const tasks = storeImpl.loadTasks();
+  const latest = Array.isArray(tasks) ? tasks.find((t) => t && t.id === snapshotTask.id) : null;
+  if (!latest || latest.status !== 'running') {
+    return null;
+  }
+  const snapRunVer = snapshotTask.runVersion ?? null;
+  const latestRunVer = latest.runVersion ?? null;
+  const snapUpdated = snapshotTask.updatedAt ?? null;
+  const latestUpdated = latest.updatedAt ?? null;
+  if (snapRunVer !== latestRunVer || snapUpdated !== latestUpdated) {
+    return null;
+  }
+
+  const nextTask = {
+    ...latest,
+    status: progressPatch.status,
+    ...(Array.isArray(progressPatch.secondarySessions) && progressPatch.secondarySessions.length
+      ? { secondarySessions: progressPatch.secondarySessions }
+      : {}),
+  };
+
+  if (typeof storeImpl.upsertTask === 'function') {
+    const updated = storeImpl.upsertTask(nextTask);
+    const missingExtra =
+      (Array.isArray(nextTask.secondarySessions) && !Array.isArray(updated && updated.secondarySessions)) ||
+      (latest.primarySession && !(updated && updated.primarySession)) ||
+      (latest.runVersion !== undefined && (!updated || updated.runVersion !== latest.runVersion));
+    if (missingExtra && typeof storeImpl.saveTasks === 'function') {
+      try {
+        const refreshed = storeImpl.loadTasks();
+        const idx = refreshed.findIndex((t) => t && t.id === snapshotTask.id);
+        if (idx >= 0) {
+          refreshed[idx] = {
+            ...refreshed[idx],
+            status: progressPatch.status,
+            ...(nextTask.secondarySessions ? { secondarySessions: nextTask.secondarySessions } : {}),
+            ...(latest.primarySession ? { primarySession: latest.primarySession } : {}),
+            ...(latest.runVersion !== undefined ? { runVersion: latest.runVersion } : {}),
+            ...(latest.runStartedAt !== undefined ? { runStartedAt: latest.runStartedAt } : {}),
+          };
+          storeImpl.saveTasks(refreshed);
+        }
+      } catch {
+        // ignore mock stores without saveTasks
+      }
+    }
+    return updated || nextTask;
+  }
+  return nextTask;
+}
+
 function createSessionWatcher(deps = {}) {
   const storeImpl = deps.store || store;
   const swarmImpl = deps.swarm || swarm;
@@ -56,22 +109,41 @@ function createSessionWatcher(deps = {}) {
   }
 
   async function resolveDaemonConnection({ daemonPid, email, activeList }) {
+    const cleanEmail = typeof email === 'string' && email.trim() ? email.trim().toLowerCase() : null;
+    const hasPid = Number.isInteger(daemonPid) && daemonPid > 0;
+    const hasIdentityRequirement = Boolean(hasPid || cleanEmail);
+
     if (Array.isArray(activeList) && activeList.length > 0) {
-      if (Number.isInteger(daemonPid) && daemonPid > 0) {
+      if (hasPid) {
         const byPid = activeList.find((d) => d && d.daemonPid === daemonPid);
-        if (byPid) return byPid.conn || byPid;
+        if (byPid) {
+          if (!cleanEmail || !byPid.ok || !byPid.email || byPid.email === cleanEmail) {
+            return byPid.conn || byPid;
+          }
+        }
       }
-      if (email) {
-        const clean = String(email).trim().toLowerCase();
-        const byEmail = activeList.find((d) => d && d.ok && d.email === clean);
+      if (cleanEmail) {
+        const byEmail = activeList.find((d) => d && d.ok && d.email === cleanEmail);
         if (byEmail) return byEmail.conn || byEmail;
       }
-      return activeList[0].conn || activeList[0];
+      if (hasIdentityRequirement) {
+        return null;
+      }
+      if (activeList.length === 1) {
+        return activeList[0].conn || activeList[0];
+      }
+      return null;
     }
-    if (email && typeof lsImpl.findDaemonByEmail === 'function') {
-      const found = await lsImpl.findDaemonByEmail(email, { daemonDir, env }).catch(() => null);
+
+    if (cleanEmail && typeof lsImpl.findDaemonByEmail === 'function') {
+      const found = await lsImpl.findDaemonByEmail(cleanEmail, { daemonDir, env }).catch(() => null);
       if (found) return found.conn || found;
     }
+
+    if (hasIdentityRequirement) {
+      return null;
+    }
+
     if (typeof lsImpl.resolveConnection === 'function') {
       return lsImpl.resolveConnection(env);
     }
@@ -85,6 +157,10 @@ function createSessionWatcher(deps = {}) {
       if (conn) {
         const res = await lsImpl.getRunState(conversationId, env, conn);
         return res && res.runState ? String(res.runState) : null;
+      }
+      // If caller gave explicit daemonPid or email and no verified daemon matched, refuse to guess!
+      if ((Number.isInteger(daemonPid) && daemonPid > 0) || (typeof email === 'string' && email.trim())) {
+        return null;
       }
       const res = await lsImpl.getRunState(conversationId, env);
       return res && res.runState ? String(res.runState) : null;
@@ -101,10 +177,13 @@ function createSessionWatcher(deps = {}) {
       if (!runningTasks.length) return [];
 
       let activeList = null;
-      const needsMultiDaemonLookup = runningTasks.some(
-        (t) => Array.isArray(t.secondarySessions) && t.secondarySessions.some((s) => s && s.conversationId)
+      const needsDaemonLookup = runningTasks.some(
+        (t) =>
+          Boolean(daemonDir) ||
+          Boolean(t.primarySession) ||
+          (Array.isArray(t.secondarySessions) && t.secondarySessions.some((s) => s && s.conversationId))
       );
-      if ((daemonDir || needsMultiDaemonLookup) && typeof lsImpl.listActiveDaemonsWithIdentity === 'function') {
+      if (needsDaemonLookup && typeof lsImpl.listActiveDaemonsWithIdentity === 'function') {
         activeList = await lsImpl.listActiveDaemonsWithIdentity({ daemonDir, env }).catch(() => null);
       }
 
@@ -117,13 +196,26 @@ function createSessionWatcher(deps = {}) {
           secondaryStates: {},
         };
 
-        const sessionChecks = [];
+        const primaryMeta = task.primarySession && typeof task.primarySession === 'object' ? task.primarySession : null;
+        const primaryConvId = task.conversationId || (primaryMeta && primaryMeta.conversationId) || null;
+        const primaryDispatched = Boolean(primaryConvId && (!primaryMeta || primaryMeta.pushed !== false));
+
+        let expectedSessionCount = 0;
+        let resolvedTerminalCount = 0;
+        let anyRunningNow = false;
+
         let nextPrimaryState = prev.primaryState;
-        if (task.conversationId) {
-          const st = await pollConversationState(task.conversationId, { activeList });
+        if (primaryDispatched) {
+          expectedSessionCount += 1;
+          const st = await pollConversationState(primaryConvId, {
+            daemonPid: primaryMeta && Number.isInteger(primaryMeta.daemonPid) ? primaryMeta.daemonPid : null,
+            email: primaryMeta && typeof primaryMeta.email === 'string' ? primaryMeta.email : null,
+            activeList,
+          });
           if (st) {
             nextPrimaryState = st;
-            sessionChecks.push(st);
+            if (isRunningRunState(st)) anyRunningNow = true;
+            else if (isIdleRunState(st)) resolvedTerminalCount += 1;
           }
         }
 
@@ -133,27 +225,31 @@ function createSessionWatcher(deps = {}) {
         const nextSecondaryStates = { ...prev.secondaryStates };
         for (const sec of nextSecondarySessions) {
           if (!sec || !sec.conversationId || sec.pushed === false) continue;
+          expectedSessionCount += 1;
           const st = await pollConversationState(sec.conversationId, {
-            daemonPid: sec.daemonPid || null,
-            email: sec.email || null,
+            daemonPid: Number.isInteger(sec.daemonPid) ? sec.daemonPid : null,
+            email: typeof sec.email === 'string' ? sec.email : null,
             activeList,
           });
           if (st) {
             sec.runState = st;
             nextSecondaryStates[sec.nickId || sec.conversationId] = st;
-            sessionChecks.push(st);
+            if (isRunningRunState(st)) anyRunningNow = true;
+            else if (isIdleRunState(st)) resolvedTerminalCount += 1;
           }
         }
 
         const swarmProgress =
-          task.conversationId && typeof swarmImpl.inspectSwarmProgress === 'function'
-            ? swarmImpl.inspectSwarmProgress(brainRoot, task.conversationId, 0)
+          primaryConvId && typeof swarmImpl.inspectSwarmProgress === 'function'
+            ? swarmImpl.inspectSwarmProgress(brainRoot, primaryConvId, 0, {
+                minTime: task.runStartedAt || null,
+              })
             : { hasSwarm: false, lastSeq: 0, hasCoordinatorDone: false, activeMembers: 0 };
 
-        const anyRunningNow = sessionChecks.some((st) => isRunningRunState(st));
-        const allIdleNow = sessionChecks.length > 0 && sessionChecks.every((st) => isIdleRunState(st));
+        const allExpectedTerminal = expectedSessionCount > 0 && resolvedTerminalCount === expectedSessionCount;
         const sawRunning = prev.sawRunning || anyRunningNow;
-        const completed = (sawRunning && allIdleNow) || Boolean(swarmProgress.hasCoordinatorDone && !anyRunningNow);
+        const completed =
+          allExpectedTerminal && (sawRunning || Boolean(swarmProgress.hasCoordinatorDone));
 
         const changed =
           nextPrimaryState !== prev.primaryState ||
@@ -169,31 +265,17 @@ function createSessionWatcher(deps = {}) {
         });
 
         let finalStatus = task.status;
-        if (completed && typeof storeImpl.upsertTask === 'function') {
-          finalStatus = 'done';
-          const updated = storeImpl.upsertTask({
-            ...task,
+        if (completed) {
+          const committed = commitTaskProgressIfUnchanged(storeImpl, task, {
             status: 'done',
-            ...(nextSecondarySessions.length ? { secondarySessions: nextSecondarySessions } : {}),
+            secondarySessions: nextSecondarySessions,
           });
-          if (
-            nextSecondarySessions.length &&
-            updated &&
-            !Array.isArray(updated.secondarySessions) &&
-            typeof storeImpl.loadTasks === 'function' &&
-            typeof storeImpl.saveTasks === 'function'
-          ) {
-            try {
-              const all = storeImpl.loadTasks();
-              const idx = all.findIndex((t) => t && t.id === task.id);
-              if (idx >= 0) {
-                all[idx] = { ...all[idx], secondarySessions: nextSecondarySessions };
-                storeImpl.saveTasks(all);
-              }
-            } catch {
-              // ignore
-            }
+          if (!committed) {
+            // Task was modified, re-dispatched, or deleted concurrently during RPC awaits
+            trackedState.delete(task.id);
+            continue;
           }
+          finalStatus = 'done';
           trackedState.delete(task.id);
         }
 
@@ -202,7 +284,7 @@ function createSessionWatcher(deps = {}) {
             taskId: task.id,
             status: finalStatus,
             runState: nextPrimaryState,
-            conversationId: task.conversationId || null,
+            conversationId: primaryConvId,
             secondarySessions: nextSecondarySessions,
             swarm: swarmProgress.hasSwarm ? swarmProgress : null,
           };
