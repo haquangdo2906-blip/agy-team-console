@@ -1,6 +1,6 @@
 ---
 name: AGY Team Console
-description: Studio Command Deck desktop orchestration console (Linear × Raycast × Cockpit Precision · v0.8.0)
+description: Studio Command Deck desktop orchestration console (Linear × Raycast × Cockpit Precision · v1.0.0)
 colors:
   midnight-bg: "#080c14"
   midnight-col: "#0b101b"
@@ -209,13 +209,13 @@ components:
     padding: "14px 15px"
 ---
 
-# Design System: AGY Team Console (v0.8.0)
+# Design System: AGY Team Console (v1.0.0)
 
 ## Overview
 
 **Creative North Star: "Studio Command Deck & Cockpit Precision"**
 
-AGY Team Console v0.8.0 evolves the instrument-grade **Linear × Raycast × Cockpit Precision** language into a reactive **Command Deck** built for multi-account orchestration (`Antigravity (Gemini · Claude)` & `GPT · Codex`), one-click native surface launchers (`AG Agent gốc` · `AG IDE` · `AG CLI`), two-tier flexible queue dispatch with dual-Google window guidance, tier-gated model routing (`ULTRA` / `PRO` / `PLUS` / `FREE`), and direct Antigravity Daemon chat injection. Visual hierarchy comes from calibrated surface luminance steps, crisp `1px` architectural hairlines, top-edge specular highlights (`inset 0 1px 0 var(--edge-shine)`), and disciplined variable typography—never from decorative gradients or thick colored side-tabs.
+AGY Team Console v1.0.0 refines the instrument-grade **Linear × Raycast × Cockpit Precision** language onto a **5-layer modular architecture** (`core` · `providers` · `orchestrator` · `ipc` · `renderer/{state,i18n,components,views,styles}`) built for multi-account orchestration (`Antigravity: Gemini · Claude` & `GPT · Codex`), one-click native surface launchers (`AG Agent gốc` · `AG IDE` · `AG CLI`), **Option 1 parallel dual-Google auto-seeding** (automatic `state.vscdb` Protobuf OAuth token injection + simultaneous RPC dispatch into primary & secondary Antigravity daemons), persistent **Cockpit Tools WebSocket** realtime quota/account synchronization, and live **Session Watcher** progress tracking. Visual hierarchy comes from calibrated surface luminance steps, crisp `1px` architectural hairlines, top-edge specular highlights (`inset 0 1px 0 var(--edge-shine)`), and disciplined variable typography—never from decorative gradients or thick colored side-tabs.
 
 Every surface, badge, and interactive control uses opaque, high-contrast color tokens rather than low-contrast translucent washes or multi-hue gradients. All **4 surface modes × 6 monochromatic accents** (24 combinations) enforce explicit solid hex pairings with verified **WCAG AAA (`>= 7.0:1`)** contrast on solid interactive controls and **WCAG AA (`>= 4.8:1`)** across all body, secondary, and status text.
 
@@ -315,15 +315,21 @@ Each `(mode, accent)` pair defines `--accent` (text, strokes, focus rings), `--a
 ### Named Rules
 **The Tabular Telemetry Rule.** Every numeric readout—quota percentages, 5h/weekly timers, column counts, step badges, and pixel dimensions—uses `font-variant-numeric: tabular-nums` so columns never jitter during live updates.
 
-## Layout
+## Layout & Modular Architecture (v1.0.0)
 
-- **Command Deck Topbar (`52px` fixed height):** Horizontal bar (`padding: 0 14px`) housing geometric `.brand` (`v0.8`), recessed segmented `.tabs` with live count badges (`.tab-badge`), active Antigravity account switch pill (`#top-active-nick`), live Daemon pill (`#conn`), recessed native surface launcher cluster `.ag-launch-group` (`AG Agent` · `AG IDE` · `AG CLI`), and primary action `#btn-new`.
-- **Flexible Orchestration Board (`.board`):** Supports three seamless modes via `.board-subbar` (`.board-stage-pills`, `.board-layout-pills`, `#board-search`): compartmentalized 3-column Kanban (`repeat(3, minmax(0, 1fr))`), single-stage 2-tier expanded Queue (`Hàng đợi`) showing `@agent` + `Email` + `Plan Tier` + real `%` quota + `Đẩy thẳng Chat AG` + conditional `Copy riêng AG #2`, and wide card grid / orchestration list layouts.
+- **5-Layer Runtime Architecture:**
+  - `src/core/`: Secret redaction (`redact.js`), canonical schema normalization (`schema.js`), serialized atomic JSON store (`atomic-store.js`), and state `EventEmitter` (`event-bus.js`).
+  - `src/providers/`: Persistent Cockpit WebSocket & automation client (`cockpit-ws-client.js`), pure-JS Protobuf + `node:sqlite` `state.vscdb` OAuth injector (`vscdb-injector.js`), Codex refresh-token vault rotation guard (`codex-manager.js`), live quota aggregator (`quota-aggregator.js`), Antigravity daemon registry (`ls-daemon-registry.js`), and isolated surface launcher (`surface-launcher.js`).
+  - `src/orchestrator/`: Window execution planner (`execution-planner.js`), swarm & secondary prompt builder (`prompt-builder.js`), Option 1 multi-window parallel dispatcher (`multi-dispatch.js`), and `.unref()` session status watcher (`session-watcher.js`).
+  - `src/ipc/`: Schema-validated IPC router (`register-ipc.js`) pushing `state:event` updates via frozen `preload.js` bridge.
+  - `src/renderer/`: CSP-safe (`script-src 'self'`, zero bundler, Dual Browser/CommonJS `window.AGY`) modules split into `state/store.js`, `i18n/messages.js`, `components/{topbar,agent-tile,account-card}.js`, `views/{board-view,task-drawer,accounts-view,office-view}.js`, and layered stylesheets `styles/{tokens,layout,board,drawer,accounts}.css` imported cleanly by `styles.css`.
+- **Command Deck Topbar (`52px` fixed height):** Horizontal bar (`padding: 0 14px`) housing geometric `.brand` (`v1.0`), recessed segmented `.tabs` with live count badges (`.tab-badge`), active Antigravity account switch pill (`#top-active-nick`), live Daemon pill (`#conn`), recessed native surface launcher cluster `.ag-launch-group` (`AG Agent` · `AG IDE` · `AG CLI`), and primary action `#btn-new`.
+- **Flexible Orchestration Board (`.board`):** Supports three seamless modes via `.board-subbar` (`.board-stage-pills`, `.board-layout-pills`, `#board-search`): compartmentalized 3-column Kanban (`repeat(3, minmax(0, 1fr))`), single-stage 2-tier expanded Queue (`Hàng đợi`) showing `@agent` + `Email` + `Plan Tier` + real `%` quota + `secondarySessions` live status + `Đẩy thẳng Chat AG` + fallback `Copy riêng AG #2`, and wide card grid / orchestration list layouts.
 - **Ready-Nicks Threshold Strip (`#ck-ready-banner` & `#d-ready-nicks`):** Houses summary telemetry, quick preset pills (`.ready-preset-pills`: `Mọi nick >0%` · `>= 30%` · `>= 60%` · `>= 80%`), precision `0%–90%` range slider (`#ck-ready-range`, `#d-ready-range`) with `tabular-nums` readout, and live-filtered `[email · ULTRA · 94%]` chips.
-- **Smart Dual-Google & Cockpit Guidance (`.dual-ag-notice`):** Contextual tonal strip inside `#drawer` explaining 2-account Google split execution (`Acc #1` via main AG Chat + `Acc #2` via isolated window with 1-click `Mở cửa sổ riêng` & `Copy riêng AG #2`) or automatic Cockpit Tools activation for single-account dispatch.
-- **Studio Native Surface Bay (`#acct-grid` -> `.acct` -> `.surfaces`):** Three balanced Studio cards (`Antigravity`, `GPT · Codex`, `GitHub CLI`) containing borderless tonal `.surface` sub-rows (`AG Agent gốc`, `AG IDE`, `AG CLI` with live CLI version & login badge) and explicit action buttons.
+- **Smart Dual-Google & Option 1 Auto-Dispatch Guidance (`.dual-ag-notice`):** Contextual tonal strip inside `#drawer` explaining Option 1 simultaneous multi-window execution (**"Tự động đăng nhập sẵn & đẩy thẳng song song đa cửa sổ AG"** with live per-session status `secondarySessions` and toggle), while keeping `Mở cửa sổ riêng` & `Copy riêng AG #2` available as fallback controls.
+- **Studio Native Surface Bay (`#acct-grid` -> `.acct` -> `.surfaces`):** Three balanced Studio cards (`Antigravity`, `GPT · Codex`, `GitHub CLI`) containing borderless tonal `.surface` sub-rows (`AG Agent gốc`, `AG IDE`, `AG CLI`, `GitHub CLI (gh)` separated from `Git trên IDE`) and explicit action buttons including `Làm mới hạn mức thật` (`nicks:refreshQuota`).
 - **Cockpit Overview Grid (`.cockpit-grid`):** Auto-filling account cards (`repeat(auto-fill, minmax(350px, 1fr)); gap: 14px`), collapsing to `1fr` below `760px`, with an internal `2×2` quota grid (`.ck-quota-grid`) and explicit labeled action buttons (`Kích hoạt`, `Mở cửa sổ`, `Giao việc`).
-- **Square 1:1 Agent Grid (`.agents-grid`):** Responsive square grid (`repeat(auto-fill, minmax(var(--agent-tile-min, 240px), 1fr)); gap: 12px; align-items: stretch`) where every `.agent` and `.agent-add-tile` enforces `aspect-ratio: 1 / 1; min-height: 200px; min-width: 0` (`padding: 10px 11px; gap: 5px; overflow-y: auto`), preserving exact `1:1` geometry across compact (`680×580`), medium (`760×640`), and wide (`1120×740`) modal presets.
+- **Square 1:1 Agent Grid (`.agents-grid`):** Responsive square grid (`repeat(auto-fill, minmax(var(--agent-tile-min, 240px), 1fr)); gap: 12px; align-items: stretch`) where every `.agent` and `.agent-add-tile` enforces `aspect-ratio: 1 / 1; min-height: 200px; min-width: 0` (`padding: 10px 11px; gap: 5px; overflow-y: auto`), updating `--agent-tile-min` via a dynamic `CSSStyleSheet` rule (never inline `style=`) across compact (`680×580`), medium (`760×640`), and wide (`1120×740`) modal presets.
 
 ## Elevation & Depth
 

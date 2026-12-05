@@ -1224,6 +1224,192 @@ test('dispatch two consecutive runs with active ag-ck-* aliasIds, mixed isolated
       }
     }
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 60 });
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 80 });
+    } catch {
+      // Ignore transient Windows EPERM if detached cmd.exe from openConsole is still exiting
+    }
+  }
+});
+
+test('v1.0.0 Round 2 hardening (#7, #8, #10, #11, #13): mutex errors, deep event redaction, WS connect guard, IPC DTO sanitize, Codex asset sync', async () => {
+  const atomicStore = require('../src/core/atomic-store');
+  const eventBus = require('../src/core/event-bus');
+  const schema = require('../src/core/schema');
+  const registerIpcMod = require('../src/ipc/register-ipc');
+  const cockpitWsClient = require('../src/providers/cockpit-ws-client');
+  const codexManager = require('../src/providers/codex-manager');
+  const status = require('../src/lib/status');
+
+  // #7: withFileLock must never trigger unhandledRejection when operation throws, and subsequent lock calls must succeed
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-v100-hardening-'));
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const lockTarget = path.join(tmpRoot, 'lock-target.json');
+    await assert.rejects(
+      () =>
+        atomicStore.withFileLock(lockTarget, async () => {
+          throw new Error('simulated lock operation failure');
+        }),
+      /simulated lock operation failure/
+    );
+    await new Promise((r) => setImmediate(r));
+    const afterErr = await atomicStore.withFileLock(lockTarget, async () => 'recovered-ok');
+    assert.strictEqual(afterErr, 'recovered-ok');
+    assert.strictEqual(unhandled.length, 0, 'withFileLock must not emit unhandledRejection');
+
+    // #8: event-bus deep recursive secret redaction + allowlist stripping on cockpit events
+    const capturedEvents = [];
+    const offBus = eventBus.onStateEvent((ev) => capturedEvents.push(ev));
+    try {
+      const secretBearer = 'Bearer ' + 'jwt_secret_' + 'X'.repeat(20);
+      const secretGhp = 'gh' + 'p_' + 'Z'.repeat(28);
+      eventBus.emitStateEvent('cockpit:changed', {
+        source: 'ws',
+        event: 'data_changed',
+        meta: { message: `leak ${secretBearer}` },
+        unexpectedExtra: 'must-be-dropped',
+      });
+      eventBus.emitStateEvent('task:progress', {
+        taskId: 't-bus-1',
+        nested: {
+          items: [secretGhp, { note: `Authorization: ${secretBearer}` }],
+        },
+      });
+      const ckEvt = capturedEvents.find((e) => e.type === 'cockpit:changed');
+      assert.ok(ckEvt);
+      assert.strictEqual(ckEvt.payload.meta, undefined);
+      assert.strictEqual(ckEvt.payload.unexpectedExtra, undefined);
+      assert.strictEqual(ckEvt.payload.event, 'data_changed');
+
+      const progEvt = capturedEvents.find((e) => e.type === 'task:progress');
+      assert.ok(progEvt);
+      const serialized = JSON.stringify(progEvt);
+      assert.ok(!serialized.includes(secretGhp));
+      assert.ok(!serialized.includes('jwt_secret_'));
+    } finally {
+      offBus();
+    }
+
+    // #10: PersistentCockpitWsClient startup connect() failure with valid server.json on closed port must reject cleanly without unhandledRejection
+    const http = require('node:http');
+    const closedProbe = http.createServer();
+    const closedPort = await new Promise((r) => closedProbe.listen(0, '127.0.0.1', () => r(closedProbe.address().port)));
+    await new Promise((r) => closedProbe.close(r));
+
+    const ckDir = path.join(tmpRoot, 'ck-closed');
+    fs.mkdirSync(ckDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(ckDir, 'server.json'),
+      JSON.stringify({ ws_port: closedPort, pid: process.pid, auth_token: 'tok-closed' }),
+      'utf8'
+    );
+    const client = new cockpitWsClient.PersistentCockpitWsClient({
+      cockpitDir: ckDir,
+      requestTimeoutMs: 500,
+      reconnect: false,
+    });
+    client.on('error', () => {});
+    await Promise.resolve(client.connect()).catch(() => {});
+    await new Promise((r) => setTimeout(r, 30));
+    client.close();
+    assert.strictEqual(unhandled.length, 0);
+
+    const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8');
+    assert.match(mainSrc, /cockpitWsClient\.connect\(\)\)\.catch\(/);
+
+    // #11: schema.sanitizeTaskFromRenderer + registerIpc tasks:save strip spoofed runtime fields & enforce limits
+    const cleanDto = schema.sanitizeTaskFromRenderer({
+      id: 't-spoof',
+      title: 'Valid Task',
+      secondarySessions: [{ nickId: 'spoofed', pushed: true }],
+      primarySession: { pushed: true, daemonPid: 9999 },
+      runVersion: 99,
+      runStartedAt: '2099-01-01T00:00:00Z',
+      agents: Array.from({ length: 20 }, (_, i) => ({ name: `a-${i}`, model: 'm', mission: 'do' })),
+    });
+    assert.strictEqual(cleanDto.secondarySessions, undefined);
+    assert.strictEqual(cleanDto.primarySession, undefined);
+    assert.strictEqual(cleanDto.runVersion, undefined);
+    assert.strictEqual(cleanDto.runStartedAt, undefined);
+    assert.strictEqual(cleanDto.agents.length, schema.MAX_AGENTS);
+
+    const handlers = new Map();
+    const mainHtml = path.join(__dirname, '..', 'src', 'renderer', 'index.html');
+    const fakeUrl = require('node:url').pathToFileURL(mainHtml).href;
+    const fakeWin = {
+      isDestroyed: () => false,
+      webContents: { isDestroyed: () => false, mainFrame: { url: fakeUrl }, send: () => {} },
+    };
+    const dispose = registerIpcMod.registerIpc({
+      electron: {
+        ipcMain: { handle: (ch, fn) => handlers.set(ch, fn), removeHandler: (ch) => handlers.delete(ch) },
+        dialog: {},
+        clipboard: { writeText: () => {} },
+        shell: {},
+      },
+      getMainWin: () => fakeWin,
+      eventBus: { onStateEvent: () => () => {}, emitStateEvent: () => {} },
+    });
+    try {
+      const fakeEvent = { sender: fakeWin.webContents, senderFrame: fakeWin.webContents.mainFrame };
+      const saveFn = handlers.get('tasks:save');
+      const saved = await saveFn(fakeEvent, {
+        id: 't-ipc-clean',
+        title: 'IPC Clean Task',
+        project: tmpRoot,
+        secondarySessions: [{ nickId: 'spoofed', pushed: true }],
+        primarySession: { pushed: true },
+        runVersion: 42,
+        agents: [{ name: 'a1', nickId: 'ag-default', model: 'gemini-4-hydrogen-high', mission: 'work' }],
+      });
+      assert.strictEqual(saved.secondarySessions, undefined);
+      assert.strictEqual(saved.primarySession, undefined);
+      assert.strictEqual(saved.runVersion, undefined);
+
+      const savedOverLimit = await saveFn(fakeEvent, {
+        title: 'A'.repeat(250),
+        agents: Array.from({ length: 17 }, (_, i) => ({ name: `a-${i}`, model: 'm', mission: 'x' })),
+      });
+      assert.strictEqual(savedOverLimit.agents.length, schema.MAX_AGENTS);
+      assert.strictEqual(savedOverLimit.title.length, schema.MAX_TASK_TITLE_LEN);
+      await assert.rejects(() => saveFn(fakeEvent, ['not-an-object']), /không hợp lệ/);
+    } finally {
+      dispose();
+    }
+
+    // #13: openIsolatedCodex & loginNick(codex-home) call codexManager.ensureSharedCodexAssets(profileDir)
+    const origEnsure = codexManager.ensureSharedCodexAssets;
+    const origResolveCodex = status.resolveCodexBin;
+    const syncedDirs = [];
+    const fakeCodexBin = process.platform === 'win32'
+      ? path.join(tmpRoot, 'codex-noop.cmd')
+      : path.join(tmpRoot, 'codex-noop.sh');
+    fs.writeFileSync(fakeCodexBin, process.platform === 'win32' ? '@echo off\r\nexit /b 0\r\n' : '#!/bin/sh\nexit 0\n', 'utf8');
+    try {
+      codexManager.ensureSharedCodexAssets = (dir) => {
+        syncedDirs.push(dir);
+        return { ok: true, copied: [], skipped: [] };
+      };
+      status.resolveCodexBin = () => fakeCodexBin;
+
+      const codexNick = { id: 'codex-iso-r2', provider: 'gpt', authMode: 'codex-home', label: 'Codex Iso R2' };
+      const resOpen = await accounts.openNickWindow(codexNick);
+      assert.strictEqual(resOpen.mode, 'codex-isolated');
+      assert.strictEqual(syncedDirs.length, 1);
+      assert.ok(syncedDirs[0].includes('codex-iso-r2'));
+    } finally {
+      codexManager.ensureSharedCodexAssets = origEnsure;
+      status.resolveCodexBin = origResolveCodex;
+    }
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 15, retryDelay: 80 });
+    } catch {
+      // Ignore transient Windows EPERM on detached child cleanup
+    }
   }
 });

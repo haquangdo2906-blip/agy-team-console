@@ -2,7 +2,7 @@
 
 /**
  * Sandboxed preload & main-world mouse/keyboard stabilizer + Low-Lag GPU Booster
- * for the embedded 3D Agent Office WebContentsView.
+ * + Agent Progress Event bridge for the embedded 3D Agent Office WebContentsView.
  *
  * Self-contained (no filesystem requires) so it runs cleanly with
  * `sandbox: true, contextIsolation: true, nodeIntegration: false`, while
@@ -90,6 +90,8 @@ function installOfficeInputGuard(win, initialOptions) {
   let avgLockedSpeed = 0;
   const activeScenePointerIds = new Set();
   const wrappedPlayers = typeof WeakSet === 'function' ? new WeakSet() : null;
+  const agentProgressListeners = new Set();
+  let lastAgentProgress = null;
 
   const now = () =>
     win.performance && typeof win.performance.now === 'function' ? win.performance.now() : Date.now();
@@ -340,6 +342,44 @@ function installOfficeInputGuard(win, initialOptions) {
       scheduleAnimationFlush();
     }
     return officePaused;
+  }
+
+  /* ---------- Real-Time Agent Progress Event Bridge (v1.0.0) ---------- */
+  function pushAgentProgress(payload) {
+    if (!payload || typeof payload !== 'object') return false;
+    lastAgentProgress = payload;
+    const o = getOffice();
+    if (o) {
+      o.lastAgentProgress = payload;
+      if (typeof o.onAgentProgress === 'function') {
+        try {
+          o.onAgentProgress(payload);
+        } catch {
+          // Ignore 3D scene hook errors
+        }
+      }
+    }
+    for (const cb of [...agentProgressListeners]) {
+      try {
+        cb(payload);
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
+    try {
+      if (typeof win.dispatchEvent === 'function' && typeof win.CustomEvent === 'function') {
+        win.dispatchEvent(new win.CustomEvent('agy:agent-progress', { detail: payload }));
+      }
+    } catch {
+      // Ignore in mock environments
+    }
+    return true;
+  }
+
+  function onAgentProgress(cb) {
+    if (typeof cb !== 'function') return () => {};
+    agentProgressListeners.add(cb);
+    return () => agentProgressListeners.delete(cb);
   }
 
   /* ---------- Mouse / Keyboard Stabilizer ---------- */
@@ -842,6 +882,9 @@ function installOfficeInputGuard(win, initialOptions) {
     setPaused: setOfficePaused,
     resetOfficeInput,
     syncPlayerLockMode,
+    pushAgentProgress,
+    onAgentProgress,
+    getLastAgentProgress: () => lastAgentProgress,
   };
 
   win.__agyOfficeInputGuardInstalled = true;
@@ -850,6 +893,7 @@ function installOfficeInputGuard(win, initialOptions) {
   win.__agySetOfficeLowLag = setOfficeLowLag;
   win.__agySetOfficePaused = setOfficePaused;
   win.__agyResetOfficeInput = resetOfficeInput;
+  win.__agyPushOfficeAgentProgress = pushAgentProgress;
 
   if (doc && typeof doc.addEventListener === 'function') {
     doc.addEventListener('DOMContentLoaded', () => {
@@ -878,7 +922,7 @@ if (typeof process !== 'undefined' && process && process.type === 'renderer') {
     if (!process.isMainFrame && process.isMainFrame !== undefined) {
       // Only install in top-level frame of office WebContentsView
     } else {
-      const { webFrame } = require('electron');
+      const { webFrame, ipcRenderer } = require('electron');
       const argv = Array.isArray(process.argv) ? process.argv : [];
       const modeArg = argv.find((a) => typeof a === 'string' && a.startsWith('--agy-office-mouse='));
       const lowLagArg = argv.find((a) => typeof a === 'string' && a.startsWith('--agy-office-lowlag='));
@@ -886,6 +930,23 @@ if (typeof process !== 'undefined' && process && process.type === 'renderer') {
       const lowLag = lowLagArg ? lowLagArg.split('=')[1] !== '0' : true;
       if (webFrame && typeof webFrame.executeJavaScript === 'function') {
         webFrame.executeJavaScript(buildOfficeInputBootstrapScript({ mouseMode, lowLag })).catch(() => {});
+        if (ipcRenderer && typeof ipcRenderer.on === 'function') {
+          const forwardProgress = (_e, payload) => {
+            if (!payload || typeof payload !== 'object') return;
+            const serialized = JSON.stringify(payload);
+            webFrame
+              .executeJavaScript(`if (window.__agyPushOfficeAgentProgress) window.__agyPushOfficeAgentProgress(${serialized});`)
+              .catch(() => {});
+          };
+          ipcRenderer.on('office:agentProgress', forwardProgress);
+          ipcRenderer.on('state:event', (_e, evt) => {
+            if (!evt || typeof evt !== 'object') return;
+            const t = String(evt.type || evt.event || '');
+            if (t === 'task:progress' || t === 'task.progress') {
+              forwardProgress(_e, evt.payload || evt);
+            }
+          });
+        }
       }
     }
   } catch {

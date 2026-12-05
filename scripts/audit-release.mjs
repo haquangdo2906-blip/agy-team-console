@@ -35,20 +35,31 @@ try {
   record('syntax-check', false, err.stderr?.toString() || err.message);
 }
 
-// 2. Version & download link check between package.json and docs/index.html
+// 2. Version & download link sync check between package.json, README.md, and docs/index.html
 try {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   const docsPath = path.join(ROOT, 'docs', 'index.html');
+  const readmePath = path.join(ROOT, 'README.md');
   const docsHtml = fs.readFileSync(docsPath, 'utf8');
+  const readmeMd = fs.existsSync(readmePath) ? fs.readFileSync(readmePath, 'utf8') : '';
   const hasDownloadLink = /releases\/latest\/download\/AGY-Team-Console-win32-x64\.zip/.test(docsHtml);
-  const versionMatched = docsHtml.includes(`v${pkg.version}`);
+  const expectedVer = `v${pkg.version}`;
+  const docsVersionMatched = docsHtml.includes(expectedVer);
+  const readmeVersionMatched = readmeMd.includes(expectedVer);
   if (!hasDownloadLink) {
     record('docs-release-check', false, 'Missing latest release .zip download link in docs/index.html');
-  } else if (!versionMatched) {
-    console.log(`[WARN] docs-version-sync: package.json is v${pkg.version}, docs/index.html does not mention v${pkg.version}`);
-    record('docs-release-check', true, `Download link present (warning: docs version string differs from v${pkg.version})`);
+  } else if (!docsVersionMatched || !readmeVersionMatched) {
+    const missing = [
+      !docsVersionMatched ? 'docs/index.html' : null,
+      !readmeVersionMatched ? 'README.md' : null,
+    ].filter(Boolean);
+    record(
+      'docs-release-check',
+      false,
+      `Version mismatch: package.json is ${expectedVer}, missing ${expectedVer} in ${missing.join(', ')}`
+    );
   } else {
-    record('docs-release-check', true, `v${pkg.version} synced and download link present`);
+    record('docs-release-check', true, `${expectedVer} synced across package.json, README.md, docs/index.html and download link present`);
   }
 } catch (err) {
   record('docs-release-check', false, err.message);

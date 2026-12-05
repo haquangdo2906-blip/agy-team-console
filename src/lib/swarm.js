@@ -336,6 +336,65 @@ function readTranscriptTail(brainRoot, convId, n = 40) {
   }
 }
 
+function parseBoardTimeMs(rawTime) {
+  if (!rawTime || typeof rawTime !== 'string') return NaN;
+  const trimmed = rawTime.trim();
+  if (!trimmed) return NaN;
+  const parsed = Date.parse(trimmed);
+  if (Number.isFinite(parsed)) return parsed;
+  return NaN;
+}
+
+function inspectSwarmProgress(brainRoot, convId, sinceSeq = 0, opts = {}) {
+  const out = {
+    hasSwarm: false,
+    title: null,
+    memberCount: 0,
+    activeMembers: 0,
+    lastSeq: 0,
+    hasCoordinatorDone: false,
+    latestUpdate: null,
+  };
+  const dir = swarmDir(brainRoot, convId);
+  if (!dir) return out;
+  const meta = safeReadJson(path.join(dir, 'swarm.json'));
+  const membersData = safeReadJson(path.join(dir, 'members.json'));
+  if (!meta && !membersData) return out;
+
+  out.hasSwarm = true;
+  if (membersData && typeof membersData.title === 'string' && membersData.title.trim()) {
+    out.title = cleanPreviewSnippet(membersData.title);
+  }
+  const memberEntries = membersData && membersData.members ? Object.values(membersData.members) : [];
+  out.memberCount = memberEntries.length;
+  out.activeMembers = memberEntries.filter((m) => m && !m.killed && m.phase !== 'done').length;
+
+  const minTimeRaw = opts && (opts.minTime || opts.runStartedAt);
+  const minTimeMs = minTimeRaw ? Date.parse(String(minTimeRaw)) : NaN;
+  const hasMinTime = Number.isFinite(minTimeMs);
+
+  const board = readBoard(brainRoot, convId, sinceSeq);
+  if (board.length > 0) {
+    const last = board[board.length - 1];
+    out.lastSeq = last.seq;
+    out.latestUpdate = {
+      seq: last.seq,
+      agent: last.agent,
+      text: cleanPreviewSnippet(last.text),
+      time: last.time || null,
+    };
+    out.hasCoordinatorDone = board.some((m) => {
+      if (!m || m.agent !== 'coordinator' || !/\[done\]/i.test(String(m.text || ''))) {
+        return false;
+      }
+      if (!hasMinTime) return true;
+      const msgMs = parseBoardTimeMs(m.time);
+      return Number.isFinite(msgMs) && msgMs >= minTimeMs - 1000;
+    });
+  }
+  return out;
+}
+
 module.exports = {
   DEFAULT_BRAIN_ROOT,
   DEFAULT_CONVERSATIONS_ROOT,
@@ -349,4 +408,5 @@ module.exports = {
   formatTranscriptEntry,
   readBoard,
   readTranscriptTail,
+  inspectSwarmProgress,
 };
