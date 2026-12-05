@@ -2,18 +2,49 @@
 
 const store = require('./store');
 
+function nickMatchesId(nick, nickId) {
+  if (!nick || typeof nick !== 'object' || !nickId) return false;
+  const target = String(nickId).trim();
+  if (!target) return false;
+  if (String(nick.id || '').trim() === target) return true;
+  if (Array.isArray(nick.aliasIds) && nick.aliasIds.some((al) => String(al || '').trim() === target)) {
+    return true;
+  }
+  return false;
+}
+
 function findNick(nickCatalogOrMap, nickId) {
   if (!nickId || !nickCatalogOrMap) return null;
+  const key = String(nickId).trim();
+  if (!key) return null;
   if (nickCatalogOrMap instanceof Map) {
-    return nickCatalogOrMap.get(nickId) || null;
+    if (nickCatalogOrMap.has(key)) return nickCatalogOrMap.get(key) || null;
+    for (const n of nickCatalogOrMap.values()) {
+      if (nickMatchesId(n, key)) return n;
+    }
+    return null;
   }
   if (Array.isArray(nickCatalogOrMap)) {
-    return nickCatalogOrMap.find((n) => n && n.id === nickId) || null;
+    const exact = nickCatalogOrMap.find((n) => n && String(n.id || '').trim() === key);
+    if (exact) return exact;
+    return nickCatalogOrMap.find((n) => nickMatchesId(n, key)) || null;
   }
   if (typeof nickCatalogOrMap === 'object') {
-    return Object.prototype.hasOwnProperty.call(nickCatalogOrMap, nickId) ? nickCatalogOrMap[nickId] || null : null;
+    if (Object.prototype.hasOwnProperty.call(nickCatalogOrMap, key)) return nickCatalogOrMap[key] || null;
+    for (const n of Object.values(nickCatalogOrMap)) {
+      if (nickMatchesId(n, key)) return n;
+    }
+    return null;
   }
   return null;
+}
+
+function canonicalAgAccountKey(nick) {
+  if (!nick || typeof nick !== 'object') return '';
+  if (nick.cockpitAccountId && String(nick.cockpitAccountId).trim()) {
+    return `ck:${String(nick.cockpitAccountId).trim()}`;
+  }
+  return `id:${String(nick.id || '').trim()}`;
 }
 
 function isAgOauthWindowNick(nick) {
@@ -38,11 +69,14 @@ function canUsePrimarySwarmWindow(nick) {
 function planFromResolvedPairs(resolvedPairs = []) {
   const orderedOauthNicks = [];
   const distinctAgNickIds = new Set();
+  const seenAccountKeys = new Set();
   for (const pair of Array.isArray(resolvedPairs) ? resolvedPairs : []) {
     const nick = pair && pair.nick ? pair.nick : null;
     if (!isAgOauthWindowNick(nick)) continue;
     const id = String(nick.id || '').trim();
-    if (!id || distinctAgNickIds.has(id)) continue;
+    const acctKey = canonicalAgAccountKey(nick);
+    if (!id || !acctKey || seenAccountKeys.has(acctKey)) continue;
+    seenAccountKeys.add(acctKey);
     distinctAgNickIds.add(id);
     orderedOauthNicks.push(nick);
   }
@@ -326,7 +360,7 @@ function buildSecondaryAgPrompt(task, modelsPath, nickCatalogOrMap = null, targe
   let slot2Pairs = resolvedPairs.filter((p) => Boolean(p.nick && launchMechanismForNick(p.nick, agContext) === 'ag_isolated_instance'));
   if (targetNickId != null && String(targetNickId).trim() !== '') {
     const cleanTarget = String(targetNickId).trim();
-    slot2Pairs = slot2Pairs.filter((p) => p.nick.id === cleanTarget);
+    slot2Pairs = slot2Pairs.filter((p) => nickMatchesId(p.nick, cleanTarget));
   }
   if (!slot2Pairs.length) return null;
 

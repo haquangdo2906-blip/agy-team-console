@@ -655,12 +655,44 @@ function normalizeTask(t) {
 
 function toNickMap(nickCatalog) {
   if (!nickCatalog) return null;
-  if (nickCatalog instanceof Map) return nickCatalog;
+  if (nickCatalog instanceof Map) {
+    const m = new Map(nickCatalog);
+    for (const n of nickCatalog.values()) {
+      if (n && Array.isArray(n.aliasIds)) {
+        for (const al of n.aliasIds) {
+          const clean = typeof al === 'string' ? al.trim() : '';
+          if (clean && !m.has(clean)) m.set(clean, n);
+        }
+      }
+    }
+    return m;
+  }
   if (Array.isArray(nickCatalog)) {
-    return new Map(nickCatalog.filter((n) => n && n.id).map((n) => [n.id, n]));
+    const m = new Map();
+    for (const n of nickCatalog) {
+      if (n && n.id) m.set(n.id, n);
+    }
+    for (const n of nickCatalog) {
+      if (n && Array.isArray(n.aliasIds)) {
+        for (const al of n.aliasIds) {
+          const clean = typeof al === 'string' ? al.trim() : '';
+          if (clean && !m.has(clean)) m.set(clean, n);
+        }
+      }
+    }
+    return m;
   }
   if (typeof nickCatalog === 'object') {
-    return new Map(Object.entries(nickCatalog));
+    const m = new Map(Object.entries(nickCatalog));
+    for (const n of Object.values(nickCatalog)) {
+      if (n && Array.isArray(n.aliasIds)) {
+        for (const al of n.aliasIds) {
+          const clean = typeof al === 'string' ? al.trim() : '';
+          if (clean && !m.has(clean)) m.set(clean, n);
+        }
+      }
+    }
+    return m;
   }
   return null;
 }
@@ -687,6 +719,7 @@ function inspectTaskAgNicks(taskOrAgents, nickCatalog = null) {
     : [];
   const nickMap = toNickMap(nickCatalog);
   const distinctAgNickIds = new Set();
+  const seenAcctKeys = new Set();
   const orderedOauthNicks = [];
   let hasCurrentAg = false;
   for (const a of agents) {
@@ -695,30 +728,43 @@ function inspectTaskAgNicks(taskOrAgents, nickCatalog = null) {
     if (nick) {
       if (!isAntigravityNick(nick)) continue;
       const id = String(nick.id);
-      if (!distinctAgNickIds.has(id)) {
+      const acctKey = nick.cockpitAccountId ? `ck:${String(nick.cockpitAccountId).trim()}` : `id:${id}`;
+      if (!seenAcctKeys.has(acctKey)) {
+        seenAcctKeys.add(acctKey);
         distinctAgNickIds.add(id);
         orderedOauthNicks.push(nick);
       }
       if (nick.isCurrent === true) hasCurrentAg = true;
     } else if (a.nickId === 'ag-default' || /^ag-ck-/i.test(String(a.nickId))) {
       const id = String(a.nickId);
-      if (!distinctAgNickIds.has(id)) {
+      const acctKey = `id:${id}`;
+      if (!seenAcctKeys.has(acctKey)) {
+        seenAcctKeys.add(acctKey);
         distinctAgNickIds.add(id);
         orderedOauthNicks.push({ id, isCurrent: id === 'ag-default' });
       }
       if (id === 'ag-default') hasCurrentAg = true;
     }
   }
-  const hasPrimaryEligible = orderedOauthNicks.some(
-    (n) => Boolean(n && (n.isCurrent === true || String(n.id) === 'ag-default' || (n.canSwitchAndPin && n.cockpitAccountId)))
+  const eligiblePrimary = orderedOauthNicks.filter((n) =>
+    Boolean(n && (n.isCurrent === true || String(n.id) === 'ag-default' || (n.canSwitchAndPin && n.cockpitAccountId)))
   );
-  const isolatedCount =
-    orderedOauthNicks.length === 0
-      ? 0
-      : hasPrimaryEligible
-      ? orderedOauthNicks.length - 1
-      : orderedOauthNicks.length;
-  return { distinctAgNickIds, hasCurrentAg, hasSecondaryAgWindow: isolatedCount > 0 };
+  const primaryNick =
+    eligiblePrimary.find((n) => n.isCurrent === true) ||
+    eligiblePrimary.find((n) => String(n.id) === 'ag-default') ||
+    eligiblePrimary[0] ||
+    null;
+  const primarySwarmNickId = primaryNick ? String(primaryNick.id) : null;
+  const isolatedWindowNickIds = orderedOauthNicks
+    .map((n) => String(n.id))
+    .filter((id) => id !== primarySwarmNickId);
+  return {
+    distinctAgNickIds,
+    hasCurrentAg,
+    primarySwarmNickId,
+    isolatedWindowNickIds,
+    hasSecondaryAgWindow: isolatedWindowNickIds.length > 0,
+  };
 }
 
 function validateTask(t, availableIds = null, nickCatalog = null) {
@@ -742,6 +788,8 @@ function validateTask(t, availableIds = null, nickCatalog = null) {
   if (!agents.length) errors.push('Thêm ít nhất 1 agent.');
 
   const nickMap = toNickMap(nickCatalog);
+  const agCtx = inspectTaskAgNicks(agents, nickMap);
+  const isolatedNickIdSet = new Set(agCtx.isolatedWindowNickIds || []);
   const hasAnyNickId = agents.some((a) => Boolean(a && a.nickId));
   const useNickValidation = nickMap !== null || hasAnyNickId;
   const seenProfileDirOwners = new Map();
@@ -788,12 +836,24 @@ function validateTask(t, availableIds = null, nickCatalog = null) {
         }
       }
 
-      const canDispatchNick = Boolean((nick.loggedIn && nick.canPin) || nick.canSwitchAndPin);
+      const isPlannedSecondaryWindow = Boolean(isAntigravityNick(nick) && isolatedNickIdSet.has(String(nick.id)));
+      const canDispatchNick = isPlannedSecondaryWindow
+        ? Boolean(nick.loggedIn && nick.canPin)
+        : Boolean((nick.loggedIn && nick.canPin) || nick.canSwitchAndPin);
       if (nick.readyState === 'needs_verification') {
         errors.push(`Agent ${i + 1}: nick "${nick.email || nick.label}" cần xác minh web trước khi dùng.`);
         if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
       } else if (nick.readyState === 'exhausted') {
         errors.push(`Agent ${i + 1}: nick "${nick.email || nick.label}" đã hết lượt khả dụng.`);
+        if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
+      } else if (isPlannedSecondaryWindow && (!nick.loggedIn || !nick.canPin)) {
+        const detail =
+          (nick.loggedIn || nick.emailMismatch) && nick.pinReason
+            ? nick.pinReason
+            : 'bấm Mở cửa sổ để đăng nhập đúng tài khoản trước khi ghép song song';
+        errors.push(
+          `Agent ${i + 1}: nick "${nick.email || nick.label}" được xếp vào cửa sổ phụ nhưng hồ sơ riêng chưa sẵn sàng (${detail}).`
+        );
         if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
       } else if (!nick.loggedIn && !nick.canSwitchAndPin) {
         errors.push(`Agent ${i + 1}: nick "${nick.label}" chưa đăng nhập.`);
@@ -817,7 +877,6 @@ function validateTask(t, availableIds = null, nickCatalog = null) {
     if (!a.mission) errors.push(`Agent ${i + 1}: chưa ghi nhiệm vụ.`);
   });
 
-  const agCtx = inspectTaskAgNicks(agents, nickMap);
   return {
     ok: errors.length === 0,
     errors,

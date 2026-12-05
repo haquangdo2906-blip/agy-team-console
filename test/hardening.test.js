@@ -727,7 +727,7 @@ test('openConsole executes resolved PATH absolute binary instead of same-named f
       }
       assert.strictEqual(winner, 'FROM_PATH', 'openConsole must invoke the resolved absolute PATH binary, never cwd shadow file');
     } finally {
-      fs.rmSync(shadowRoot, { recursive: true, force: true });
+      fs.rmSync(shadowRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 60 });
     }
 
     // 2) IDE-only machine: openAgentApp throws, while opening default Antigravity nick falls back cleanly to IDE (.cmd shim)
@@ -778,7 +778,7 @@ test('openConsole executes resolved PATH absolute binary instead of same-named f
       else process.env.ProgramFiles = savedEnv.ProgramFiles;
       if (savedEnv.ProgramFilesX86 === undefined) delete process.env['ProgramFiles(x86)'];
       else process.env['ProgramFiles(x86)'] = savedEnv.ProgramFilesX86;
-      fs.rmSync(ideOnlyRoot, { recursive: true, force: true });
+      fs.rmSync(ideOnlyRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 60 });
     }
   }
 });
@@ -831,5 +831,399 @@ test('cleanDesktopLaunchEnv strips Electron, VSCode, Antigravity internal vars a
     'GEMINI_API_KEY',
   ]) {
     assert.strictEqual(Object.prototype.hasOwnProperty.call(cleaned, forbidden), false, `${forbidden} must be stripped`);
+  }
+});
+
+test('dispatch two consecutive runs with active ag-ck-* aliasIds, mixed isolated+Codex/ADC, secondary profile validation, verified multi-daemon PID, and relative PATH openConsole', async () => {
+  const http = require('node:http');
+  const prompt = require('../src/lib/prompt');
+  const { dispatchChatCore } = require('../src/main');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-final-v8-'));
+
+  try {
+    // 1) Alias resolution & two consecutive dispatches when ag-ck-beta becomes ag-default (with aliasIds: ['ag-ck-beta'])
+    const savedTasks = [];
+    const mockStore = {
+      FILES: store.FILES,
+      normalizeTask: store.normalizeTask,
+      availableModels: store.availableModels,
+      validateTask: store.validateTask,
+      loadNicks: () => [],
+      loadModels: () => ({ models: [{ id: 'gemini-4-carbon-high', quotaRemaining: 100 }] }),
+      upsertTask: (t) => {
+        const idx = savedTasks.findIndex((x) => x.id === t.id);
+        if (idx >= 0) savedTasks[idx] = t;
+        else savedTasks.push(t);
+        return t;
+      },
+    };
+    let currentAcct = 'acc-alpha';
+    const buildCatalog = () => {
+      const models = [{ id: 'gemini-4-carbon-high', displayName: 'Gemini 4 Carbon (High)', provider: 'gemini', quotaRemaining: 90 }];
+      if (currentAcct === 'acc-alpha') {
+        return [
+          {
+            id: 'ag-default',
+            aliasIds: ['ag-ck-alpha'],
+            label: 'Alpha',
+            email: 'alpha@example.com',
+            provider: 'antigravity',
+            authMode: 'ag-default',
+            cockpitAccountId: 'acc-alpha',
+            isCurrent: true,
+            loggedIn: true,
+            canPin: true,
+            readyState: 'ready',
+            models,
+            availableModels: models,
+          },
+          {
+            id: 'ag-ck-beta',
+            label: 'Beta',
+            email: 'beta@example.com',
+            provider: 'antigravity',
+            authMode: 'ag-profile',
+            cockpitAccountId: 'acc-beta',
+            isCurrent: false,
+            loggedIn: false,
+            canPin: false,
+            canSwitchAndPin: true,
+            readyState: 'ready',
+            models,
+            availableModels: models,
+          },
+        ];
+      }
+      return [
+        {
+          id: 'ag-default',
+          aliasIds: ['ag-ck-beta'],
+          label: 'Beta',
+          email: 'beta@example.com',
+          provider: 'antigravity',
+          authMode: 'ag-default',
+          cockpitAccountId: 'acc-beta',
+          isCurrent: true,
+          loggedIn: true,
+          canPin: true,
+          readyState: 'ready',
+          models,
+          availableModels: models,
+        },
+        {
+          id: 'ag-ck-alpha',
+          label: 'Alpha',
+          email: 'alpha@example.com',
+          provider: 'antigravity',
+          authMode: 'ag-profile',
+          cockpitAccountId: 'acc-alpha',
+          isCurrent: false,
+          loggedIn: false,
+          canPin: false,
+          canSwitchAndPin: true,
+          readyState: 'ready',
+          models,
+          availableModels: models,
+        },
+      ];
+    };
+
+    const switchedIds = [];
+    const dispatchCalls = [];
+    const commonDeps = {
+      selftest: true,
+      gptConnected: false,
+      retryDelayMs: 0,
+      store: mockStore,
+      prompt,
+      clipboard: { writeText: () => {} },
+      status: { resolveNickCatalog: async () => buildCatalog(), redactSecrets: (s) => s },
+      resolveNickCatalog: async () => buildCatalog(),
+      loadNicks: () => [],
+      refreshModelsLive: async () => {},
+      cockpit: {
+        switchCockpitAccount: async (id) => {
+          switchedIds.push(id);
+          currentAcct = id;
+          return { ok: true };
+        },
+      },
+      ag: {
+        invalidateDaemonCache: () => {},
+        dispatchPromptToChat: async (opts) => {
+          dispatchCalls.push(opts);
+          return { ok: true, mode: 'created', id: 'conv-beta-1234', conversationId: 'conv-beta-1234', daemonPid: 4242 };
+        },
+      },
+      accounts: { bringAgToFront: () => false },
+    };
+
+    const betaTask = {
+      id: 'task-beta-repeat',
+      title: 'Repeat Beta Dispatch',
+      project: tmpDir,
+      goal: 'Verify alias stability across consecutive dispatches',
+      chatMode: 'new',
+      agents: [{ name: 'worker-1', nickId: 'ag-ck-beta', model: 'gemini-4-carbon-high', mission: 'Ship backend fix' }],
+    };
+
+    const run1 = await dispatchChatCore(betaTask, commonDeps);
+    assert.strictEqual(run1.ok, true);
+    assert.strictEqual(run1.pushed, true);
+    assert.deepStrictEqual(switchedIds, ['acc-beta']);
+    assert.strictEqual(run1.task.agents[0].nickId, 'ag-ck-beta');
+    assert.strictEqual(dispatchCalls[0].expectedEmail, 'beta@example.com');
+    assert.strictEqual(dispatchCalls[0].requireAccountMatch, true);
+
+    // Run 2 while beta is STILL active as ag-default with aliasIds:['ag-ck-beta']: must validate, NOT re-switch, and push!
+    const run2 = await dispatchChatCore(run1.task, commonDeps);
+    assert.strictEqual(run2.ok, true);
+    assert.strictEqual(run2.pushed, true);
+    assert.deepStrictEqual(switchedIds, ['acc-beta'], 'should not redundantly switch when beta is already active');
+    assert.strictEqual(run2.task.agents[0].nickId, 'ag-ck-beta');
+    assert.strictEqual(dispatchCalls[1].expectedEmail, 'beta@example.com');
+    assert.strictEqual(dispatchCalls[1].requireAccountMatch, false);
+
+    // 2) Secondary Cockpit AG nick with unlogged isolated profile MUST fail validateTask when paired with primary AG nick
+    const twoCockpitCatalog = [
+      {
+        id: 'ag-default',
+        label: 'Primary AG',
+        email: 'primary@example.com',
+        provider: 'antigravity',
+        authMode: 'ag-default',
+        cockpitAccountId: 'ck-primary',
+        isCurrent: true,
+        loggedIn: true,
+        canPin: true,
+        readyState: 'ready',
+        availableModels: [{ id: 'gemini-4-carbon-high' }],
+      },
+      {
+        id: 'ag-ck-second',
+        label: 'Secondary AG',
+        email: 'secondary@example.com',
+        provider: 'antigravity',
+        authMode: 'ag-profile',
+        cockpitAccountId: 'ck-second',
+        isCurrent: false,
+        loggedIn: false,
+        canPin: false,
+        canSwitchAndPin: true,
+        readyState: 'ready',
+        availableModels: [{ id: 'gemini-4-carbon-high' }],
+      },
+    ];
+    const dualUnlogged = store.validateTask(
+      {
+        title: 'Dual AG unlogged secondary',
+        project: tmpDir,
+        agents: [
+          { name: 'a1', nickId: 'ag-default', model: 'gemini-4-carbon-high', mission: 'Primary work' },
+          { name: 'a2', nickId: 'ag-ck-second', model: 'gemini-4-carbon-high', mission: 'Secondary work' },
+        ],
+      },
+      null,
+      twoCockpitCatalog
+    );
+    assert.strictEqual(dualUnlogged.ok, false);
+    assert.ok(dualUnlogged.errors.some((e) => /cửa sổ phụ/.test(e)));
+
+    // 3) Mixed task: unswitchable isolated AG profile + Codex CLI (and + ag-adc) MUST push to primary chat, NOT drop Codex/ADC
+    const mixedCatalog = [
+      {
+        id: 'ag-local-iso',
+        label: 'Local Isolated AG',
+        email: 'iso@example.com',
+        provider: 'antigravity',
+        authMode: 'ag-profile',
+        profileDir: path.join(tmpDir, 'iso-prof'),
+        isCurrent: false,
+        loggedIn: true,
+        canPin: true,
+        canSwitchAndPin: false,
+        readyState: 'ready',
+        availableModels: [{ id: 'gemini-4-carbon-high' }],
+      },
+      {
+        id: 'codex-default',
+        label: 'Codex #1',
+        email: 'codex@example.com',
+        provider: 'gpt',
+        authMode: 'codex-default',
+        isCurrent: true,
+        loggedIn: true,
+        canPin: true,
+        readyState: 'ready',
+        availableModels: [{ id: 'gpt-5.3-codex' }],
+      },
+      {
+        id: 'ag-adc-1',
+        label: 'ADC Profile',
+        email: 'adc@example.com',
+        provider: 'antigravity',
+        authMode: 'ag-adc',
+        profileDir: path.join(tmpDir, 'adc-prof'),
+        gcpProject: 'demo-gcp-1',
+        loggedIn: true,
+        canPin: true,
+        readyState: 'ready',
+        availableModels: [{ id: 'gemini-4-carbon-high' }],
+      },
+    ];
+    for (const [partnerName, partnerNickId, partnerModel] of [
+      ['codex-worker', 'codex-default', 'gpt-5.3-codex'],
+      ['adc-worker', 'ag-adc-1', 'gemini-4-carbon-high'],
+    ]) {
+      const mixedDispatches = [];
+      const mixedRes = await dispatchChatCore(
+        {
+          id: `task-mixed-${partnerName}`,
+          title: `Mixed ${partnerName}`,
+          project: tmpDir,
+          goal: 'Preserve all agent groups',
+          chatMode: 'new',
+          agents: [
+            { name: 'iso-ag', nickId: 'ag-local-iso', model: 'gemini-4-carbon-high', mission: 'Isolated AG task' },
+            { name: partnerName, nickId: partnerNickId, model: partnerModel, mission: 'Partner CLI task' },
+          ],
+        },
+        {
+          ...commonDeps,
+          status: { resolveNickCatalog: async () => mixedCatalog, redactSecrets: (s) => s },
+          resolveNickCatalog: async () => mixedCatalog,
+          ag: {
+            invalidateDaemonCache: () => {},
+            dispatchPromptToChat: async (opts) => {
+              mixedDispatches.push(opts);
+              return { ok: true, mode: 'created', id: 'conv-mixed-1111', conversationId: 'conv-mixed-1111', daemonPid: 5555 };
+            },
+          },
+        }
+      );
+      assert.strictEqual(mixedRes.ok, true);
+      assert.strictEqual(mixedRes.pushed, true, `mixed isolated+${partnerName} must push to primary chat`);
+      assert.strictEqual(mixedRes.hasSecondaryWindow, true);
+      assert.strictEqual(mixedDispatches.length, 1);
+      assert.ok(mixedDispatches[0].prompt.includes(partnerName), 'pushed prompt must retain partner agent');
+      assert.ok(mixedDispatches[0].prompt.includes('iso-ag'), 'pushed prompt must list isolated AG agent');
+    }
+
+    // 4) Multi-daemon account verification + exact winning daemonPid (ignoring stale ANTIGRAVITY_LS_ADDRESS)
+    const startMockDaemon = (email, convId) =>
+      new Promise((resolve) => {
+        const srv = http.createServer((req, res) => {
+          let body = '';
+          req.on('data', (c) => (body += c));
+          req.on('end', () => {
+            res.setHeader('Content-Type', 'application/json');
+            if (req.url.endsWith('/GetUserStatus')) {
+              res.end(JSON.stringify({ userStatus: { email } }));
+            } else if (req.url.endsWith('/CreateConversation')) {
+              res.end(JSON.stringify({ conversation: { id: convId } }));
+            } else {
+              res.statusCode = 404;
+              res.end('{}');
+            }
+          });
+        });
+        srv.listen(0, '127.0.0.1', () => resolve({ srv, port: srv.address().port }));
+      });
+
+    const dOld = await startMockDaemon('alpha@example.com', 'conv-alpha-1111');
+    const dTarget = await startMockDaemon('beta@example.com', 'conv-beta-2222');
+    const daemonDir = path.join(tmpDir, 'daemons');
+    fs.mkdirSync(daemonDir, { recursive: true });
+    // Both daemons use process.pid so isProcessAlive passes; give target file distinct port
+    fs.writeFileSync(
+      path.join(daemonDir, 'hub_1001.json'),
+      JSON.stringify({ pid: process.pid, httpPort: dOld.port, csrfToken: 'tok-old' }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(daemonDir, 'hub_1002.json'),
+      JSON.stringify({ pid: process.pid, httpPort: dTarget.port, csrfToken: 'tok-beta' }),
+      'utf8'
+    );
+    try {
+      const staleEnv = {
+        ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${dOld.port}`,
+        ANTIGRAVITY_CSRF_TOKEN: 'tok-old',
+        ANTIGRAVITY_DAEMON_PID: '999991',
+      };
+      const verifiedRes = await ag.dispatchPromptToChat(
+        {
+          title: 'Verified target',
+          model: 'gemini-4-carbon-high',
+          prompt: 'hello beta',
+          chatMode: 'new',
+          expectedEmail: 'beta@example.com',
+          requireAccountMatch: true,
+          daemonDir,
+        },
+        staleEnv
+      );
+      assert.strictEqual(verifiedRes.ok, true);
+      assert.strictEqual(verifiedRes.conversationId, 'conv-beta-2222');
+      assert.strictEqual(verifiedRes.daemonPid, process.pid, 'must return PID of the verified daemon, not stale env PID');
+
+      await assert.rejects(
+        () =>
+          ag.dispatchPromptToChat(
+            {
+              title: 'Wrong target',
+              model: 'gemini-4-carbon-high',
+              prompt: 'hello gamma',
+              chatMode: 'new',
+              expectedEmail: 'gamma@example.com',
+              requireAccountMatch: true,
+              daemonDir,
+            },
+            staleEnv
+          ),
+        (err) => err && err.code === 'AG_ACCOUNT_MISMATCH'
+      );
+    } finally {
+      dOld.srv.close();
+      dTarget.srv.close();
+    }
+
+    // 5) Relative PATH entry in openConsole resolves to absolute path BEFORE cwd switches
+    if (process.platform === 'win32') {
+      const relRoot = path.join(tmpDir, 'rel-path-test');
+      const relBin = path.join(relRoot, 'relbin');
+      const otherCwd = path.join(relRoot, 'othercwd');
+      fs.mkdirSync(relBin, { recursive: true });
+      fs.mkdirSync(otherCwd, { recursive: true });
+      const marker = path.join(relRoot, 'rel-marker.txt');
+      fs.writeFileSync(path.join(relBin, 'relprobe.cmd'), `@echo off\r\necho FROM_REL_PATH> "${marker}"\r\n`, 'utf8');
+      fs.writeFileSync(path.join(otherCwd, 'relprobe.cmd'), `@echo off\r\necho FROM_OTHER_CWD> "${marker}"\r\n`, 'utf8');
+
+      const prevCwd = process.cwd();
+      try {
+        process.chdir(relRoot);
+        await accounts.openConsole(
+          'Relative Path Test',
+          'relprobe',
+          [],
+          { PATH: `.\\relbin;${process.env.PATH || ''}` },
+          otherCwd,
+          { minimized: true, closeOnExit: true }
+        );
+        let relOut = '';
+        for (let i = 0; i < 20; i++) {
+          if (fs.existsSync(marker)) {
+            relOut = fs.readFileSync(marker, 'utf8').trim();
+            if (relOut) break;
+          }
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        assert.strictEqual(relOut, 'FROM_REL_PATH');
+      } finally {
+        process.chdir(prevCwd);
+      }
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 60 });
   }
 });

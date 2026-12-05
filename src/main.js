@@ -678,6 +678,23 @@ async function resolveNickRecord(idOrObj) {
   return { nick, catalog, saved };
 }
 
+function buildNickLookupMap(nicks) {
+  const m = new Map();
+  const list = Array.isArray(nicks) ? nicks : [];
+  for (const n of list) {
+    if (n && n.id) m.set(n.id, n);
+  }
+  for (const n of list) {
+    if (n && Array.isArray(n.aliasIds)) {
+      for (const al of n.aliasIds) {
+        const clean = typeof al === 'string' ? al.trim() : '';
+        if (clean && !m.has(clean)) m.set(clean, n);
+      }
+    }
+  }
+  return m;
+}
+
 function isEligiblePrimaryOAuthNick(nick, afterSwitch = false) {
   if (!nick || typeof nick !== 'object') return false;
   if (nick.isCurrent === true || String(nick.id) === 'ag-default') return true;
@@ -687,18 +704,22 @@ function isEligiblePrimaryOAuthNick(nick, afterSwitch = false) {
 
 function resolveAgWindowPlan(normalized, nicks, opts = {}) {
   const afterSwitch = Boolean(opts && opts.afterSwitch === true);
-  const nickMap = new Map((Array.isArray(nicks) ? nicks : []).filter((n) => n && n.id).map((n) => [n.id, n]));
+  const nickMap = buildNickLookupMap(nicks);
   const distinctOAuthNicks = [];
+  const seenAcctKeys = new Set();
   for (const agent of (normalized && normalized.agents) || []) {
     const n = agent && agent.nickId ? nickMap.get(agent.nickId) : null;
     if (
       n &&
       n.provider === 'antigravity' &&
       n.authMode !== 'ag-adc' &&
-      n.authMode !== 'ag-windows-user' &&
-      !distinctOAuthNicks.some((x) => x.id === n.id)
+      n.authMode !== 'ag-windows-user'
     ) {
-      distinctOAuthNicks.push(n);
+      const acctKey = n.cockpitAccountId ? `ck:${String(n.cockpitAccountId).trim()}` : `id:${String(n.id)}`;
+      if (!seenAcctKeys.has(acctKey)) {
+        seenAcctKeys.add(acctKey);
+        distinctOAuthNicks.push(n);
+      }
     }
   }
   if (distinctOAuthNicks.length === 0) {
@@ -740,11 +761,20 @@ function resolveAgWindowPlan(normalized, nicks, opts = {}) {
 function shouldPushTaskToPrimaryChat(task, nicks, opts = {}) {
   const plan = resolveAgWindowPlan(task, nicks, opts);
   if (plan.primarySwarmNickId) return true;
-  if (Array.isArray(plan.isolatedWindowNickIds) && plan.isolatedWindowNickIds.length > 0) {
-    return false;
-  }
   const agents = Array.isArray(task && task.agents) ? task.agents : [];
-  return agents.length > 0;
+  if (!agents.length) return false;
+  const isolatedSet = new Set(Array.isArray(plan.isolatedWindowNickIds) ? plan.isolatedWindowNickIds : []);
+  if (isolatedSet.size === 0) return true;
+  const nickMap = buildNickLookupMap(nicks);
+  // If any agent runs outside the isolated AG windows (e.g. Codex CLI or ag-adc),
+  // push the full orchestration prompt to the primary Antigravity chat while keeping hasSecondaryWindow=true.
+  return agents.some((a) => {
+    const rawId = a && typeof a.nickId === 'string' ? a.nickId.trim() : '';
+    if (!rawId) return true;
+    const resolved = nickMap.get(rawId);
+    const canonicalId = resolved && resolved.id ? String(resolved.id) : rawId;
+    return !isolatedSet.has(canonicalId);
+  });
 }
 
 function cloneTaskForDispatch(task) {
@@ -756,7 +786,7 @@ function cloneTaskForDispatch(task) {
 }
 
 function pickPrimarySwarmModel(normalized, nicks, opts = {}) {
-  const nickMap = new Map((Array.isArray(nicks) ? nicks : []).filter((n) => n && n.id).map((n) => [n.id, n]));
+  const nickMap = buildNickLookupMap(nicks);
   const plan = resolveAgWindowPlan(normalized, nicks, opts);
   const isolatedSet = new Set(plan && Array.isArray(plan.isolatedWindowNickIds) ? plan.isolatedWindowNickIds : []);
 
@@ -812,18 +842,22 @@ async function autoSwitchCockpitNickForTask(normalized, nicks, forceDirectSwitch
   if (!Array.isArray(nicks) || !dispatchTask || !Array.isArray(dispatchTask.agents) || dispatchTask.agents.length === 0) {
     return { switched: false, nicks, dispatchTask };
   }
-  const nickMap = new Map(nicks.filter((n) => n && n.id).map((n) => [n.id, n]));
+  const nickMap = buildNickLookupMap(nicks);
   const agOAuthNicksInTask = [];
+  const seenAcctKeys = new Set();
   for (const agent of dispatchTask.agents) {
     const n = agent && agent.nickId ? nickMap.get(agent.nickId) : null;
     if (
       n &&
       n.provider === 'antigravity' &&
       n.authMode !== 'ag-adc' &&
-      n.authMode !== 'ag-windows-user' &&
-      !agOAuthNicksInTask.some((x) => x.id === n.id)
+      n.authMode !== 'ag-windows-user'
     ) {
-      agOAuthNicksInTask.push(n);
+      const acctKey = n.cockpitAccountId ? `ck:${String(n.cockpitAccountId).trim()}` : `id:${String(n.id)}`;
+      if (!seenAcctKeys.has(acctKey)) {
+        seenAcctKeys.add(acctKey);
+        agOAuthNicksInTask.push(n);
+      }
     }
   }
   if (agOAuthNicksInTask.length === 0) {
@@ -972,6 +1006,12 @@ async function dispatchChatCore(rawInput, deps = null) {
   }
 
   const primaryNativeModel = pickPrimarySwarmModel(dispatchTask, nicks, { afterSwitch: true });
+  const postNickMap = buildNickLookupMap(nicks);
+  const primaryNickObj = postSwitchPlan.primarySwarmNickId ? postNickMap.get(postSwitchPlan.primarySwarmNickId) : null;
+  const expectedEmail = primaryNickObj && typeof primaryNickObj.email === 'string' && primaryNickObj.email.trim()
+    ? primaryNickObj.email.trim()
+    : null;
+  const requireAccountMatch = Boolean(switchRes.switched && expectedEmail);
 
   try {
     const dispatchRes = await agImpl.dispatchPromptToChat({
@@ -980,6 +1020,8 @@ async function dispatchChatCore(rawInput, deps = null) {
       prompt: promptText,
       chatMode: normalized.chatMode,
       conversationId: normalized.conversationId,
+      expectedEmail,
+      requireAccountMatch,
     });
     const finalConvId = dispatchRes.conversationId || dispatchRes.id || normalized.conversationId || null;
     // Persist `normalized` (original stable nickIds), NEVER `dispatchTask` with dynamic `ag-default` alias!
@@ -1005,6 +1047,9 @@ async function dispatchChatCore(rawInput, deps = null) {
       task: savedTask,
     };
   } catch (err) {
+    if (err && (err.code === 'AG_ACCOUNT_MISMATCH' || err.code === 'AG_ACCOUNT_UNVERIFIED')) {
+      throw err;
+    }
     const rawErr = (err && err.message) || String(err || 'Không kết nối được Antigravity daemon');
     const safeErr = typeof statusImpl.redactSecrets === 'function' ? statusImpl.redactSecrets(rawErr) : office.redactSecrets(rawErr);
     const savedTask = storeImpl.upsertTask({

@@ -389,7 +389,9 @@ function modelInfo(id) {
 
 function findNick(nickId) {
   if (!nickId) return null;
-  return S.nicks.find((n) => n.id === nickId) || null;
+  const exact = S.nicks.find((n) => n.id === nickId);
+  if (exact) return exact;
+  return S.nicks.find((n) => Array.isArray(n.aliasIds) && n.aliasIds.includes(nickId)) || null;
 }
 
 /* ---------- Strict Plan-Tier Model Filtering per Nick ---------- */

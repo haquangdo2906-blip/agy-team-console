@@ -142,7 +142,7 @@ function resolveExecutableOnPath(cmdName, baseEnv = process.env) {
   ];
   for (const dir of dirs) {
     for (const ext of exts) {
-      const full = path.join(dir, `${trimmed}${ext}`);
+      const full = path.resolve(dir, `${trimmed}${ext}`);
       if (isFileSafe(full)) return full;
     }
   }

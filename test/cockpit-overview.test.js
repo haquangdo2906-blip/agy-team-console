@@ -266,7 +266,8 @@ test('Cockpit isolation & switch-pinning: cockpitReady enables canSwitchAndPin, 
   assert.match(switchPrompt, /"launchMechanism":\s*"swarm_worker"/);
   assert.strictEqual(prompt.buildSecondaryAgPrompt(switchDispatchTask, 'models.json', catEmpty), null);
 
-  // Pairing `ag-default` + unlogged Cockpit Beta (`distinctAgNickIds.size === 2`) forces Beta to `ag_isolated_instance` & emits secondary prompt!
+  // Pairing `ag-default` + unlogged Cockpit Beta (`distinctAgNickIds.size === 2`) forces Beta to `ag_isolated_instance`:
+  // validation MUST block dispatch until Beta's isolated profile is signed in, while planner still identifies secondary window & prompt!
   const dualUnloggedCockpitTask = store.normalizeTask({
     title: 'Dual Google Accounts with Unlogged Cockpit Beta',
     project: projDir,
@@ -276,7 +277,8 @@ test('Cockpit isolation & switch-pinning: cockpitReady enables canSwitchAndPin, 
     ],
   });
   const dualVal = store.validateTask(dualUnloggedCockpitTask, null, catEmpty);
-  assert.strictEqual(dualVal.ok, true, dualVal.errors.join('; '));
+  assert.strictEqual(dualVal.ok, false);
+  assert.ok(dualVal.errors.some((e) => /cửa sổ phụ/.test(e)));
   assert.strictEqual(dualVal.hasSecondaryAgWindow, true);
   const dualUnloggedPrompt = prompt.buildTaskPrompt(dualUnloggedCockpitTask, 'models.json', catEmpty);
   const dualManifest = JSON.parse(dualUnloggedPrompt.match(/AGY_EXECUTION_MANIFEST:\s*```json\s*([\s\S]*?)\s*```/)[1]);

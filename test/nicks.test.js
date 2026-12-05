@@ -173,7 +173,7 @@ test('availableNickModels & readyQuotaPct support UI ready-threshold range slide
   assert.strictEqual(prompt.buildSecondaryAgPrompt(singleCkTask, 'models.json', syntheticCatalog), null);
 
   // Case (b): Pairing 2 DIFFERENT Google accounts (`ag-default` + `ag-ck-high`) in the same task ->
-  // `ag-default` stays `swarm_worker`, while `ag-ck-high` MUST become `ag_isolated_instance` with secondary window prompt!
+  // unlogged secondary profile is rejected by validateTask; once signed into its isolated profile it validates & runs as `ag_isolated_instance`!
   const task = store.normalizeTask({
     title: 'Clean v0.8 Dual Google Prompt',
     project: projDir,
@@ -182,12 +182,19 @@ test('availableNickModels & readyQuotaPct support UI ready-threshold range slide
       { name: 'worker2', nickId: 'ag-ck-high', model: 'gemini-4-neon-high', mission: 'Verify UI' },
     ],
   });
-  const v = store.validateTask(task, null, syntheticCatalog);
+  const vUnlogged = store.validateTask(task, null, syntheticCatalog);
+  assert.strictEqual(vUnlogged.ok, false);
+  assert.ok(vUnlogged.errors.some((e) => /cửa sổ phụ/.test(e)));
+
+  const loggedDualCatalog = syntheticCatalog.map((n) =>
+    n.id === 'ag-ck-high' ? { ...n, loggedIn: true, canPin: true } : n
+  );
+  const v = store.validateTask(task, null, loggedDualCatalog);
   assert.strictEqual(v.ok, true, v.errors.join('; '));
   assert.strictEqual(v.distinctAgCount, 2);
   assert.strictEqual(v.hasSecondaryAgWindow, true);
 
-  const outPrompt = prompt.buildTaskPrompt(task, 'models.json', syntheticCatalog);
+  const outPrompt = prompt.buildTaskPrompt(task, 'models.json', loggedDualCatalog);
   assert.doesNotMatch(outPrompt, /agy-byom|byom-chatgpt|byom-api|byomAccountId|byomProviderId/i);
 
   const manifestMatch = outPrompt.match(/AGY_EXECUTION_MANIFEST:\s*```json\s*([\s\S]*?)\s*```/);

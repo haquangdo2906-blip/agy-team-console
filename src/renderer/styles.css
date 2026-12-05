@@ -694,10 +694,11 @@ p {
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 0 14px;
+  gap: 6px;
+  padding: 0 10px;
   border-bottom: 1px solid var(--line);
   background-color: var(--surface);
+  overflow: hidden;
 }
 
 .brand {
@@ -705,8 +706,8 @@ p {
   font-weight: 600;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding-right: 12px;
+  gap: 7px;
+  padding-right: 10px;
   border-right: 1px solid var(--line);
   flex-shrink: 0;
 }
@@ -771,14 +772,14 @@ p {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 5px;
   background-color: transparent;
   border: 1px solid transparent;
   color: var(--muted);
   font: inherit;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
-  padding: 5px 11px;
+  padding: 4px 9px;
   border-radius: 6px;
   cursor: pointer;
   white-space: nowrap;
@@ -820,17 +821,17 @@ p {
 .top-active-nick {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  max-width: 240px;
+  gap: 5px;
+  min-width: 112px;
+  max-width: 196px;
   flex: 0 1 auto;
-  min-width: 0;
-  padding: 4px 10px;
+  padding: 3px 9px;
   border-radius: 999px;
   background-color: var(--raised);
   border: 1px solid var(--line-2);
   color: var(--text);
   font: inherit;
-  font-size: 12px;
+  font-size: 11.5px;
   cursor: pointer;
   box-shadow: inset 0 1px 0 var(--edge-shine);
   transition:
@@ -886,18 +887,30 @@ p {
   margin-left: auto;
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 5px;
   flex-shrink: 0;
 }
 
-.conn {
+.top-right .btn.small {
+  padding: 4px 8px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.top-right .btn.primary {
+  padding: 5px 11px;
   font-size: 12px;
+  white-space: nowrap;
+}
+
+.conn {
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--muted);
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
+  gap: 5px;
+  padding: 3px 8px;
   border-radius: 999px;
   border: 1px solid var(--line);
   background-color: var(--raised);
@@ -924,7 +937,7 @@ p {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 2px;
+  padding: 3px;
   border-radius: 8px;
   background-color: var(--raised);
   border: 1px solid var(--line-2);
@@ -934,14 +947,14 @@ p {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  padding: 4px 8px;
+  gap: 4px;
+  padding: 4px 7px;
   border-radius: 6px;
   border: 1px solid transparent;
   background-color: transparent;
   color: var(--text);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 1.2;
   cursor: pointer;
@@ -973,18 +986,23 @@ p {
   background-color: var(--raised);
 }
 
-@media (max-width: 1340px) {
+@media (max-width: 1460px) {
   #brand-sub {
     display: none;
   }
   .top-active-nick {
+    min-width: 132px;
     max-width: 185px;
+  }
+  .top-nick-pct {
+    display: none;
   }
 }
 
-@media (max-width: 1140px) {
+@media (max-width: 1260px) {
   .top-active-nick {
-    max-width: 140px;
+    min-width: 92px;
+    max-width: 132px;
   }
   .ag-launch-btn {
     padding: 4px 6px;

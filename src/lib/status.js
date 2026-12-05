@@ -2206,8 +2206,10 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
       : 'ready';
     const canPin = agLoggedIn && readyState === 'ready';
 
+    const currentCkAliasId = cockpitNickId('ag-ck', agCurrentCockpit.accountId);
     catalog.push({
       id: 'ag-default',
+      aliasIds: currentCkAliasId ? [currentCkAliasId] : [],
       label: (savedAgDefault && savedAgDefault.label) || 'Antigravity #1 (Chính)',
       provider: 'antigravity',
       authMode: 'ag-default',
