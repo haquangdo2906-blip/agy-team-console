@@ -1166,4 +1166,121 @@ test('current_account.json / account_index_state / WS current_account_id determi
     models: [],
   });
   assert.strictEqual(weeklyOnlyPct, 85);
+
+  // 5) Live WS returning deleted/disabled `current_account_id` preserves valid item `is_current` and falls back to JSON -> SQLite!
+  let wsResponsePayload = null;
+  const fallbackWsToken = 'CANARY_WS_FALLBACK_TOK_7788';
+  const customWsSrv = http.createServer((_req, res) => {
+    res.writeHead(426);
+    res.end();
+  });
+  customWsSrv.on('upgrade', (req, socket) => {
+    const key = req.headers['sec-websocket-key'];
+    const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
+    socket.write(
+      [
+        'HTTP/1.1 101 Switching Protocols',
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Accept: ${accept}`,
+        '\r\n',
+      ].join('\r\n')
+    );
+    let recv = Buffer.alloc(0);
+    socket.on('data', (chunk) => {
+      recv = Buffer.concat([recv, chunk]);
+      while (recv.length >= 2) {
+        const opcode = recv[0] & 0x0f;
+        const masked = (recv[1] & 0x80) !== 0;
+        let len = recv[1] & 0x7f;
+        let off = 2;
+        if (len === 126) {
+          if (recv.length < 4) return;
+          len = recv.readUInt16BE(2);
+          off = 4;
+        }
+        const mask = masked ? recv.subarray(off, off + 4) : null;
+        if (masked) off += 4;
+        if (recv.length < off + len) return;
+        let payload = recv.subarray(off, off + len);
+        recv = recv.subarray(off + len);
+        if (opcode === 0x08) {
+          socket.end();
+          return;
+        }
+        if (masked && mask) {
+          const out = Buffer.from(payload);
+          for (let i = 0; i < out.length; i++) out[i] ^= mask[i & 3];
+          payload = out;
+        }
+        if (opcode === 0x01) {
+          const msg = JSON.parse(payload.toString('utf8'));
+          if (msg.type === 'request.get_accounts') {
+            sendUnmaskedServerFrame(socket, {
+              type: 'response.accounts',
+              payload: { request_id: msg.payload.request_id, ...wsResponsePayload },
+            });
+          }
+        }
+      }
+    });
+  });
+
+  const fbPort = await new Promise((r) => customWsSrv.listen(0, '127.0.0.1', () => r(customWsSrv.address().port)));
+  try {
+    fs.writeFileSync(
+      path.join(ckDir, 'server.json'),
+      JSON.stringify({ ws_port: fbPort, pid: process.pid, auth_token: fallbackWsToken, version: '1.5.8' }),
+      'utf8'
+    );
+
+    // 5a) WS `current_account_id` points to a deleted ID, while `acc-beta-0002` has valid `is_current: true` -> MUST NOT wipe `acc-beta-0002.is_current`!
+    wsResponsePayload = {
+      current_account_id: 'deleted-ws-id-404',
+      accounts: [
+        { id: 'acc-alpha-0001', email: 'alpha.ultra@example.com', is_current: false, disabled: false },
+        { id: 'acc-beta-0002', email: 'beta.ultra@example.com', is_current: true, disabled: false },
+      ],
+    };
+    const wsPreservedFlag = await cockpit.getLiveCockpitAccounts({ cockpitDir: ckDir });
+    assert.strictEqual(wsPreservedFlag.source, 'ws');
+    assert.strictEqual(wsPreservedFlag.currentAccountId, 'acc-beta-0002');
+    assert.strictEqual(wsPreservedFlag.accounts.find((a) => a.id === 'acc-beta-0002').is_current, true);
+
+    // 5b) WS `current_account_id` points to a `disabled: true` account & no item has `is_current: true` -> falls back to `current_account.json` (`acc-beta-0002`)!
+    fs.writeFileSync(
+      path.join(ckDir, 'current_account.json'),
+      JSON.stringify({ current_account_id: 'acc-beta-0002', email: 'beta.ultra@example.com' }),
+      'utf8'
+    );
+    wsResponsePayload = {
+      current_account_id: 'acc-disabled-999',
+      accounts: [
+        { id: 'acc-alpha-0001', email: 'alpha.ultra@example.com', is_current: false, disabled: false },
+        { id: 'acc-beta-0002', email: 'beta.ultra@example.com', is_current: false, disabled: false },
+        { id: 'acc-disabled-999', email: 'dis@example.com', is_current: true, disabled: true },
+      ],
+    };
+    const wsFellBackToJson = await cockpit.getLiveCockpitAccounts({ cockpitDir: ckDir });
+    assert.strictEqual(wsFellBackToJson.source, 'ws');
+    assert.strictEqual(wsFellBackToJson.currentAccountId, 'acc-beta-0002');
+    assert.strictEqual(wsFellBackToJson.accounts.find((a) => a.id === 'acc-beta-0002').is_current, true);
+    assert.strictEqual(wsFellBackToJson.accounts.find((a) => a.id === 'acc-disabled-999').is_current, false);
+
+    // 5c) WS `current_account_id` is deleted AND `current_account.json` is deleted -> falls back to SQLite `account_index_state` (`acc-alpha-0001`)!
+    fs.unlinkSync(path.join(ckDir, 'current_account.json'));
+    wsResponsePayload = {
+      current_account_id: 'deleted-ws-id-404',
+      accounts: [
+        { id: 'acc-alpha-0001', email: 'alpha.ultra@example.com', is_current: false, disabled: false },
+        { id: 'acc-beta-0002', email: 'beta.ultra@example.com', is_current: false, disabled: false },
+      ],
+    };
+    const wsFellBackToSqlite = await cockpit.getLiveCockpitAccounts({ cockpitDir: ckDir });
+    assert.strictEqual(wsFellBackToSqlite.source, 'ws');
+    assert.strictEqual(wsFellBackToSqlite.currentAccountId, 'acc-alpha-0001');
+    assert.strictEqual(wsFellBackToSqlite.accounts.find((a) => a.id === 'acc-alpha-0001').is_current, true);
+  } finally {
+    await new Promise((r) => customWsSrv.close(() => r()));
+  }
 });
