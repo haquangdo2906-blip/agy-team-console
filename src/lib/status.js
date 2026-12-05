@@ -27,8 +27,157 @@ function findSecondaryUserRoot() {
   return '';
 }
 
+function isExistingFile(filePath) {
+  if (!filePath || typeof filePath !== 'string') return false;
+  try {
+    return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Strictly resolve ONLY Antigravity IDE executables (`Antigravity IDE` directory).
+ * Never resolves to `Programs\antigravity\Antigravity.exe` (AG Agent Desktop App).
+ */
+function resolveAgIdeExe(localAppData, programFiles) {
+  let lad = localAppData;
+  let pf = programFiles;
+  if (localAppData && typeof localAppData === 'object') {
+    lad = localAppData.localAppData;
+    pf = localAppData.programFiles;
+  }
+  const hasExplicitLad = lad !== undefined;
+  const resolvedLad = hasExplicitLad ? String(lad || '') : process.env.LOCALAPPDATA || LOCALAPPDATA;
+  const resolvedPf =
+    pf !== undefined
+      ? String(pf || '')
+      : hasExplicitLad
+      ? ''
+      : process.env.ProgramFiles || 'C:\\Program Files';
+
+  const candidates = [];
+  if (resolvedLad) {
+    candidates.push(
+      path.join(resolvedLad, 'Programs', 'Antigravity IDE', 'Antigravity IDE.exe'),
+      path.join(resolvedLad, 'Programs', 'Antigravity IDE', 'Antigravity.exe')
+    );
+  }
+  if (resolvedPf) {
+    candidates.push(
+      path.join(resolvedPf, 'Antigravity IDE', 'Antigravity IDE.exe'),
+      path.join(resolvedPf, 'Antigravity IDE', 'Antigravity.exe')
+    );
+  }
+  if (resolvedLad) {
+    candidates.push(
+      path.join(resolvedLad, 'Programs', 'Antigravity IDE', 'bin', 'antigravity-ide.cmd'),
+      path.join(resolvedLad, 'Programs', 'Antigravity IDE', 'bin', 'antigravity.cmd')
+    );
+  }
+  if (resolvedPf) {
+    candidates.push(
+      path.join(resolvedPf, 'Antigravity IDE', 'bin', 'antigravity-ide.cmd'),
+      path.join(resolvedPf, 'Antigravity IDE', 'bin', 'antigravity.cmd')
+    );
+  }
+
+  for (const candidate of candidates) {
+    if (isExistingFile(candidate)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Strictly resolve ONLY AG Agent Desktop App executables (`Programs\antigravity`, `Local\Antigravity`, `Program Files\Antigravity`).
+ * Never resolves to `Antigravity IDE`.
+ */
+function resolveAgAgentExe(localAppData, programFiles) {
+  let lad = localAppData;
+  let pf = programFiles;
+  if (localAppData && typeof localAppData === 'object') {
+    lad = localAppData.localAppData;
+    pf = localAppData.programFiles;
+  }
+  const hasExplicitLad = lad !== undefined;
+  const resolvedLad = hasExplicitLad ? String(lad || '') : process.env.LOCALAPPDATA || LOCALAPPDATA;
+  const resolvedPf =
+    pf !== undefined
+      ? String(pf || '')
+      : hasExplicitLad
+      ? ''
+      : process.env.ProgramFiles || 'C:\\Program Files';
+
+  const candidates = [];
+  if (resolvedLad) {
+    candidates.push(
+      path.join(resolvedLad, 'Programs', 'antigravity', 'Antigravity.exe'),
+      path.join(resolvedLad, 'Programs', 'Antigravity', 'Antigravity.exe'),
+      path.join(resolvedLad, 'Antigravity', 'Antigravity.exe')
+    );
+  }
+  if (resolvedPf) {
+    candidates.push(path.join(resolvedPf, 'Antigravity', 'Antigravity.exe'));
+  }
+
+  for (const candidate of candidates) {
+    if (isExistingFile(candidate)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Resolve Antigravity CLI (`agy.exe`) from `%LOCALAPPDATA%\agy\bin\agy.exe`,
+ * `%LOCALAPPDATA%\Programs\antigravity\bin\agy.exe`, or `PATH`.
+ */
+function resolveAgCliExe(localAppData, pathEnv) {
+  let lad = localAppData;
+  let customPathEnv = pathEnv;
+  if (localAppData && typeof localAppData === 'object') {
+    lad = localAppData.localAppData;
+    customPathEnv = localAppData.pathEnv;
+  }
+  const hasExplicitLad = lad !== undefined;
+  const resolvedLad = hasExplicitLad ? String(lad || '') : process.env.LOCALAPPDATA || LOCALAPPDATA;
+
+  if (resolvedLad) {
+    const directCandidates = [
+      path.join(resolvedLad, 'agy', 'bin', 'agy.exe'),
+      path.join(resolvedLad, 'Programs', 'antigravity', 'bin', 'agy.exe'),
+      path.join(resolvedLad, 'Programs', 'Antigravity', 'bin', 'agy.exe'),
+    ];
+    for (const candidate of directCandidates) {
+      if (isExistingFile(candidate)) return candidate;
+    }
+  }
+
+  const rawPath = customPathEnv !== undefined ? String(customPathEnv || '') : String(process.env.PATH || '');
+  const defaultRealLadNorm = path.resolve(LOCALAPPDATA).toLowerCase();
+  const skipHostLadInPath =
+    hasExplicitLad &&
+    customPathEnv === undefined &&
+    (!resolvedLad || path.resolve(resolvedLad).toLowerCase() !== defaultRealLadNorm);
+
+  for (const dir of rawPath.split(path.delimiter).filter(Boolean)) {
+    const trimmed = dir.trim().replace(/^"+|"+$/g, '');
+    if (!trimmed) continue;
+    if (skipHostLadInPath) {
+      const normDir = path.resolve(trimmed).toLowerCase();
+      if (normDir === defaultRealLadNorm || normDir.startsWith(`${defaultRealLadNorm}${path.sep}`)) {
+        continue;
+      }
+    }
+    const candidate = path.join(trimmed, 'agy.exe');
+    if (isExistingFile(candidate)) return candidate;
+  }
+  return null;
+}
+
 const PATHS = {
-  agy: path.join(LOCALAPPDATA, 'agy', 'bin', 'agy.exe'),
+  agy: resolveAgCliExe() || path.join(LOCALAPPDATA, 'agy', 'bin', 'agy.exe'),
+  agIde: resolveAgIdeExe(),
+  agAgent: resolveAgAgentExe(),
+  agCli: resolveAgCliExe(),
   agyCliSettings: path.join(HOME, '.gemini', 'antigravity-cli', 'settings.json'),
   agyOauthToken: path.join(HOME, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
   nick2Root: findSecondaryUserRoot(),
@@ -90,7 +239,7 @@ function tryParseJson(text) {
 }
 
 async function getAgyVersion() {
-  const exe = resolveExe(PATHS.agy, 'agy');
+  const exe = resolveAgCliExe() || resolveExe(PATHS.agy, 'agy');
   const r = await run(exe, ['--version']);
   const nick1Logged = fs.existsSync(PATHS.agyOauthToken);
   const nick2UserExists = Boolean(PATHS.nick2Root && fs.existsSync(PATHS.nick2Root));
@@ -125,7 +274,7 @@ function parseAgyUsage(json) {
 }
 
 async function getAgyQuota(extraEnv = null, timeoutMs = 20000) {
-  const exe = resolveExe(PATHS.agy, 'agy');
+  const exe = resolveAgCliExe() || resolveExe(PATHS.agy, 'agy');
   const r = await run(exe, ['-p', '/usage', '--output-format', 'json'], timeoutMs, extraEnv);
   const json = tryParseJson(r.stdout);
   if (!json) return { ok: false, error: redactSecrets(r.error || r.stderr.trim() || 'Không lấy được quota') };
@@ -144,7 +293,7 @@ function pickQuotaBuckets(quota, re) {
  * Live snapshot directly from native `agy models` + `agy -p /usage` (never routes through 127.0.0.1:24180 or BYOM).
  */
 async function refreshModelsLive(modelsFilePath) {
-  const exe = resolveExe(PATHS.agy, 'agy');
+  const exe = resolveAgCliExe() || resolveExe(PATHS.agy, 'agy');
   const customEndpoint = process.env.CLOUD_CODE_URL ? String(process.env.CLOUD_CODE_URL).trim() : '';
   const extraEnv = customEndpoint ? { CLOUD_CODE_URL: customEndpoint, GOOGLE_GEMINI_BASE_URL: customEndpoint } : null;
   const [modelsRes, quota] = await Promise.all([run(exe, ['models'], 20000, extraEnv), getAgyQuota()]);
@@ -441,18 +590,55 @@ function codexDesktopInstalled() {
 
 /** Sign-in state per surface (IDE / Agent app / CLI) for each provider. */
 function buildSurfaces(opts = {}) {
-  const { agy, byomAccounts, byomGateway, codex, gh, ideSignedIn, agentSignedIn } = opts;
+  const {
+    agy,
+    byomAccounts,
+    byomGateway,
+    codex,
+    gh,
+    ideSignedIn,
+    agentSignedIn,
+    ideExe: optIdeExe,
+    agentExe: optAgentExe,
+    cliExe: optCliExe,
+    ideInstalled: optIdeInstalled,
+    agentInstalled: optAgentInstalled,
+    cliInstalled: optCliInstalled,
+  } = opts;
   const legacyByomConnected = Boolean(byomAccounts && byomAccounts.ok && Array.isArray(byomAccounts.accounts) && byomAccounts.accounts.some((a) => a.status === 'connected'));
   const codexLogged = Boolean(codex && codex.loggedIn);
   const ide = ideSignedIn !== undefined ? Boolean(ideSignedIn) : fs.existsSync(vscdbPath('Antigravity IDE'));
   const agent = agentSignedIn !== undefined ? Boolean(agentSignedIn) : fs.existsSync(vscdbPath('Antigravity'));
   const cli = Boolean(agy && agy.nick1Logged);
+  const ideExe = optIdeExe !== undefined ? optIdeExe : resolveAgIdeExe();
+  const agentExe = optAgentExe !== undefined ? optAgentExe : resolveAgAgentExe();
+  const cliExe = optCliExe !== undefined ? optCliExe : resolveAgCliExe();
+  const ideInstalled = optIdeInstalled !== undefined ? Boolean(optIdeInstalled) : Boolean(ideExe);
+  const agentInstalled = optAgentInstalled !== undefined ? Boolean(optAgentInstalled) : Boolean(agentExe);
+  const cliInstalled = optCliInstalled !== undefined ? Boolean(optCliInstalled) : Boolean((agy && agy.ok) || cliExe);
+  const cliVersion = (agy && agy.version) || null;
   const g = byomGateway || {};
   const codexIde = codexLogged && codexIdeExtension();
   const codexAgent = codexLogged && codexDesktopInstalled();
   return {
-    antigravity: { ide, agent, cli },
-    claude: { ide, agent, cli },
+    antigravity: {
+      ide,
+      agent,
+      cli,
+      ideInstalled,
+      agentInstalled,
+      cliInstalled,
+      cliVersion,
+    },
+    claude: {
+      ide,
+      agent,
+      cli,
+      ideInstalled,
+      agentInstalled,
+      cliInstalled,
+      cliVersion,
+    },
     gpt: { ide: codexIde, agent: codexAgent, cli: codexLogged, connected: codexLogged, ideInstalled: codexIdeExtension(), agentInstalled: codexDesktopInstalled() },
     chatgpt: {
       ide: legacyByomConnected ? Boolean(g.ideInSync) : codexIde,
@@ -792,6 +978,7 @@ function buildDemoCockpitOverview() {
           isCurrent: true,
           disabled: false,
           readyState: 'ready',
+          readyQuotaPct: 82,
           lastSwitchedAt: isoAgoMin(25),
           lastRefreshedAt: isoAgoMin(2),
           buckets: {
@@ -832,6 +1019,7 @@ function buildDemoCockpitOverview() {
           isCurrent: false,
           disabled: false,
           readyState: 'ready',
+          readyQuotaPct: 100,
           lastSwitchedAt: isoAgoMin(180),
           lastRefreshedAt: isoAgoMin(2),
           buckets: {
@@ -872,6 +1060,7 @@ function buildDemoCockpitOverview() {
           isCurrent: false,
           disabled: false,
           readyState: 'needs_verification',
+          readyQuotaPct: 0,
           lastSwitchedAt: isoAgoMin(1440),
           lastRefreshedAt: null,
           buckets: null,
@@ -890,6 +1079,7 @@ function buildDemoCockpitOverview() {
           planTier: 'PLUS',
           isCurrent: true,
           readyState: 'ready',
+          readyQuotaPct: 64,
           lastSwitchedAt: isoAgoMin(45),
           lastRefreshedAt: isoAgoMin(3),
           shortPct: 64,
@@ -913,7 +1103,9 @@ function readIndexCurrentId(db) {
     const idxRow = db.prepare('SELECT state FROM account_index_state LIMIT 1').get();
     if (!idxRow || !idxRow.state) return null;
     const obj = JSON.parse(String(idxRow.state));
-    return obj && typeof obj.current_id === 'string' && obj.current_id.trim() ? obj.current_id.trim() : null;
+    if (!obj || typeof obj !== 'object') return null;
+    const rawId = obj.current_id ?? obj.current_account_id ?? obj.account_id ?? null;
+    return rawId != null && String(rawId).trim() ? String(rawId).trim() : null;
   } catch {
     return null;
   }
@@ -1023,9 +1215,53 @@ function readCockpitOverview(options = {}) {
     });
   }
 
-  const effectiveAgCurrentId = hasLiveWs
-    ? liveAccountsRes.currentAccountId || (agBase && agBase.currentId) || null
-    : (agBase && agBase.currentId) || null;
+  const currentJsonMeta =
+    cockpitDir && typeof cockpit.readCurrentAccountJsonMeta === 'function'
+      ? cockpit.readCurrentAccountJsonMeta(cockpitDir)
+      : { accountId: null, email: null };
+
+  const activeAgSummaries = mergedAgSummaries.filter((s) => s && !s.disabled);
+  const findAgById = (id) => (id ? activeAgSummaries.find((s) => s.accountId === id) || null : null);
+  const findAgByEmail = (email) => {
+    if (!email) return null;
+    const lower = String(email).trim().toLowerCase();
+    return activeAgSummaries.find((s) => s.email && s.email.trim().toLowerCase() === lower) || null;
+  };
+
+  const liveReportedId =
+    liveAccountsRes && typeof liveAccountsRes.currentAccountId === 'string' && liveAccountsRes.currentAccountId.trim()
+      ? liveAccountsRes.currentAccountId.trim()
+      : null;
+
+  let effectiveAgCurrentId = null;
+  if (hasLiveWs) {
+    if (liveReportedId && findAgById(liveReportedId)) {
+      effectiveAgCurrentId = liveReportedId;
+    } else {
+      const liveFlagged = activeAgSummaries.find((s) => s.liveIsCurrent === true);
+      if (liveFlagged) {
+        effectiveAgCurrentId = liveFlagged.accountId;
+      } else if (currentJsonMeta.accountId && findAgById(currentJsonMeta.accountId)) {
+        effectiveAgCurrentId = currentJsonMeta.accountId;
+      } else if (currentJsonMeta.email && findAgByEmail(currentJsonMeta.email)) {
+        effectiveAgCurrentId = findAgByEmail(currentJsonMeta.email).accountId;
+      } else if (agBase && agBase.currentId && findAgById(agBase.currentId)) {
+        effectiveAgCurrentId = agBase.currentId;
+      } else {
+        effectiveAgCurrentId = liveReportedId || currentJsonMeta.accountId || (agBase && agBase.currentId) || null;
+      }
+    }
+  } else if (currentJsonMeta.accountId && findAgById(currentJsonMeta.accountId)) {
+    effectiveAgCurrentId = currentJsonMeta.accountId;
+  } else if (currentJsonMeta.email && findAgByEmail(currentJsonMeta.email)) {
+    effectiveAgCurrentId = findAgByEmail(currentJsonMeta.email).accountId;
+  } else if (liveReportedId && findAgById(liveReportedId)) {
+    effectiveAgCurrentId = liveReportedId;
+  } else if (agBase && agBase.currentId && findAgById(agBase.currentId)) {
+    effectiveAgCurrentId = agBase.currentId;
+  } else {
+    effectiveAgCurrentId = currentJsonMeta.accountId || liveReportedId || (agBase && agBase.currentId) || null;
+  }
 
   const agObsByAccount = new Map();
   if (mergedAgSummaries.length > 0 && agQuotaDbPath) {
@@ -1113,10 +1349,7 @@ function readCockpitOverview(options = {}) {
 
     const lastSwitchedAt = toIsoTimestamp(row.lastUsed || row.createdAt);
     const lastRefreshedAt = maxObservedAt !== null ? toIsoTimestamp(maxObservedAt) : null;
-    const isCurrent =
-      row.liveIsCurrent !== null
-        ? row.liveIsCurrent
-        : Boolean(effectiveAgCurrentId && row.accountId === effectiveAgCurrentId);
+    const isCurrent = Boolean(!row.disabled && effectiveAgCurrentId && row.accountId === effectiveAgCurrentId);
 
     if (row.disabled) {
       agAccounts.push({
@@ -1127,6 +1360,7 @@ function readCockpitOverview(options = {}) {
         isCurrent: false,
         disabled: true,
         readyState: 'offline',
+        readyQuotaPct: 0,
         lastSwitchedAt,
         lastRefreshedAt,
         buckets: null,
@@ -1142,6 +1376,7 @@ function readCockpitOverview(options = {}) {
         isCurrent,
         disabled: false,
         readyState: 'needs_verification',
+        readyQuotaPct: 0,
         lastSwitchedAt,
         lastRefreshedAt,
         buckets: null,
@@ -1172,6 +1407,15 @@ function readCockpitOverview(options = {}) {
           (cwPct === null || cwPct > 0)
       );
       const readyState = geminiHasQuota || claudeHasQuota ? 'ready' : 'exhausted';
+      const readyQuotaPct = computeReadyQuotaPct({
+        readyState,
+        disabled: false,
+        isReady: readyState === 'ready',
+        canSwitchAndPin: readyState === 'ready',
+        quotaGrid,
+        availableModels: [],
+        models: [],
+      });
 
       agAccounts.push({
         accountId: row.accountId,
@@ -1181,6 +1425,7 @@ function readCockpitOverview(options = {}) {
         isCurrent,
         disabled: false,
         readyState,
+        readyQuotaPct,
         lastSwitchedAt,
         lastRefreshedAt,
         buckets: {
@@ -1251,6 +1496,15 @@ function readCockpitOverview(options = {}) {
         hasGrid && ((shortPct !== null && shortPct <= 0) || (weeklyPct !== null && weeklyPct <= 0))
       );
       const readyState = isExhausted ? 'exhausted' : 'ready';
+      const readyQuotaPct = computeReadyQuotaPct({
+        readyState,
+        disabled: false,
+        isReady: readyState === 'ready',
+        canSwitchAndPin: false,
+        quotaGrid,
+        availableModels: [],
+        models: [],
+      });
 
       cxAccounts.push({
         accountId: row.accountId,
@@ -1259,6 +1513,7 @@ function readCockpitOverview(options = {}) {
         planTier,
         isCurrent,
         readyState,
+        readyQuotaPct,
         lastSwitchedAt,
         lastRefreshedAt,
         shortPct,
@@ -1530,6 +1785,7 @@ function computeReadyQuotaPct({ readyState, disabled, isReady, canSwitchAndPin, 
   }
 
   const fiveHourPcts = [];
+  const weeklyFallbackPcts = [];
   let sawAnyMeasuredQuota = false;
 
   if (Array.isArray(quotaGrid)) {
@@ -1543,29 +1799,44 @@ function computeReadyQuotaPct({ readyState, disabled, isReady, canSwitchAndPin, 
       const cw = byKey.get(weekKey);
       if (c5 && typeof c5.pct === 'number' && Number.isFinite(c5.pct)) sawAnyMeasuredQuota = true;
       if (cw && typeof cw.pct === 'number' && Number.isFinite(cw.pct)) sawAnyMeasuredQuota = true;
-      if (!c5 || c5.blockedByWeekly) continue;
+      if (c5 && c5.blockedByWeekly) continue;
       if (cw && typeof cw.pct === 'number' && cw.pct <= 0) continue;
-      if (typeof c5.pct === 'number' && Number.isFinite(c5.pct) && c5.pct > 0) {
-        fiveHourPcts.push(Math.max(0, Math.min(100, Math.round(c5.pct))));
+      if (c5 && typeof c5.pct === 'number' && Number.isFinite(c5.pct)) {
+        if (c5.pct > 0) {
+          fiveHourPcts.push(Math.max(0, Math.min(100, Math.round(c5.pct))));
+        }
+      } else if (cw && typeof cw.pct === 'number' && Number.isFinite(cw.pct) && cw.pct > 0) {
+        weeklyFallbackPcts.push(Math.max(0, Math.min(100, Math.round(cw.pct))));
       }
     }
   }
 
   for (const m of Array.isArray(models) ? models : []) {
-    if (m && typeof m.quotaPercent === 'number' && Number.isFinite(m.quotaPercent)) {
+    if (!m) continue;
+    if (typeof m.quotaPercent === 'number' && Number.isFinite(m.quotaPercent)) {
+      sawAnyMeasuredQuota = true;
+    }
+    if (typeof m.weeklyPercent === 'number' && Number.isFinite(m.weeklyPercent)) {
       sawAnyMeasuredQuota = true;
     }
   }
   for (const m of Array.isArray(availableModels) ? availableModels : []) {
     if (!m) continue;
     if (m.weeklyPercent != null && m.weeklyPercent <= 0) continue;
-    if (typeof m.quotaPercent === 'number' && Number.isFinite(m.quotaPercent) && m.quotaPercent > 0) {
-      fiveHourPcts.push(Math.max(0, Math.min(100, Math.round(m.quotaPercent))));
+    if (typeof m.quotaPercent === 'number' && Number.isFinite(m.quotaPercent)) {
+      if (m.quotaPercent > 0) {
+        fiveHourPcts.push(Math.max(0, Math.min(100, Math.round(m.quotaPercent))));
+      }
+    } else if (typeof m.weeklyPercent === 'number' && Number.isFinite(m.weeklyPercent) && m.weeklyPercent > 0) {
+      weeklyFallbackPcts.push(Math.max(0, Math.min(100, Math.round(m.weeklyPercent))));
     }
   }
 
   if (fiveHourPcts.length > 0) {
-    return Math.max(...fiveHourPcts);
+    return Math.max(0, Math.min(100, Math.max(...fiveHourPcts)));
+  }
+  if (weeklyFallbackPcts.length > 0) {
+    return Math.max(0, Math.min(100, Math.max(...weeklyFallbackPcts)));
   }
   return sawAnyMeasuredQuota ? 0 : 100;
 }
@@ -1837,6 +2108,10 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
     options.agDefaultVscdb ? appSignedIn(options.agDefaultVscdb) : Promise.resolve(false),
   ]);
 
+  const hasLiveCockpitWs = Boolean(liveAccounts && liveAccounts.source === 'ws');
+  const hasValidCockpitCurrent = Boolean(
+    agCockpitCurrentId && agCockpitAccounts.some((a) => a.accountId === agCockpitCurrentId && !a.disabled)
+  );
   const agLoggedInBase =
     typeof options.agDefaultLoggedIn === 'boolean'
       ? options.agDefaultLoggedIn
@@ -1845,8 +2120,8 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
       : options.agDefaultVscdb !== undefined
       ? Boolean(customAgDefaultSigned)
       : hasExplicitCockpitDir
-      ? Boolean(agCockpitCurrentId && agCockpitAccounts.some((a) => a.accountId === agCockpitCurrentId && !a.disabled))
-      : Boolean(fs.existsSync(PATHS.agyOauthToken) || ideSigned || agentSigned);
+      ? hasValidCockpitCurrent
+      : Boolean(fs.existsSync(PATHS.agyOauthToken) || ideSigned || agentSigned || (hasLiveCockpitWs && hasValidCockpitCurrent));
 
   let localAgMeta = null;
   if (options.agDefaultVscdb !== undefined) {
@@ -1855,20 +2130,15 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
     localAgMeta = readVscdbAccountMeta('Antigravity') || readVscdbAccountMeta('Antigravity IDE');
   }
 
-  const hasLiveCockpitWs = Boolean(liveAccounts && liveAccounts.source === 'ws');
+  let cockpitCurrentJsonId = null;
   let cockpitCurrentJsonEmail = null;
   if (options.agDefaultVscdb === undefined && cockpitData && cockpitData.cockpitDir) {
-    try {
-      const curFile = path.join(cockpitData.cockpitDir, 'current_account.json');
-      if (fs.existsSync(curFile)) {
-        const curObj = JSON.parse(fs.readFileSync(curFile, 'utf8'));
-        if (curObj && typeof curObj.email === 'string' && curObj.email.trim()) {
-          cockpitCurrentJsonEmail = curObj.email.trim().toLowerCase();
-        }
-      }
-    } catch {
-      cockpitCurrentJsonEmail = null;
-    }
+    const curJson =
+      typeof cockpit.readCurrentAccountJsonMeta === 'function'
+        ? cockpit.readCurrentAccountJsonMeta(cockpitData.cockpitDir)
+        : { accountId: null, email: null };
+    cockpitCurrentJsonId = curJson.accountId || null;
+    cockpitCurrentJsonEmail = curJson.email ? curJson.email.trim().toLowerCase() : null;
   }
 
   let agCurrentCockpit = null;
@@ -1881,15 +2151,24 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
         agCockpitAccounts.find((a) => !a.disabled && a.isCurrent) ||
         agCockpitAccounts.find((a) => !a.disabled && a.accountId === agCockpitCurrentId) ||
         null;
+    } else if (cockpitCurrentJsonId) {
+      agCurrentCockpit =
+        agCockpitAccounts.find((a) => !a.disabled && a.accountId === cockpitCurrentJsonId) ||
+        (cockpitCurrentJsonEmail
+          ? agCockpitAccounts.find((a) => !a.disabled && a.email && a.email.trim().toLowerCase() === cockpitCurrentJsonEmail) || null
+          : null);
     } else if (cockpitCurrentJsonEmail) {
       agCurrentCockpit =
         agCockpitAccounts.find((a) => !a.disabled && a.email && a.email.trim().toLowerCase() === cockpitCurrentJsonEmail) ||
         null;
+    } else if (agCockpitCurrentId) {
+      agCurrentCockpit =
+        agCockpitAccounts.find((a) => !a.disabled && a.isCurrent) ||
+        agCockpitAccounts.find((a) => !a.disabled && a.accountId === agCockpitCurrentId) ||
+        null;
     } else if (localAgMeta && localAgMeta.email) {
       const targetEmail = localAgMeta.email.trim().toLowerCase();
       agCurrentCockpit = agCockpitAccounts.find((a) => !a.disabled && a.email && a.email.trim().toLowerCase() === targetEmail) || null;
-    } else if (agCockpitCurrentId) {
-      agCurrentCockpit = agCockpitAccounts.find((a) => !a.disabled && a.accountId === agCockpitCurrentId) || null;
     }
   }
   const otherAgCockpit = agCockpitAccounts.filter((a) => a !== agCurrentCockpit);
@@ -2692,6 +2971,9 @@ async function resolveNickCatalog(savedNicks = [], modelsPayload = null, options
 }
 
 async function getAllStatus() {
+  const ideExe = resolveAgIdeExe();
+  const agentExe = resolveAgAgentExe();
+  const cliExe = resolveAgCliExe();
   const [agy, agyQuota, codex, gh, ideSignedIn, agentSignedIn] = await Promise.all([
     getAgyVersion(),
     getAgyQuota(),
@@ -2702,12 +2984,26 @@ async function getAllStatus() {
   ]);
   const byomAccounts = { ok: true, accounts: [], pool: null };
   const byomGateway = await getByomGateway();
-  const surfaces = buildSurfaces({ agy, byomAccounts, byomGateway, codex, gh, ideSignedIn, agentSignedIn });
+  const surfaces = buildSurfaces({
+    agy,
+    byomAccounts,
+    byomGateway,
+    codex,
+    gh,
+    ideSignedIn,
+    agentSignedIn,
+    ideExe,
+    agentExe,
+    cliExe,
+  });
   return { checkedAt: new Date().toISOString(), agy, agyQuota, byomAccounts, byomGateway, codex, gh, surfaces, codexMcp: getCodexMcpStatus() };
 }
 
 module.exports = {
   PATHS,
+  resolveAgIdeExe,
+  resolveAgAgentExe,
+  resolveAgCliExe,
   redactSecrets,
   verifySafeNickPath,
   tryParseJson,
@@ -2725,6 +3021,7 @@ module.exports = {
   cockpitNickId,
   normalizePlanTier,
   canonicalizeCockpitModelMetric,
+  computeReadyQuotaPct,
   readCodexAuthMeta,
   readCodexAuthEmail,
   readVscdbAccountMeta,

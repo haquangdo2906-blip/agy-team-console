@@ -153,8 +153,29 @@ test('availableNickModels & readyQuotaPct support UI ready-threshold range slide
   assert.strictEqual(readyList.filter((n) => n.readyQuotaPct >= 75).length, 1);
   assert.strictEqual(readyList.filter((n) => n.readyQuotaPct >= 75)[0].email, 'u93@example.com');
 
+  // Case (a): Single non-current Cockpit Google account (`ag-ck-high` alone) -> auto-switched via Cockpit, runs as `swarm_worker`
+  const singleCkTask = store.normalizeTask({
+    title: 'Single Cockpit Google Account',
+    project: projDir,
+    agents: [
+      { name: 'solo-lead', nickId: 'ag-ck-high', model: 'gemini-4-neon-high', mission: 'Build API' },
+      { name: 'solo-peer', nickId: 'ag-ck-high', model: 'gemini-4-neon-high', mission: 'Write unit tests' },
+    ],
+  });
+  const vSingle = store.validateTask(singleCkTask, null, syntheticCatalog);
+  assert.strictEqual(vSingle.ok, true, vSingle.errors.join('; '));
+  assert.strictEqual(vSingle.distinctAgCount, 1);
+  assert.strictEqual(vSingle.hasSecondaryAgWindow, false);
+
+  const singlePrompt = prompt.buildTaskPrompt(singleCkTask, 'models.json', syntheticCatalog);
+  assert.match(singlePrompt, /"launchMechanism":\s*"swarm_worker"/);
+  assert.doesNotMatch(singlePrompt, /"launchMechanism":\s*"ag_isolated_instance"/);
+  assert.strictEqual(prompt.buildSecondaryAgPrompt(singleCkTask, 'models.json', syntheticCatalog), null);
+
+  // Case (b): Pairing 2 DIFFERENT Google accounts (`ag-default` + `ag-ck-high`) in the same task ->
+  // `ag-default` stays `swarm_worker`, while `ag-ck-high` MUST become `ag_isolated_instance` with secondary window prompt!
   const task = store.normalizeTask({
-    title: 'Clean v0.7 Prompt',
+    title: 'Clean v0.8 Dual Google Prompt',
     project: projDir,
     agents: [
       { name: 'backend', nickId: 'ag-default', model: 'gemini-4-carbon-high', mission: 'Build API' },
@@ -163,8 +184,27 @@ test('availableNickModels & readyQuotaPct support UI ready-threshold range slide
   });
   const v = store.validateTask(task, null, syntheticCatalog);
   assert.strictEqual(v.ok, true, v.errors.join('; '));
+  assert.strictEqual(v.distinctAgCount, 2);
+  assert.strictEqual(v.hasSecondaryAgWindow, true);
 
   const outPrompt = prompt.buildTaskPrompt(task, 'models.json', syntheticCatalog);
   assert.doesNotMatch(outPrompt, /agy-byom|byom-chatgpt|byom-api|byomAccountId|byomProviderId/i);
-  assert.match(outPrompt, /"launchMechanism":\s*"swarm_worker"/);
+
+  const manifestMatch = outPrompt.match(/AGY_EXECUTION_MANIFEST:\s*```json\s*([\s\S]*?)\s*```/);
+  assert.ok(manifestMatch, 'Prompt must embed AGY_EXECUTION_MANIFEST JSON');
+  const parsedManifest = JSON.parse(manifestMatch[1]);
+  const backendEntry = parsedManifest.agents.find((a) => a.name === 'backend');
+  const worker2Entry = parsedManifest.agents.find((a) => a.name === 'worker2');
+  assert.strictEqual(backendEntry.launchMechanism, 'swarm_worker');
+  assert.strictEqual(worker2Entry.launchMechanism, 'ag_isolated_instance');
+  assert.ok(worker2Entry.profileDir && worker2Entry.profileDir.includes('ag-ck-high'));
+  assert.match(outPrompt, /@worker2 \(`launchMechanism: "ag_isolated_instance"`, `ag-profile`\): phần việc của cửa sổ Antigravity độc lập/);
+  assert.match(outPrompt, /trên nhánh `feat\/worker2` \(chạy song song ở cửa sổ Antigravity #2/);
+
+  const secPrompt = prompt.buildSecondaryAgPrompt(task, 'models.json', syntheticCatalog);
+  assert.ok(secPrompt, 'Dual Google accounts must produce a secondary Antigravity window prompt');
+  assert.ok(secPrompt.includes('@worker2'));
+  assert.ok(!secPrompt.includes('@backend'));
+  assert.match(secPrompt, /u93@example\.com/);
+  assert.match(secPrompt, /Pre-flight Cửa sổ độc lập BẮT BUỘC.*--user-data-dir/);
 });

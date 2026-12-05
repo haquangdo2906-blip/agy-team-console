@@ -255,7 +255,7 @@ test('Cockpit isolation & switch-pinning: cockpitReady enables canSwitchAndPin, 
   assert.strictEqual(betaEmpty.quotaGrid[2].pct, 95);
   assert.strictEqual(betaEmpty.totalQuotaScore, 265);
 
-  // Dispatching to Beta via canSwitchAndPin is allowed and maps unlogged Beta to `swarm_worker`
+  // Dispatching ONLY Beta (`distinctAgNickIds.size === 1`) via canSwitchAndPin maps unlogged Beta to `swarm_worker`
   const switchDispatchTask = store.normalizeTask({
     title: 'Dispatch via Cockpit auto-switch',
     project: projDir,
@@ -264,6 +264,27 @@ test('Cockpit isolation & switch-pinning: cockpitReady enables canSwitchAndPin, 
   assert.strictEqual(store.validateTask(switchDispatchTask, null, catEmpty).ok, true);
   const switchPrompt = prompt.buildTaskPrompt(switchDispatchTask, 'models.json', catEmpty);
   assert.match(switchPrompt, /"launchMechanism":\s*"swarm_worker"/);
+  assert.strictEqual(prompt.buildSecondaryAgPrompt(switchDispatchTask, 'models.json', catEmpty), null);
+
+  // Pairing `ag-default` + unlogged Cockpit Beta (`distinctAgNickIds.size === 2`) forces Beta to `ag_isolated_instance` & emits secondary prompt!
+  const dualUnloggedCockpitTask = store.normalizeTask({
+    title: 'Dual Google Accounts with Unlogged Cockpit Beta',
+    project: projDir,
+    agents: [
+      { name: 'w-alpha', nickId: 'ag-default', model: 'gemini-4-hydrogen-high', mission: 'Main window task' },
+      { name: 'w-beta', nickId: expectedBetaId, model: 'claude-opus-5-5-high', mission: 'Secondary isolated window task' },
+    ],
+  });
+  const dualVal = store.validateTask(dualUnloggedCockpitTask, null, catEmpty);
+  assert.strictEqual(dualVal.ok, true, dualVal.errors.join('; '));
+  assert.strictEqual(dualVal.hasSecondaryAgWindow, true);
+  const dualUnloggedPrompt = prompt.buildTaskPrompt(dualUnloggedCockpitTask, 'models.json', catEmpty);
+  const dualManifest = JSON.parse(dualUnloggedPrompt.match(/AGY_EXECUTION_MANIFEST:\s*```json\s*([\s\S]*?)\s*```/)[1]);
+  assert.strictEqual(dualManifest.agents.find((a) => a.name === 'w-alpha').launchMechanism, 'swarm_worker');
+  assert.strictEqual(dualManifest.agents.find((a) => a.name === 'w-beta').launchMechanism, 'ag_isolated_instance');
+  const betaSecPrompt = prompt.buildSecondaryAgPrompt(dualUnloggedCockpitTask, 'models.json', catEmpty);
+  assert.ok(betaSecPrompt && betaSecPrompt.includes('@w-beta') && !betaSecPrompt.includes('@w-alpha'));
+  assert.match(betaSecPrompt, /beta\.ultra@example\.com/);
 
   // 3) Free account without gemini-5h/gemini-weekly stays needs_verification with 0 models
   const agFree = catEmpty.find((n) => n.id === expectedFreeId);
@@ -1019,4 +1040,81 @@ test('tier-accurate model filtering (ULTRA / PRO / PLUS / FREE) and strict short
     cxTeam.models.map((m) => m.id),
     ['gpt-5.4', 'gpt-5.4-pro', 'gpt-5.3-codex', 'gpt-5.2-codex', 'o3-pro', 'codex-mini-latest']
   );
+});
+
+test('current_account.json / account_index_state / WS current_account_id deterministically sync isCurrent and readyQuotaPct (0..100)', async () => {
+  const ckDir = createCockpitFixture({ agCurrentId: 'acc-alpha-0001' });
+
+  // 1) Write current_account.json pointing to Beta (`acc-beta-0002`) -> overrides SQLite account_index_state (`acc-alpha-0001`) when WS is down
+  fs.writeFileSync(
+    path.join(ckDir, 'current_account.json'),
+    JSON.stringify({
+      current_account_id: 'acc-beta-0002',
+      email: 'beta.ultra@example.com',
+      access_token: 'CANARY_CUR_JSON_TOKEN_DO_NOT_LEAK',
+    }),
+    'utf8'
+  );
+
+  const sqliteLive = await cockpit.getLiveCockpitAccounts({ cockpitDir: ckDir });
+  assert.strictEqual(sqliteLive.ok, true);
+  assert.strictEqual(sqliteLive.source, 'sqlite');
+  assert.strictEqual(sqliteLive.currentAccountId, 'acc-beta-0002');
+  assert.strictEqual(sqliteLive.accounts.find((a) => a.id === 'acc-beta-0002').is_current, true);
+  assert.strictEqual(sqliteLive.accounts.find((a) => a.id === 'acc-alpha-0001').is_current, false);
+  assert.ok(!JSON.stringify(sqliteLive).includes('CANARY_CUR_JSON_TOKEN_DO_NOT_LEAK'));
+
+  const overviewFromCurJson = status.readCockpitOverview({ cockpitDir: ckDir });
+  assert.strictEqual(overviewFromCurJson.antigravity.currentId, 'acc-beta-0002');
+  assert.strictEqual(overviewFromCurJson.antigravity.accounts.find((a) => a.accountId === 'acc-beta-0002').isCurrent, true);
+  assert.strictEqual(overviewFromCurJson.antigravity.accounts.find((a) => a.accountId === 'acc-beta-0002').readyQuotaPct, 95);
+  assert.strictEqual(overviewFromCurJson.antigravity.accounts.find((a) => a.accountId === 'acc-alpha-0001').isCurrent, false);
+  assert.strictEqual(overviewFromCurJson.antigravity.accounts.find((a) => a.accountId === 'acc-alpha-0001').readyQuotaPct, 84);
+
+  const catalogFromCurJson = await status.resolveNickCatalog([], null, {
+    cockpitDir: ckDir,
+    agDefaultLoggedIn: true,
+    liveAccounts: sqliteLive,
+  });
+  const agDefBeta = catalogFromCurJson.find((n) => n.id === 'ag-default');
+  assert.strictEqual(agDefBeta.email, 'beta.ultra@example.com');
+  assert.strictEqual(agDefBeta.isCurrent, true);
+  assert.strictEqual(agDefBeta.readyQuotaPct, 95);
+
+  // 2) Live WS `current_account_id` overrides stale `is_current` item flags AND `current_account.json`
+  const catalogFromWs = await status.resolveNickCatalog([], null, {
+    cockpitDir: ckDir,
+    agDefaultLoggedIn: true,
+    liveAccounts: {
+      ok: true,
+      source: 'ws',
+      currentAccountId: 'acc-alpha-0001',
+      accounts: [
+        { id: 'acc-alpha-0001', email: 'alpha.ultra@example.com', is_current: false, disabled: false, subscription_tier: 'g1-ultra-tier' },
+        { id: 'acc-beta-0002', email: 'beta.ultra@example.com', is_current: true, disabled: false, subscription_tier: 'g1-ultra-tier' },
+      ],
+    },
+  });
+  const agDefAlpha = catalogFromWs.find((n) => n.id === 'ag-default');
+  assert.strictEqual(agDefAlpha.email, 'alpha.ultra@example.com');
+  assert.strictEqual(agDefAlpha.isCurrent, true);
+  assert.strictEqual(agDefAlpha.readyQuotaPct, 84);
+  for (const n of catalogFromWs) {
+    assert.ok(Number.isInteger(n.readyQuotaPct) && n.readyQuotaPct >= 0 && n.readyQuotaPct <= 100);
+  }
+
+  // 3) Weekly-only measured quota (`gemini-5h` null, `gemini-weekly` 85%) yields readyQuotaPct = 85 (clamped 0..100, never 0)
+  const weeklyOnlyPct = status.computeReadyQuotaPct({
+    readyState: 'ready',
+    disabled: false,
+    isReady: true,
+    canSwitchAndPin: true,
+    quotaGrid: [
+      { key: 'gemini-5h', label: 'Gemini · 5h', pct: null, blockedByWeekly: false },
+      { key: 'gemini-weekly', label: 'Gemini · Weekly', pct: 85, blockedByWeekly: false },
+    ],
+    availableModels: [],
+    models: [],
+  });
+  assert.strictEqual(weeklyOnlyPct, 85);
 });

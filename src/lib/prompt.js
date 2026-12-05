@@ -1,5 +1,7 @@
 'use strict';
 
+const store = require('./store');
+
 function findNick(nickCatalogOrMap, nickId) {
   if (!nickId || !nickCatalogOrMap) return null;
   if (nickCatalogOrMap instanceof Map) {
@@ -14,13 +16,75 @@ function findNick(nickCatalogOrMap, nickId) {
   return null;
 }
 
-function launchMechanismForNick(nickOrMode) {
+function buildAgPromptContext(resolvedPairs = []) {
+  const distinctAgNickIds = new Set();
+  let hasCurrentAg = false;
+  for (const pair of Array.isArray(resolvedPairs) ? resolvedPairs : []) {
+    const nick = pair && pair.nick ? pair.nick : null;
+    if (!store.isAntigravityNick(nick)) continue;
+    const id = String(nick.id || '').trim();
+    if (id) distinctAgNickIds.add(id);
+    if (nick.isCurrent === true) hasCurrentAg = true;
+  }
+  return { distinctAgNickIds, hasCurrentAg };
+}
+
+function resolveNickProfileDirHint(nick) {
+  if (!nick || typeof nick !== 'object') return null;
+  if (typeof nick.profileDir === 'string' && nick.profileDir.trim()) {
+    return nick.profileDir.trim();
+  }
+  const mode = String(nick.authMode || '').trim();
+  const id = typeof nick.id === 'string' ? nick.id.trim() : '';
+  if (id && (mode === 'ag-profile' || mode === 'codex-home' || mode === 'ag-adc' || /^ag-ck-/i.test(id))) {
+    try {
+      return store.nickProfileDir(id);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function launchMechanismForNick(nickOrMode, context = {}) {
   const isObj = Boolean(nickOrMode && typeof nickOrMode === 'object');
   const authMode = isObj ? nickOrMode.authMode || 'ag-default' : String(nickOrMode || 'ag-default');
   if (authMode === 'codex-default') return 'codex_cli_default';
   if (authMode === 'codex-home') return 'codex_cli_isolated';
   if (authMode === 'ag-adc') return 'agy_adc_isolated';
-  if (authMode === 'ag-profile') {
+
+  const ctx = context && typeof context === 'object' ? context : {};
+  let distinctCount = 1;
+  let hasCurrentAg = Boolean(ctx.hasCurrentAg);
+  if (ctx.distinctAgNickIds instanceof Set) {
+    distinctCount = ctx.distinctAgNickIds.size;
+  } else if (Array.isArray(ctx.distinctAgNickIds)) {
+    distinctCount = new Set(ctx.distinctAgNickIds.filter(Boolean)).size;
+  } else if (typeof ctx.distinctAgCount === 'number' && Number.isFinite(ctx.distinctAgCount)) {
+    distinctCount = ctx.distinctAgCount;
+  } else if (Array.isArray(ctx.resolvedPairs)) {
+    const built = buildAgPromptContext(ctx.resolvedPairs);
+    distinctCount = built.distinctAgNickIds.size;
+    hasCurrentAg = built.hasCurrentAg;
+  }
+
+  const nickId = isObj && nickOrMode.id ? String(nickOrMode.id).trim() : '';
+  const isAgProfileOrCk = authMode === 'ag-profile' || /^ag-ck-/i.test(nickId);
+
+  if (distinctCount >= 2) {
+    if (isObj) {
+      if (nickOrMode.isCurrent === true) return 'swarm_worker';
+      if (!hasCurrentAg && (nickId === 'ag-default' || authMode === 'ag-default') && !isAgProfileOrCk) {
+        return 'swarm_worker';
+      }
+      if (isAgProfileOrCk) return 'ag_isolated_instance';
+      if (authMode === 'ag-default') return hasCurrentAg ? 'ag_isolated_instance' : 'swarm_worker';
+    }
+    if (isAgProfileOrCk) return 'ag_isolated_instance';
+    return 'swarm_worker';
+  }
+
+  if (isAgProfileOrCk) {
     if (isObj && (nickOrMode.isCurrent === true || (nickOrMode.canSwitchAndPin && !nickOrMode.loggedIn))) {
       return 'swarm_worker';
     }
@@ -39,29 +103,30 @@ function formatNickLabelWithEmail(nick) {
   return label;
 }
 
-function buildNickExecLine(agent, nick) {
+function buildNickExecLine(agent, nick, context = {}) {
   const mode = nick.authMode || 'ag-default';
-  const mech = launchMechanismForNick(nick);
+  const mech = launchMechanismForNick(nick, context);
   const display = formatNickLabelWithEmail(nick);
+  const profileDir = resolveNickProfileDirHint(nick) || '';
   if (mech === 'codex_cli_default') {
     const emailHint = nick.email ? ` · tài khoản \`${nick.email}\`` : '';
     return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`codex-default\`): KHÔNG gọi \`swarm add\` bằng model của phiên chính; chạy \`codex exec -m "${agent.model}"\` (dùng phiên GPT · Codex mặc định \`~/.codex\`${emailHint}) trên worktree/nhánh riêng \`feat/${agent.name}\`.`;
   }
   if (mech === 'codex_cli_isolated') {
     const emailHint = nick.email ? ` · tài khoản \`${nick.email}\`` : '';
-    return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`codex-home\`): KHÔNG gọi \`swarm add\` bằng model của phiên chính; chạy \`codex exec -m "${agent.model}"\` với biến môi trường cô lập \`CODEX_HOME="${nick.profileDir || ''}"\`${emailHint} trên worktree/nhánh riêng \`feat/${agent.name}\`.`;
+    return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`codex-home\`): KHÔNG gọi \`swarm add\` bằng model của phiên chính; chạy \`codex exec -m "${agent.model}"\` với biến môi trường cô lập \`CODEX_HOME="${profileDir}"\`${emailHint} trên worktree/nhánh riêng \`feat/${agent.name}\`.`;
   }
   if (mech === 'agy_adc_isolated') {
-    return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`ag-adc\`): KHÔNG gọi \`swarm add\` bằng phiên OAuth chính; chạy \`agy -p\` với biến môi trường cô lập \`CLOUDSDK_CONFIG="${nick.profileDir || ''}"\`, \`AGY_ADC_AUTH="true"\`, \`GOOGLE_CLOUD_QUOTA_PROJECT="${nick.gcpProject || ''}"\` và \`--model "${agent.model}"\` trên worktree/nhánh riêng \`feat/${agent.name}\`.`;
+    return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`ag-adc\`): KHÔNG gọi \`swarm add\` bằng phiên OAuth chính; chạy \`agy -p\` với biến môi trường cô lập \`CLOUDSDK_CONFIG="${profileDir}"\`, \`AGY_ADC_AUTH="true"\`, \`GOOGLE_CLOUD_QUOTA_PROJECT="${nick.gcpProject || ''}"\` và \`--model "${agent.model}"\` trên worktree/nhánh riêng \`feat/${agent.name}\`.`;
   }
   if (mech === 'ag_isolated_instance') {
-    return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`ag-profile\`): phần việc của cửa sổ Antigravity độc lập "${display}" (\`--user-data-dir "${nick.profileDir || ''}"\`) pin \`model: "${agent.model}"\` trên nhánh \`feat/${agent.name}\` (chạy song song ở cửa sổ Antigravity #2 rồi ghép nhánh vào \`integration\`, KHÔNG tự ý chuyển sang phiên OAuth của Acc #1).`;
+    return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`ag-profile\`): phần việc của cửa sổ Antigravity độc lập "${display}" (\`--user-data-dir "${profileDir}"\`) pin \`model: "${agent.model}"\` trên nhánh \`feat/${agent.name}\` (chạy song song ở cửa sổ Antigravity #2 rồi ghép nhánh vào \`integration\`, KHÔNG tự ý chuyển sang phiên OAuth của Acc #1).`;
   }
   const agEmailHint = nick.email ? ` (phiên tài khoản kích hoạt: \`${nick.email}\`)` : '';
   return `- @${agent.name} (\`launchMechanism: "${mech}"\`, \`${mode}\`): gọi \`swarm add\` worker \`@${agent.name}\` pin \`model: "${agent.model}"\`${agEmailHint}.`;
 }
 
-function buildExecutionManifest(task, resolvedPairs) {
+function buildExecutionManifest(task, resolvedPairs, context = {}) {
   return {
     project: task.project || '',
     targetConversationId: task.conversationId || null,
@@ -74,8 +139,8 @@ function buildExecutionManifest(task, resolvedPairs) {
         ...(nick && nick.email ? { email: nick.email } : {}),
         provider: (nick && nick.provider) || null,
         authMode,
-        launchMechanism: nick ? launchMechanismForNick(nick) : launchMechanismForNick(authMode),
-        profileDir: (nick && nick.profileDir) || null,
+        launchMechanism: nick ? launchMechanismForNick(nick, context) : launchMechanismForNick(authMode, context),
+        profileDir: resolveNickProfileDirHint(nick),
         gcpProject: (nick && nick.gcpProject) || null,
         model: a.model,
         branch: `feat/${a.name}`,
@@ -97,25 +162,26 @@ function buildTaskPrompt(task, modelsPath, nickCatalogOrMap = null) {
     agent: a,
     nick: a && a.nickId ? findNick(nickCatalogOrMap, a.nickId) : null,
   }));
+  const agContext = buildAgPromptContext(resolvedPairs);
 
   resolvedPairs.forEach(({ agent: a, nick }) => {
     const missionText = a.mission || task.goal || 'Thực hiện phần việc được phân công';
     if (nick) {
-      const mech = launchMechanismForNick(nick);
+      const mech = launchMechanismForNick(nick, agContext);
       lines.push(`- @${a.name} · [Nick: ${formatNickLabelWithEmail(nick)} (\`${nick.id}\`, ${nick.authMode}, ${mech})] · \`${a.model}\` — ${missionText}`);
     } else {
       lines.push(`- @${a.name} · \`${a.model}\` — ${missionText}`);
     }
   });
 
-  const manifest = buildExecutionManifest(task, resolvedPairs);
+  const manifest = buildExecutionManifest(task, resolvedPairs, agContext);
   lines.push('', 'AGY_EXECUTION_MANIFEST:', '```json', JSON.stringify(manifest, null, 2), '```');
 
   const pinnedPairs = resolvedPairs.filter((p) => Boolean(p.nick));
   if (pinnedPairs.length) {
     lines.push('', 'Thực thi theo `launchMechanism` của từng Nick đã ghim (chạy song song):');
     pinnedPairs.forEach(({ agent, nick }) => {
-      lines.push(buildNickExecLine(agent, nick));
+      lines.push(buildNickExecLine(agent, nick, agContext));
     });
     lines.push(
       '- QUY TẮC CỨNG: Tuyệt đối KHÔNG tự ý đổi sang nick hay model khác nếu nick được chỉ định lỗi xác thực hoặc hết lượt — phải dừng và báo ngay trong chat Antigravity.'
@@ -149,6 +215,7 @@ function buildTaskPrompt(task, modelsPath, nickCatalogOrMap = null) {
 
 function buildSingleAgWindowPrompt(task, modelsPath, nick, pairs) {
   const identity = (nick && (nick.email || nick.label || nick.id)) || 'AG #2';
+  const resolvedProfileDir = resolveNickProfileDirHint(nick);
   const secondaryCatalog = [
     {
       id: 'ag-default',
@@ -156,7 +223,8 @@ function buildSingleAgWindowPrompt(task, modelsPath, nick, pairs) {
       email: (nick && nick.email) || null,
       provider: 'antigravity',
       authMode: 'ag-default',
-      profileDir: (nick && nick.profileDir) || null,
+      isCurrent: true,
+      profileDir: resolvedProfileDir,
     },
   ];
   const remapped = {
@@ -165,15 +233,19 @@ function buildSingleAgWindowPrompt(task, modelsPath, nick, pairs) {
     agents: pairs.map((p) => ({ ...p.agent, nickId: 'ag-default' })),
   };
   const body = buildTaskPrompt(remapped, modelsPath, secondaryCatalog);
-  const preflightLine = `- Pre-flight Cửa sổ độc lập BẮT BUỘC: Xác nhận cửa sổ Antigravity này (\`--user-data-dir "${(nick && nick.profileDir) || ''}"\`) đang đăng nhập ĐÚNG tài khoản \`${identity}\` trước khi chạy; nếu đang ở tài khoản khác thì DỪNG NGAY LẬP TỨC, tuyệt đối không chạy nhầm.`;
+  const preflightLine = `- Pre-flight Cửa sổ độc lập BẮT BUỘC: Xác nhận cửa sổ Antigravity này (\`--user-data-dir "${resolvedProfileDir || ''}"\`) đang đăng nhập ĐÚNG tài khoản \`${identity}\` trước khi chạy; nếu đang ở tài khoản khác thì DỪNG NGAY LẬP TỨC, tuyệt đối không chạy nhầm.`;
   return `${body}\n${preflightLine}`;
 }
 
 function buildSecondaryAgPrompt(task, modelsPath, nickCatalogOrMap = null, targetNickId = null) {
   const agents = Array.isArray(task && task.agents) ? task.agents : [];
-  let slot2Pairs = agents
-    .map((a) => ({ agent: a, nick: a && a.nickId ? findNick(nickCatalogOrMap, a.nickId) : null }))
-    .filter((p) => Boolean(p.nick && launchMechanismForNick(p.nick) === 'ag_isolated_instance'));
+  const resolvedPairs = agents.map((a) => ({
+    agent: a,
+    nick: a && a.nickId ? findNick(nickCatalogOrMap, a.nickId) : null,
+  }));
+  const agContext = buildAgPromptContext(resolvedPairs);
+
+  let slot2Pairs = resolvedPairs.filter((p) => Boolean(p.nick && launchMechanismForNick(p.nick, agContext) === 'ag_isolated_instance'));
   if (targetNickId != null && String(targetNickId).trim() !== '') {
     const cleanTarget = String(targetNickId).trim();
     slot2Pairs = slot2Pairs.filter((p) => p.nick.id === cleanTarget);
@@ -197,11 +269,12 @@ function buildSecondaryAgPrompt(task, modelsPath, nickCatalogOrMap = null, targe
   const blocks = [];
   for (const { nick, pairs } of groups.values()) {
     const headerIdentity = nick.email || nick.label || nick.id;
+    const resolvedProfileDir = resolveNickProfileDirHint(nick) || '';
     const single = buildSingleAgWindowPrompt(task, modelsPath, nick, pairs);
     blocks.push(
       [
         `=== CỬA SỔ ĐỘC LẬP [${headerIdentity}] ===`,
-        `Chỉ dán khối này vào đúng cửa sổ Antigravity độc lập của \`${headerIdentity}\` (\`--user-data-dir "${nick.profileDir || ''}"\`). Tuyệt đối KHÔNG dán chung với cửa sổ của tài khoản khác!`,
+        `Chỉ dán khối này vào đúng cửa sổ Antigravity độc lập của \`${headerIdentity}\` (\`--user-data-dir "${resolvedProfileDir}"\`). Tuyệt đối KHÔNG dán chung với cửa sổ của tài khoản khác!`,
         '',
         single,
       ].join('\n')
