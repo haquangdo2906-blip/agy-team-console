@@ -5324,7 +5324,7 @@ async function renderAccounts() {
 
   const gh = st.gh || {};
   const ghCliLogged = Boolean(gh.loggedIn || ghSf.cli);
-  const ghIdeLogged = Boolean(ghSf.ide || gh.loggedIn);
+  const ghIdeLogged = Boolean(ghSf.ide);
   const ghSurfacesList = h(
     'div',
     { class: 'surfaces' },
