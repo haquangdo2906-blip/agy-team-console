@@ -4,7 +4,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const invoke = (channel) => (...args) => ipcRenderer.invoke(channel, ...args);
 
-const bridgeApi = {
+const bridgeApi = Object.freeze({
   statusAll: invoke('status:all'),
   loadModels: invoke('models:load'),
   refreshModelsPrompt: invoke('models:refreshPrompt'),
@@ -63,11 +63,18 @@ const bridgeApi = {
   overlayStatus: invoke('overlay:status'),
   overlayToggle: invoke('overlay:toggle'),
   onOverlayChanged: (cb) => {
+    if (typeof cb !== 'function') return () => {};
     const handler = (_e, st) => cb(st);
     ipcRenderer.on('overlay:changed', handler);
     return () => ipcRenderer.removeListener('overlay:changed', handler);
   },
-};
+  onStateEvent: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const handler = (_e, evt) => cb(evt);
+    ipcRenderer.on('state:event', handler);
+    return () => ipcRenderer.removeListener('state:event', handler);
+  },
+});
 
 contextBridge.exposeInMainWorld('api', bridgeApi);
 contextBridge.exposeInMainWorld('agy', bridgeApi);

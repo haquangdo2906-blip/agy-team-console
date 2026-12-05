@@ -336,6 +336,47 @@ function readTranscriptTail(brainRoot, convId, n = 40) {
   }
 }
 
+function inspectSwarmProgress(brainRoot, convId, sinceSeq = 0) {
+  const out = {
+    hasSwarm: false,
+    title: null,
+    memberCount: 0,
+    activeMembers: 0,
+    lastSeq: 0,
+    hasCoordinatorDone: false,
+    latestUpdate: null,
+  };
+  const dir = swarmDir(brainRoot, convId);
+  if (!dir) return out;
+  const meta = safeReadJson(path.join(dir, 'swarm.json'));
+  const membersData = safeReadJson(path.join(dir, 'members.json'));
+  if (!meta && !membersData) return out;
+
+  out.hasSwarm = true;
+  if (membersData && typeof membersData.title === 'string' && membersData.title.trim()) {
+    out.title = cleanPreviewSnippet(membersData.title);
+  }
+  const memberEntries = membersData && membersData.members ? Object.values(membersData.members) : [];
+  out.memberCount = memberEntries.length;
+  out.activeMembers = memberEntries.filter((m) => m && !m.killed && m.phase !== 'done').length;
+
+  const board = readBoard(brainRoot, convId, sinceSeq);
+  if (board.length > 0) {
+    const last = board[board.length - 1];
+    out.lastSeq = last.seq;
+    out.latestUpdate = {
+      seq: last.seq,
+      agent: last.agent,
+      text: cleanPreviewSnippet(last.text),
+      time: last.time || null,
+    };
+    out.hasCoordinatorDone = board.some(
+      (m) => m && m.agent === 'coordinator' && /\[done\]/i.test(String(m.text || ''))
+    );
+  }
+  return out;
+}
+
 module.exports = {
   DEFAULT_BRAIN_ROOT,
   DEFAULT_CONVERSATIONS_ROOT,
@@ -349,4 +390,5 @@ module.exports = {
   formatTranscriptEntry,
   readBoard,
   readTranscriptTail,
+  inspectSwarmProgress,
 };
