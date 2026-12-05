@@ -255,7 +255,7 @@ test('Cockpit isolation & switch-pinning: cockpitReady enables canSwitchAndPin, 
   assert.strictEqual(betaEmpty.quotaGrid[2].pct, 95);
   assert.strictEqual(betaEmpty.totalQuotaScore, 265);
 
-  // Dispatching to Beta via canSwitchAndPin is allowed and maps unlogged Beta to `swarm_worker`
+  // Dispatching ONLY Beta (`distinctAgNickIds.size === 1`) via canSwitchAndPin maps unlogged Beta to `swarm_worker`
   const switchDispatchTask = store.normalizeTask({
     title: 'Dispatch via Cockpit auto-switch',
     project: projDir,
@@ -264,6 +264,29 @@ test('Cockpit isolation & switch-pinning: cockpitReady enables canSwitchAndPin, 
   assert.strictEqual(store.validateTask(switchDispatchTask, null, catEmpty).ok, true);
   const switchPrompt = prompt.buildTaskPrompt(switchDispatchTask, 'models.json', catEmpty);
   assert.match(switchPrompt, /"launchMechanism":\s*"swarm_worker"/);
+  assert.strictEqual(prompt.buildSecondaryAgPrompt(switchDispatchTask, 'models.json', catEmpty), null);
+
+  // Pairing `ag-default` + unlogged Cockpit Beta (`distinctAgNickIds.size === 2`) forces Beta to `ag_isolated_instance`:
+  // validation MUST block dispatch until Beta's isolated profile is signed in, while planner still identifies secondary window & prompt!
+  const dualUnloggedCockpitTask = store.normalizeTask({
+    title: 'Dual Google Accounts with Unlogged Cockpit Beta',
+    project: projDir,
+    agents: [
+      { name: 'w-alpha', nickId: 'ag-default', model: 'gemini-4-hydrogen-high', mission: 'Main window task' },
+      { name: 'w-beta', nickId: expectedBetaId, model: 'claude-opus-5-5-high', mission: 'Secondary isolated window task' },
+    ],
+  });
+  const dualVal = store.validateTask(dualUnloggedCockpitTask, null, catEmpty);
+  assert.strictEqual(dualVal.ok, false);
+  assert.ok(dualVal.errors.some((e) => /cửa sổ phụ/.test(e)));
+  assert.strictEqual(dualVal.hasSecondaryAgWindow, true);
+  const dualUnloggedPrompt = prompt.buildTaskPrompt(dualUnloggedCockpitTask, 'models.json', catEmpty);
+  const dualManifest = JSON.parse(dualUnloggedPrompt.match(/AGY_EXECUTION_MANIFEST:\s*```json\s*([\s\S]*?)\s*```/)[1]);
+  assert.strictEqual(dualManifest.agents.find((a) => a.name === 'w-alpha').launchMechanism, 'swarm_worker');
+  assert.strictEqual(dualManifest.agents.find((a) => a.name === 'w-beta').launchMechanism, 'ag_isolated_instance');
+  const betaSecPrompt = prompt.buildSecondaryAgPrompt(dualUnloggedCockpitTask, 'models.json', catEmpty);
+  assert.ok(betaSecPrompt && betaSecPrompt.includes('@w-beta') && !betaSecPrompt.includes('@w-alpha'));
+  assert.match(betaSecPrompt, /beta\.ultra@example\.com/);
 
   // 3) Free account without gemini-5h/gemini-weekly stays needs_verification with 0 models
   const agFree = catEmpty.find((n) => n.id === expectedFreeId);
@@ -1019,4 +1042,247 @@ test('tier-accurate model filtering (ULTRA / PRO / PLUS / FREE) and strict short
     cxTeam.models.map((m) => m.id),
     ['gpt-5.4', 'gpt-5.4-pro', 'gpt-5.3-codex', 'gpt-5.2-codex', 'o3-pro', 'codex-mini-latest']
   );
+});
+
+test('current_account.json / account_index_state / WS current_account_id deterministically sync isCurrent and readyQuotaPct (0..100)', async () => {
+  const ckDir = createCockpitFixture({ agCurrentId: 'acc-alpha-0001' });
+
+  // 1) Write current_account.json pointing to Beta (`acc-beta-0002`) -> overrides SQLite account_index_state (`acc-alpha-0001`) when WS is down
+  fs.writeFileSync(
+    path.join(ckDir, 'current_account.json'),
+    JSON.stringify({
+      current_account_id: 'acc-beta-0002',
+      email: 'beta.ultra@example.com',
+      access_token: 'CANARY_CUR_JSON_TOKEN_DO_NOT_LEAK',
+    }),
+    'utf8'
+  );
+
+  const sqliteLive = await cockpit.getLiveCockpitAccounts({ cockpitDir: ckDir });
+  assert.strictEqual(sqliteLive.ok, true);
+  assert.strictEqual(sqliteLive.source, 'sqlite');
+  assert.strictEqual(sqliteLive.currentAccountId, 'acc-beta-0002');
+  assert.strictEqual(sqliteLive.accounts.find((a) => a.id === 'acc-beta-0002').is_current, true);
+  assert.strictEqual(sqliteLive.accounts.find((a) => a.id === 'acc-alpha-0001').is_current, false);
+  assert.ok(!JSON.stringify(sqliteLive).includes('CANARY_CUR_JSON_TOKEN_DO_NOT_LEAK'));
+
+  const overviewFromCurJson = status.readCockpitOverview({ cockpitDir: ckDir });
+  assert.strictEqual(overviewFromCurJson.antigravity.currentId, 'acc-beta-0002');
+  assert.strictEqual(overviewFromCurJson.antigravity.accounts.find((a) => a.accountId === 'acc-beta-0002').isCurrent, true);
+  assert.strictEqual(overviewFromCurJson.antigravity.accounts.find((a) => a.accountId === 'acc-beta-0002').readyQuotaPct, 95);
+  assert.strictEqual(overviewFromCurJson.antigravity.accounts.find((a) => a.accountId === 'acc-alpha-0001').isCurrent, false);
+  assert.strictEqual(overviewFromCurJson.antigravity.accounts.find((a) => a.accountId === 'acc-alpha-0001').readyQuotaPct, 84);
+
+  const catalogFromCurJson = await status.resolveNickCatalog([], null, {
+    cockpitDir: ckDir,
+    agDefaultLoggedIn: true,
+    liveAccounts: sqliteLive,
+  });
+  const agDefBeta = catalogFromCurJson.find((n) => n.id === 'ag-default');
+  assert.strictEqual(agDefBeta.email, 'beta.ultra@example.com');
+  assert.strictEqual(agDefBeta.isCurrent, true);
+  assert.strictEqual(agDefBeta.readyQuotaPct, 95);
+
+  // 2) Live WS `current_account_id` overrides stale `is_current` item flags AND `current_account.json`
+  const catalogFromWs = await status.resolveNickCatalog([], null, {
+    cockpitDir: ckDir,
+    agDefaultLoggedIn: true,
+    liveAccounts: {
+      ok: true,
+      source: 'ws',
+      currentAccountId: 'acc-alpha-0001',
+      accounts: [
+        { id: 'acc-alpha-0001', email: 'alpha.ultra@example.com', is_current: false, disabled: false, subscription_tier: 'g1-ultra-tier' },
+        { id: 'acc-beta-0002', email: 'beta.ultra@example.com', is_current: true, disabled: false, subscription_tier: 'g1-ultra-tier' },
+      ],
+    },
+  });
+  const agDefAlpha = catalogFromWs.find((n) => n.id === 'ag-default');
+  assert.strictEqual(agDefAlpha.email, 'alpha.ultra@example.com');
+  assert.strictEqual(agDefAlpha.isCurrent, true);
+  assert.strictEqual(agDefAlpha.readyQuotaPct, 84);
+  for (const n of catalogFromWs) {
+    assert.ok(Number.isInteger(n.readyQuotaPct) && n.readyQuotaPct >= 0 && n.readyQuotaPct <= 100);
+  }
+
+  // 3) Stale current_account.json pointing to deleted/disabled account when WS is down MUST fall through to valid SQLite account_index_state (`acc-alpha-0001`)!
+  fs.writeFileSync(
+    path.join(ckDir, 'current_account.json'),
+    JSON.stringify({
+      current_account_id: 'deleted-ghost-id-999',
+      email: 'deleted.ghost@example.com',
+    }),
+    'utf8'
+  );
+  const sqliteFallbackValid = await cockpit.getLiveCockpitAccounts({ cockpitDir: ckDir });
+  assert.strictEqual(sqliteFallbackValid.currentAccountId, 'acc-alpha-0001');
+  assert.strictEqual(sqliteFallbackValid.accounts.find((a) => a.id === 'acc-alpha-0001').is_current, true);
+
+  const catAfterDeletedCurJson = await status.resolveNickCatalog([], null, {
+    cockpitDir: ckDir,
+    agDefaultLoggedIn: true,
+    liveAccounts: sqliteFallbackValid,
+  });
+  const agDefRecovered = catAfterDeletedCurJson.find((n) => n.id === 'ag-default');
+  assert.strictEqual(agDefRecovered.source, 'cockpit');
+  assert.strictEqual(agDefRecovered.email, 'alpha.ultra@example.com');
+  assert.strictEqual(agDefRecovered.isCurrent, true);
+  assert.strictEqual(agDefRecovered.readyQuotaPct, 84);
+
+  // Also test when current_account.json points to a `disabled: true` account while SQLite current_id (`acc-alpha-0001`) is active
+  fs.writeFileSync(
+    path.join(ckDir, 'current_account.json'),
+    JSON.stringify({
+      current_account_id: 'acc-beta-0002',
+      email: 'beta.ultra@example.com',
+    }),
+    'utf8'
+  );
+  const catWhenBetaDisabled = await status.resolveNickCatalog([], null, {
+    cockpitDir: ckDir,
+    agDefaultLoggedIn: true,
+    liveAccounts: {
+      ok: true,
+      source: 'sqlite',
+      currentAccountId: 'acc-alpha-0001',
+      accounts: [
+        { id: 'acc-alpha-0001', email: 'alpha.ultra@example.com', is_current: true, disabled: false, subscription_tier: 'g1-ultra-tier' },
+        { id: 'acc-beta-0002', email: 'beta.ultra@example.com', is_current: false, disabled: true, subscription_tier: 'g1-ultra-tier' },
+      ],
+    },
+  });
+  assert.strictEqual(catWhenBetaDisabled.find((n) => n.id === 'ag-default').email, 'alpha.ultra@example.com');
+  assert.strictEqual(catWhenBetaDisabled.find((n) => n.id === 'ag-default').source, 'cockpit');
+
+  // 4) Weekly-only measured quota (`gemini-5h` null, `gemini-weekly` 85%) yields readyQuotaPct = 85 (clamped 0..100, never 0)
+  const weeklyOnlyPct = status.computeReadyQuotaPct({
+    readyState: 'ready',
+    disabled: false,
+    isReady: true,
+    canSwitchAndPin: true,
+    quotaGrid: [
+      { key: 'gemini-5h', label: 'Gemini · 5h', pct: null, blockedByWeekly: false },
+      { key: 'gemini-weekly', label: 'Gemini · Weekly', pct: 85, blockedByWeekly: false },
+    ],
+    availableModels: [],
+    models: [],
+  });
+  assert.strictEqual(weeklyOnlyPct, 85);
+
+  // 5) Live WS returning deleted/disabled `current_account_id` preserves valid item `is_current` and falls back to JSON -> SQLite!
+  let wsResponsePayload = null;
+  const fallbackWsToken = 'CANARY_WS_FALLBACK_TOK_7788';
+  const customWsSrv = http.createServer((_req, res) => {
+    res.writeHead(426);
+    res.end();
+  });
+  customWsSrv.on('upgrade', (req, socket) => {
+    const key = req.headers['sec-websocket-key'];
+    const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
+    socket.write(
+      [
+        'HTTP/1.1 101 Switching Protocols',
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Accept: ${accept}`,
+        '\r\n',
+      ].join('\r\n')
+    );
+    let recv = Buffer.alloc(0);
+    socket.on('data', (chunk) => {
+      recv = Buffer.concat([recv, chunk]);
+      while (recv.length >= 2) {
+        const opcode = recv[0] & 0x0f;
+        const masked = (recv[1] & 0x80) !== 0;
+        let len = recv[1] & 0x7f;
+        let off = 2;
+        if (len === 126) {
+          if (recv.length < 4) return;
+          len = recv.readUInt16BE(2);
+          off = 4;
+        }
+        const mask = masked ? recv.subarray(off, off + 4) : null;
+        if (masked) off += 4;
+        if (recv.length < off + len) return;
+        let payload = recv.subarray(off, off + len);
+        recv = recv.subarray(off + len);
+        if (opcode === 0x08) {
+          socket.end();
+          return;
+        }
+        if (masked && mask) {
+          const out = Buffer.from(payload);
+          for (let i = 0; i < out.length; i++) out[i] ^= mask[i & 3];
+          payload = out;
+        }
+        if (opcode === 0x01) {
+          const msg = JSON.parse(payload.toString('utf8'));
+          if (msg.type === 'request.get_accounts') {
+            sendUnmaskedServerFrame(socket, {
+              type: 'response.accounts',
+              payload: { request_id: msg.payload.request_id, ...wsResponsePayload },
+            });
+          }
+        }
+      }
+    });
+  });
+
+  const fbPort = await new Promise((r) => customWsSrv.listen(0, '127.0.0.1', () => r(customWsSrv.address().port)));
+  try {
+    fs.writeFileSync(
+      path.join(ckDir, 'server.json'),
+      JSON.stringify({ ws_port: fbPort, pid: process.pid, auth_token: fallbackWsToken, version: '1.5.8' }),
+      'utf8'
+    );
+
+    // 5a) WS `current_account_id` points to a deleted ID, while `acc-beta-0002` has valid `is_current: true` -> MUST NOT wipe `acc-beta-0002.is_current`!
+    wsResponsePayload = {
+      current_account_id: 'deleted-ws-id-404',
+      accounts: [
+        { id: 'acc-alpha-0001', email: 'alpha.ultra@example.com', is_current: false, disabled: false },
+        { id: 'acc-beta-0002', email: 'beta.ultra@example.com', is_current: true, disabled: false },
+      ],
+    };
+    const wsPreservedFlag = await cockpit.getLiveCockpitAccounts({ cockpitDir: ckDir });
+    assert.strictEqual(wsPreservedFlag.source, 'ws');
+    assert.strictEqual(wsPreservedFlag.currentAccountId, 'acc-beta-0002');
+    assert.strictEqual(wsPreservedFlag.accounts.find((a) => a.id === 'acc-beta-0002').is_current, true);
+
+    // 5b) WS `current_account_id` points to a `disabled: true` account & no item has `is_current: true` -> falls back to `current_account.json` (`acc-beta-0002`)!
+    fs.writeFileSync(
+      path.join(ckDir, 'current_account.json'),
+      JSON.stringify({ current_account_id: 'acc-beta-0002', email: 'beta.ultra@example.com' }),
+      'utf8'
+    );
+    wsResponsePayload = {
+      current_account_id: 'acc-disabled-999',
+      accounts: [
+        { id: 'acc-alpha-0001', email: 'alpha.ultra@example.com', is_current: false, disabled: false },
+        { id: 'acc-beta-0002', email: 'beta.ultra@example.com', is_current: false, disabled: false },
+        { id: 'acc-disabled-999', email: 'dis@example.com', is_current: true, disabled: true },
+      ],
+    };
+    const wsFellBackToJson = await cockpit.getLiveCockpitAccounts({ cockpitDir: ckDir });
+    assert.strictEqual(wsFellBackToJson.source, 'ws');
+    assert.strictEqual(wsFellBackToJson.currentAccountId, 'acc-beta-0002');
+    assert.strictEqual(wsFellBackToJson.accounts.find((a) => a.id === 'acc-beta-0002').is_current, true);
+    assert.strictEqual(wsFellBackToJson.accounts.find((a) => a.id === 'acc-disabled-999').is_current, false);
+
+    // 5c) WS `current_account_id` is deleted AND `current_account.json` is deleted -> falls back to SQLite `account_index_state` (`acc-alpha-0001`)!
+    fs.unlinkSync(path.join(ckDir, 'current_account.json'));
+    wsResponsePayload = {
+      current_account_id: 'deleted-ws-id-404',
+      accounts: [
+        { id: 'acc-alpha-0001', email: 'alpha.ultra@example.com', is_current: false, disabled: false },
+        { id: 'acc-beta-0002', email: 'beta.ultra@example.com', is_current: false, disabled: false },
+      ],
+    };
+    const wsFellBackToSqlite = await cockpit.getLiveCockpitAccounts({ cockpitDir: ckDir });
+    assert.strictEqual(wsFellBackToSqlite.source, 'ws');
+    assert.strictEqual(wsFellBackToSqlite.currentAccountId, 'acc-alpha-0001');
+    assert.strictEqual(wsFellBackToSqlite.accounts.find((a) => a.id === 'acc-alpha-0001').is_current, true);
+  } finally {
+    await new Promise((r) => customWsSrv.close(() => r()));
+  }
 });

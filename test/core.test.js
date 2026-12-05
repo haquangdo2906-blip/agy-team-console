@@ -138,6 +138,86 @@ test('buildSurfaces maps IDE / Agent / CLI states', () => {
   });
   assert.deepStrictEqual(sf.chatgpt, { ide: true, agent: true, cli: true, connected: true });
   assert.deepStrictEqual(sf.github, { ide: true, agent: true, cli: true });
+  assert.strictEqual(sf.antigravity.cli, true);
+  assert.strictEqual(typeof sf.antigravity.ideInstalled, 'boolean');
+  assert.strictEqual(typeof sf.antigravity.agentInstalled, 'boolean');
+  assert.strictEqual(typeof sf.antigravity.cliInstalled, 'boolean');
+  assert.strictEqual(sf.antigravity.cliVersion, null);
+});
+
+test('resolveAgIdeExe, resolveAgAgentExe, resolveAgCliExe strictly separate IDE vs Agent App vs CLI', () => {
+  const ladOnlyAgent = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-lad-agent-'));
+  const emptyPf = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-pf-empty-'));
+  const agentBin = path.join(ladOnlyAgent, 'Programs', 'antigravity', 'Antigravity.exe');
+  fs.mkdirSync(path.dirname(agentBin), { recursive: true });
+  fs.writeFileSync(agentBin, 'MZ-agent', 'utf8');
+
+  assert.strictEqual(status.resolveAgAgentExe(ladOnlyAgent, emptyPf), agentBin);
+  assert.strictEqual(status.resolveAgIdeExe(ladOnlyAgent, emptyPf), null, 'AG IDE resolver must NEVER match Programs\\antigravity\\Antigravity.exe');
+  assert.strictEqual(status.resolveAgCliExe(ladOnlyAgent, ''), null);
+
+  const ladOnlyIde = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-lad-ide-'));
+  const ideBin = path.join(ladOnlyIde, 'Programs', 'Antigravity IDE', 'Antigravity IDE.exe');
+  fs.mkdirSync(path.dirname(ideBin), { recursive: true });
+  fs.writeFileSync(ideBin, 'MZ-ide', 'utf8');
+
+  assert.strictEqual(status.resolveAgIdeExe(ladOnlyIde, emptyPf), ideBin);
+  assert.strictEqual(status.resolveAgAgentExe(ladOnlyIde, emptyPf), null, 'AG Agent resolver must NEVER match Antigravity IDE');
+
+  const ladCmdOnly = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-lad-idecmd-'));
+  const ideCmd = path.join(ladCmdOnly, 'Programs', 'Antigravity IDE', 'bin', 'antigravity-ide.cmd');
+  fs.mkdirSync(path.dirname(ideCmd), { recursive: true });
+  fs.writeFileSync(ideCmd, '@echo off', 'utf8');
+  assert.strictEqual(status.resolveAgIdeExe(ladCmdOnly, emptyPf), ideCmd);
+
+  const pfBoth = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-pf-both-'));
+  const pfIde = path.join(pfBoth, 'Antigravity IDE', 'Antigravity IDE.exe');
+  const pfAgent = path.join(pfBoth, 'Antigravity', 'Antigravity.exe');
+  fs.mkdirSync(path.dirname(pfIde), { recursive: true });
+  fs.mkdirSync(path.dirname(pfAgent), { recursive: true });
+  fs.writeFileSync(pfIde, 'MZ-pf-ide', 'utf8');
+  fs.writeFileSync(pfAgent, 'MZ-pf-agent', 'utf8');
+  const emptyLad = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-lad-empty-'));
+  assert.strictEqual(status.resolveAgIdeExe(emptyLad, pfBoth), pfIde);
+  assert.strictEqual(status.resolveAgAgentExe(emptyLad, pfBoth), pfAgent);
+
+  // CLI discovery: %LOCALAPPDATA%\agy\bin\agy.exe -> Programs\antigravity\bin\agy.exe -> Programs\Antigravity IDE\bin\agy.exe -> quoted PATH
+  const cliDirect = path.join(ladOnlyAgent, 'agy', 'bin', 'agy.exe');
+  fs.mkdirSync(path.dirname(cliDirect), { recursive: true });
+  fs.writeFileSync(cliDirect, 'MZ-cli', 'utf8');
+  assert.strictEqual(status.resolveAgCliExe(ladOnlyAgent, ''), cliDirect);
+
+  const ladIdeCliOnly = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-lad-idecli-'));
+  const cliInsideIdeBin = path.join(ladIdeCliOnly, 'Programs', 'Antigravity IDE', 'bin', 'agy.exe');
+  fs.mkdirSync(path.dirname(cliInsideIdeBin), { recursive: true });
+  fs.writeFileSync(cliInsideIdeBin, 'MZ-ide-cli', 'utf8');
+  assert.strictEqual(status.resolveAgCliExe(ladIdeCliOnly, ''), cliInsideIdeBin);
+
+  const pathBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag path cli '));
+  const cliInPath = path.join(pathBinDir, 'agy.exe');
+  fs.writeFileSync(cliInPath, 'MZ-path-cli', 'utf8');
+  const quotedPathEnv = [`"${pathBinDir}"`, '""'].join(path.delimiter);
+  assert.strictEqual(status.resolveAgCliExe(emptyLad, quotedPathEnv), cliInPath);
+
+  const sfInstalled = status.buildSurfaces({
+    ideSignedIn: true,
+    agentSignedIn: false,
+    agy: { ok: true, nick1Logged: true, version: 'agy 2.5.0' },
+    ideExe: ideBin,
+    agentExe: null,
+    cliExe: cliDirect,
+    codex: { loggedIn: false },
+    gh: { loggedIn: false, gitCredential: false },
+  });
+  assert.deepStrictEqual(sfInstalled.antigravity, {
+    ide: true,
+    agent: false,
+    cli: true,
+    ideInstalled: true,
+    agentInstalled: false,
+    cliInstalled: true,
+    cliVersion: 'agy 2.5.0',
+  });
 });
 
 test('parseByomAccounts maps fields', () => {

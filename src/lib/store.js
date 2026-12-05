@@ -552,9 +552,26 @@ function availableNickModels(catalogNicks) {
       const readyState = n.readyState || (filtered.length > 0 || baseModels.length === 0 ? 'ready' : 'exhausted');
       const canDispatch = Boolean((n.loggedIn && n.canPin) || n.canSwitchAndPin);
       const isReady = n.isReady !== undefined ? Boolean(n.isReady) : Boolean(readyState === 'ready' && canDispatch);
+      let profileDir = n.profileDir || null;
+      if (
+        !profileDir &&
+        n.id &&
+        (n.authMode === 'ag-profile' || n.authMode === 'codex-home' || n.authMode === 'ag-adc' || /^ag-ck-/i.test(String(n.id)))
+      ) {
+        try {
+          profileDir = nickProfileDir(n.id);
+        } catch {
+          profileDir = null;
+        }
+      }
+      const readyQuotaPct =
+        typeof n.readyQuotaPct === 'number' && Number.isFinite(n.readyQuotaPct)
+          ? Math.max(0, Math.min(100, Math.round(n.readyQuotaPct)))
+          : 0;
       return {
         ...n,
         provider: normalizeProvider(n.provider) || n.provider || 'antigravity',
+        profileDir,
         email: sanitizeEmail(n.email),
         planTier: n.planTier || null,
         readyState,
@@ -562,7 +579,7 @@ function availableNickModels(catalogNicks) {
         isCurrent: Boolean(n.isCurrent),
         canActivate: Boolean(n.canActivate),
         canSwitchAndPin: Boolean(n.canSwitchAndPin),
-        readyQuotaPct: typeof n.readyQuotaPct === 'number' ? n.readyQuotaPct : 0,
+        readyQuotaPct,
         quotaGrid: Array.isArray(n.quotaGrid) ? n.quotaGrid : null,
         models: filtered,
         availableModels: filtered,
@@ -638,14 +655,116 @@ function normalizeTask(t) {
 
 function toNickMap(nickCatalog) {
   if (!nickCatalog) return null;
-  if (nickCatalog instanceof Map) return nickCatalog;
+  if (nickCatalog instanceof Map) {
+    const m = new Map(nickCatalog);
+    for (const n of nickCatalog.values()) {
+      if (n && Array.isArray(n.aliasIds)) {
+        for (const al of n.aliasIds) {
+          const clean = typeof al === 'string' ? al.trim() : '';
+          if (clean && !m.has(clean)) m.set(clean, n);
+        }
+      }
+    }
+    return m;
+  }
   if (Array.isArray(nickCatalog)) {
-    return new Map(nickCatalog.filter((n) => n && n.id).map((n) => [n.id, n]));
+    const m = new Map();
+    for (const n of nickCatalog) {
+      if (n && n.id) m.set(n.id, n);
+    }
+    for (const n of nickCatalog) {
+      if (n && Array.isArray(n.aliasIds)) {
+        for (const al of n.aliasIds) {
+          const clean = typeof al === 'string' ? al.trim() : '';
+          if (clean && !m.has(clean)) m.set(clean, n);
+        }
+      }
+    }
+    return m;
   }
   if (typeof nickCatalog === 'object') {
-    return new Map(Object.entries(nickCatalog));
+    const m = new Map(Object.entries(nickCatalog));
+    for (const n of Object.values(nickCatalog)) {
+      if (n && Array.isArray(n.aliasIds)) {
+        for (const al of n.aliasIds) {
+          const clean = typeof al === 'string' ? al.trim() : '';
+          if (clean && !m.has(clean)) m.set(clean, n);
+        }
+      }
+    }
+    return m;
   }
   return null;
+}
+
+function isAntigravityNick(nick) {
+  if (!nick || typeof nick !== 'object') return false;
+  const mode = String(nick.authMode || '').trim();
+  if (mode === 'ag-adc' || mode === 'codex-default' || mode === 'codex-home' || mode === 'ag-windows-user') {
+    return false;
+  }
+  if (mode === 'ag-default' || mode === 'ag-profile') {
+    return true;
+  }
+  if (nick.id && /^ag-ck-/i.test(String(nick.id))) return true;
+  const prov = normalizeProvider(nick.provider);
+  return prov === 'antigravity' || prov === 'claude';
+}
+
+function inspectTaskAgNicks(taskOrAgents, nickCatalog = null) {
+  const agents = Array.isArray(taskOrAgents)
+    ? taskOrAgents
+    : Array.isArray(taskOrAgents && taskOrAgents.agents)
+    ? taskOrAgents.agents
+    : [];
+  const nickMap = toNickMap(nickCatalog);
+  const distinctAgNickIds = new Set();
+  const seenAcctKeys = new Set();
+  const orderedOauthNicks = [];
+  let hasCurrentAg = false;
+  for (const a of agents) {
+    if (!a || !a.nickId) continue;
+    const nick = nickMap ? nickMap.get(a.nickId) : null;
+    if (nick) {
+      if (!isAntigravityNick(nick)) continue;
+      const id = String(nick.id);
+      const acctKey = nick.cockpitAccountId ? `ck:${String(nick.cockpitAccountId).trim()}` : `id:${id}`;
+      if (!seenAcctKeys.has(acctKey)) {
+        seenAcctKeys.add(acctKey);
+        distinctAgNickIds.add(id);
+        orderedOauthNicks.push(nick);
+      }
+      if (nick.isCurrent === true) hasCurrentAg = true;
+    } else if (a.nickId === 'ag-default' || /^ag-ck-/i.test(String(a.nickId))) {
+      const id = String(a.nickId);
+      const acctKey = `id:${id}`;
+      if (!seenAcctKeys.has(acctKey)) {
+        seenAcctKeys.add(acctKey);
+        distinctAgNickIds.add(id);
+        orderedOauthNicks.push({ id, isCurrent: id === 'ag-default' });
+      }
+      if (id === 'ag-default') hasCurrentAg = true;
+    }
+  }
+  const eligiblePrimary = orderedOauthNicks.filter((n) =>
+    Boolean(n && (n.isCurrent === true || String(n.id) === 'ag-default' || (n.canSwitchAndPin && n.cockpitAccountId)))
+  );
+  const primaryNick =
+    eligiblePrimary.find((n) => n.isCurrent === true) ||
+    eligiblePrimary.find((n) => String(n.id) === 'ag-default') ||
+    eligiblePrimary[0] ||
+    null;
+  const primarySwarmNickId = primaryNick ? String(primaryNick.id) : null;
+  const isolatedWindowNickIds = orderedOauthNicks
+    .map((n) => String(n.id))
+    .filter((id) => id !== primarySwarmNickId);
+  return {
+    distinctAgNickIds,
+    hasCurrentAg,
+    primarySwarmNickId,
+    isolatedWindowNickIds,
+    hasSecondaryAgWindow: isolatedWindowNickIds.length > 0,
+  };
 }
 
 function validateTask(t, availableIds = null, nickCatalog = null) {
@@ -669,8 +788,11 @@ function validateTask(t, availableIds = null, nickCatalog = null) {
   if (!agents.length) errors.push('Thêm ít nhất 1 agent.');
 
   const nickMap = toNickMap(nickCatalog);
+  const agCtx = inspectTaskAgNicks(agents, nickMap);
+  const isolatedNickIdSet = new Set(agCtx.isolatedWindowNickIds || []);
   const hasAnyNickId = agents.some((a) => Boolean(a && a.nickId));
   const useNickValidation = nickMap !== null || hasAnyNickId;
+  const seenProfileDirOwners = new Map();
 
   agents.forEach((a, i) => {
     if (!useNickValidation) {
@@ -696,12 +818,42 @@ function validateTask(t, availableIds = null, nickCatalog = null) {
       errors.push(`Agent ${i + 1}: nick "${a.nickId}" không tồn tại.`);
       if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
     } else {
-      const canDispatchNick = Boolean((nick.loggedIn && nick.canPin) || nick.canSwitchAndPin);
+      if (
+        nick.profileDir &&
+        typeof nick.profileDir === 'string' &&
+        nick.profileDir.trim() &&
+        (nick.authMode === 'ag-profile' || nick.authMode === 'codex-home' || nick.authMode === 'ag-adc')
+      ) {
+        const normProf =
+          process.platform === 'win32'
+            ? path.resolve(nick.profileDir.trim()).toLowerCase()
+            : path.resolve(nick.profileDir.trim());
+        const prevOwner = seenProfileDirOwners.get(normProf);
+        if (prevOwner && prevOwner !== nick.id) {
+          errors.push(`Agent ${i + 1}: nick "${nick.label}" trùng thư mục profile cô lập với nick "${prevOwner}".`);
+        } else {
+          seenProfileDirOwners.set(normProf, nick.id);
+        }
+      }
+
+      const isPlannedSecondaryWindow = Boolean(isAntigravityNick(nick) && isolatedNickIdSet.has(String(nick.id)));
+      const canDispatchNick = isPlannedSecondaryWindow
+        ? Boolean(nick.loggedIn && nick.canPin)
+        : Boolean((nick.loggedIn && nick.canPin) || nick.canSwitchAndPin);
       if (nick.readyState === 'needs_verification') {
         errors.push(`Agent ${i + 1}: nick "${nick.email || nick.label}" cần xác minh web trước khi dùng.`);
         if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
       } else if (nick.readyState === 'exhausted') {
         errors.push(`Agent ${i + 1}: nick "${nick.email || nick.label}" đã hết lượt khả dụng.`);
+        if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
+      } else if (isPlannedSecondaryWindow && (!nick.loggedIn || !nick.canPin)) {
+        const detail =
+          (nick.loggedIn || nick.emailMismatch) && nick.pinReason
+            ? nick.pinReason
+            : 'bấm Mở cửa sổ để đăng nhập đúng tài khoản trước khi ghép song song';
+        errors.push(
+          `Agent ${i + 1}: nick "${nick.email || nick.label}" được xếp vào cửa sổ phụ nhưng hồ sơ riêng chưa sẵn sàng (${detail}).`
+        );
         if (!a.model) errors.push(`Agent ${i + 1}: chưa chọn model.`);
       } else if (!nick.loggedIn && !nick.canSwitchAndPin) {
         errors.push(`Agent ${i + 1}: nick "${nick.label}" chưa đăng nhập.`);
@@ -725,7 +877,12 @@ function validateTask(t, availableIds = null, nickCatalog = null) {
     if (!a.mission) errors.push(`Agent ${i + 1}: chưa ghi nhiệm vụ.`);
   });
 
-  return { ok: errors.length === 0, errors };
+  return {
+    ok: errors.length === 0,
+    errors,
+    distinctAgCount: agCtx.distinctAgNickIds.size,
+    hasSecondaryAgWindow: agCtx.hasSecondaryAgWindow,
+  };
 }
 
 function loadTasks() {
@@ -776,6 +933,8 @@ module.exports = {
   upsertNick,
   deleteNick,
   availableNickModels,
+  isAntigravityNick,
+  inspectTaskAgNicks,
   normalizeTask,
   validateTask,
   loadTasks,

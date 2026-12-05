@@ -18,7 +18,7 @@
       <span class="brand-text">
         <strong class="brand-name">AGY</strong>
         <span id="brand-sub">Team Console</span>
-        <span class="ver-chip">v0.7</span>
+        <span class="ver-chip">v0.8</span>
       </span>
     </div>
 
@@ -40,6 +40,11 @@
 
     <div class="top-right">
       <span id="conn" class="conn" title="Trạng thái kết nối trực tiếp Antigravity Daemon">...</span>
+      <div class="ag-launch-group" role="group" aria-label="Khởi chạy nhanh bề mặt Antigravity gốc">
+        <button id="top-open-ag-agent" class="ag-launch-btn" type="button" title="Mở &amp; đưa lên tiền cảnh AG Agent gốc (Antigravity Desktop App)">AG Agent</button>
+        <button id="top-open-ag-ide" class="ag-launch-btn" type="button" title="Mở &amp; đưa lên tiền cảnh AG IDE gốc (Antigravity IDE)">AG IDE</button>
+        <button id="top-open-ag-cli" class="ag-launch-btn" type="button" title="Mở cửa sổ AG CLI gốc (agy Terminal thực thi độc lập)">AG CLI</button>
+      </div>
       <button id="btn-overlay" class="btn ghost small" type="button" title="Bật/tắt lớp phủ con trỏ Agent xuyên thấu màn hình (Ctrl+Shift+O)">Con trỏ Live: Tắt</button>
       <button id="btn-lang" class="btn ghost small" type="button" title="Đổi phong cách ngôn ngữ">Vibe: GenZ</button>
       <div class="theme-wrap">
@@ -253,8 +258,8 @@
           <div class="acct-block">
             <div class="block-bar">
               <div>
-                <h2 id="surface-title">Kết Nối Bề Mặt Hệ Thống (IDE · App · CLI &amp; GitHub)</h2>
-                <p id="surface-sub" class="muted small">Kiểm tra nhanh trạng thái đăng nhập gốc trên từng môi trường thực thi cục bộ.</p>
+                <h2 id="surface-title">Bề Mặt Thực Thi Gốc (AG Agent gốc · AG IDE · AG CLI · Codex &amp; GitHub)</h2>
+                <p id="surface-sub" class="muted small">Kiểm tra trạng thái đăng nhập thực tế và mở trực tiếp từng môi trường gốc chỉ với 1 cú nhấp chuột.</p>
               </div>
             </div>
             <div id="acct-grid" class="acct-grid"></div>
@@ -297,9 +302,13 @@
         </div>
 
         <div class="modal-section">
-          <div class="section-head">
+          <div class="section-head wrap-row">
             <span class="sec-title-wrap"><span class="step-badge" aria-hidden="true">2</span><span id="lbl-sec-conv">Folder Conversations của Antigravity &amp; Chọn Phiên Chat</span></span>
-            <button id="d-open-ag" class="btn ghost small" type="button">Mở Antigravity</button>
+            <div class="ag-launch-group drawer-ag-launch" role="group" aria-label="Mở trực tiếp bề mặt Antigravity gốc">
+              <button id="d-open-ag" class="ag-launch-btn" type="button" title="Mở &amp; đưa lên tiền cảnh AG Agent gốc (Antigravity Desktop App)">AG Agent gốc</button>
+              <button id="d-open-ide" class="ag-launch-btn" type="button" title="Mở AG IDE (tự mở đúng thư mục dự án nếu đã chọn folder code)">AG IDE</button>
+              <button id="d-open-cli" class="ag-launch-btn" type="button" title="Mở cửa sổ AG CLI gốc (agy) tại thư mục dự án">AG CLI</button>
+            </div>
           </div>
 
           <label class="field"><span id="lbl-proj-path">Đường dẫn (mặc định trỏ thẳng folder conversations hiện tại của AG)</span>
@@ -338,6 +347,8 @@
           </div>
 
           <div id="d-ready-nicks" class="ready-nicks-bar"></div>
+
+          <div id="d-dual-ag-notice" class="dual-ag-notice" hidden></div>
 
           <div id="d-agents" class="agents-grid"></div>
 
