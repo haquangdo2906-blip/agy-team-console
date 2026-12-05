@@ -1,8 +1,17 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+
+function computePromptHash(text) {
+  return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex').slice(0, 16);
+}
+
+function normEmailLower(email) {
+  return typeof email === 'string' && email.trim() ? email.trim().toLowerCase() : null;
+}
 const store = require('../lib/store');
 const status = require('../lib/status');
 const swarm = require('../lib/swarm');
@@ -341,20 +350,32 @@ async function dispatchSecondaryWindowItem(item, normalized, context) {
     prevMatch && typeof prevMatch.conversationId === 'string' && prevMatch.conversationId.trim()
       ? prevMatch.conversationId.trim()
       : null;
+  const itemPromptHash = computePromptHash(item.prompt);
+  const itemEmailLower = normEmailLower(item.email);
+  const prevEmailLower = normEmailLower(prevMatch && prevMatch.email);
+  const secIdentityMatches = Boolean(
+    prevMatch &&
+      (!item.accountKey || !prevMatch.accountKey || prevMatch.accountKey === item.accountKey) &&
+      (!itemEmailLower || !prevEmailLower || prevEmailLower === itemEmailLower) &&
+      (!prevMatch.promptHash || prevMatch.promptHash === itemPromptHash)
+  );
 
-  if (retryPartialOnly && prevMatch && prevMatch.pushed === true && prevConvId) {
+  if (retryPartialOnly && prevMatch && prevMatch.pushed === true && prevConvId && secIdentityMatches) {
     return {
       nickId: prevMatch.nickId || item.nickId,
       accountKey: prevMatch.accountKey || item.accountKey,
       email: prevMatch.email || item.email,
       conversationId: prevConvId,
       daemonPid: Number.isInteger(prevMatch.daemonPid) ? prevMatch.daemonPid : null,
+      promptHash: prevMatch.promptHash || itemPromptHash,
+      dispatchedAt: prevMatch.dispatchedAt || normalized.runStartedAt || new Date().toISOString(),
       pushed: true,
       error: null,
     };
   }
 
   const existingConvId = normalized.chatMode === 'existing' && prevConvId ? prevConvId : null;
+  const dispatchedAt = new Date().toISOString();
 
   try {
     let targetDaemon = null;
@@ -387,6 +408,8 @@ async function dispatchSecondaryWindowItem(item, normalized, context) {
       email: item.email,
       conversationId: (pushRes && (pushRes.conversationId || pushRes.id)) || existingConvId || null,
       daemonPid: (pushRes && pushRes.daemonPid) || targetDaemon.daemonPid || null,
+      promptHash: itemPromptHash,
+      dispatchedAt,
       pushed: true,
       error: null,
     };
@@ -398,6 +421,8 @@ async function dispatchSecondaryWindowItem(item, normalized, context) {
       email: item.email,
       conversationId: existingConvId || null,
       daemonPid: null,
+      promptHash: itemPromptHash,
+      dispatchedAt: null,
       pushed: false,
       error: redactTextSafe(rawMsg, statusImpl),
     };
@@ -414,6 +439,9 @@ function sanitizeSecondarySessionsList(list) {
       email: s.email || null,
       conversationId: s.conversationId || null,
       daemonPid: Number.isInteger(s.daemonPid) ? s.daemonPid : null,
+      ...(typeof s.promptHash === 'string' ? { promptHash: s.promptHash } : {}),
+      ...(typeof s.dispatchedAt === 'string' ? { dispatchedAt: s.dispatchedAt } : {}),
+      ...(s.skipped === true ? { skipped: true } : {}),
       pushed: Boolean(s.pushed),
       error: s.error || null,
     }));
@@ -427,6 +455,9 @@ function sanitizePrimarySession(ps) {
     email: ps.email || null,
     daemonPid: Number.isInteger(ps.daemonPid) ? ps.daemonPid : null,
     conversationId: ps.conversationId || null,
+    ...(typeof ps.promptHash === 'string' ? { promptHash: ps.promptHash } : {}),
+    ...(typeof ps.dispatchedAt === 'string' ? { dispatchedAt: ps.dispatchedAt } : {}),
+    ...(ps.skipped === true ? { skipped: true } : {}),
     pushed: Boolean(ps.pushed),
     error: ps.error || null,
   };
@@ -675,8 +706,31 @@ async function dispatchChatCore(rawInput, deps = null) {
   const prevPrimary = normalized.primarySession && typeof normalized.primarySession === 'object'
     ? normalized.primarySession
     : null;
+  const primaryPromptHash = computePromptHash(promptText);
+  const expectedEmailLower = normEmailLower(primaryPlan.expectedEmail);
+  const prevPrimaryEmailLower = normEmailLower(prevPrimary && prevPrimary.email);
+  const primaryPromptMatches = Boolean(
+    prevPrimary &&
+      typeof prevPrimary.promptHash === 'string' &&
+      prevPrimary.promptHash === primaryPromptHash
+  );
+  const primaryAccountMatches = Boolean(
+    prevPrimary &&
+      (!primaryAccountKey || (prevPrimary.accountKey && prevPrimary.accountKey === primaryAccountKey)) &&
+      (!expectedEmailLower || !prevPrimaryEmailLower || prevPrimaryEmailLower === expectedEmailLower)
+  );
+  const primaryConvMatches = Boolean(
+    prevPrimary &&
+      prevPrimary.conversationId &&
+      (!normalized.conversationId || normalized.conversationId === prevPrimary.conversationId)
+  );
   const skipPrimaryRetry = Boolean(
-    retryPartialOnly && prevPrimary && prevPrimary.pushed === true && prevPrimary.conversationId
+    retryPartialOnly &&
+      prevPrimary &&
+      prevPrimary.pushed === true &&
+      primaryPromptMatches &&
+      primaryAccountMatches &&
+      primaryConvMatches
   );
 
   const requireAccountMatch = Boolean(switchRes.switched && primaryPlan.expectedEmail);
@@ -725,6 +779,8 @@ async function dispatchChatCore(rawInput, deps = null) {
       email: primaryPlan.expectedEmail || null,
       daemonPid: null,
       conversationId: normalized.conversationId || null,
+      promptHash: primaryPromptHash,
+      dispatchedAt: null,
       pushed: false,
       error: safeErr,
     };
@@ -737,22 +793,36 @@ async function dispatchChatCore(rawInput, deps = null) {
       ...(secondarySessions.length ? { secondarySessions } : {}),
     });
 
+    const anySecPushedOnPrimaryFail = secondarySessions.some((s) => s && s.pushed === true);
     if (err && (err.code === 'AG_ACCOUNT_MISMATCH' || err.code === 'AG_ACCOUNT_UNVERIFIED')) {
-      throw err;
+      if (!anySecPushedOnPrimaryFail) {
+        throw err;
+      }
     }
 
+    emitStateEventSafe(eventBusImpl, 'task:progress', {
+      taskId: savedTask.id,
+      status: savedTask.status,
+      runVersion,
+      runStartedAt,
+      primarySession: failedPrimarySession,
+      secondarySessions,
+    });
+
+    const isAcctErr = Boolean(err && (err.code === 'AG_ACCOUNT_MISMATCH' || err.code === 'AG_ACCOUNT_UNVERIFIED'));
     const primarySummary = {
       ok: false,
       pushed: false,
-      mode: 'clipboard',
+      mode: isAcctErr ? 'account-mismatch' : 'clipboard',
       conversationId: normalized.conversationId || null,
       daemonPid: null,
       error: safeErr,
+      ...(isAcctErr ? { errorCode: err.code } : {}),
     };
     return {
       ok: true,
       pushed: false,
-      mode: 'clipboard',
+      mode: isAcctErr && anySecPushedOnPrimaryFail ? 'partial-account-mismatch' : 'clipboard',
       conversationId: normalized.conversationId || null,
       switchedTo: switchRes.switchedTo || null,
       hasSecondaryWindow,
@@ -764,6 +834,7 @@ async function dispatchChatCore(rawInput, deps = null) {
       runStartedAt,
       prompt: promptText,
       error: safeErr,
+      ...(isAcctErr ? { errorCode: err.code } : {}),
       task: savedTask,
     };
   }
@@ -771,15 +842,29 @@ async function dispatchChatCore(rawInput, deps = null) {
   const dispatchRes = primaryOutcome.value;
   const finalConvId = dispatchRes.conversationId || dispatchRes.id || normalized.conversationId || null;
   const targetDaemonPid = Number.isInteger(dispatchRes && dispatchRes.daemonPid) ? dispatchRes.daemonPid : 0;
-  const primarySession = {
-    nickId: primaryPlan.primarySwarmNickId || null,
-    accountKey: primaryAccountKey,
-    email: primaryPlan.expectedEmail || null,
-    daemonPid: targetDaemonPid || null,
-    conversationId: finalConvId,
-    pushed: true,
-    error: null,
-  };
+  const primarySession = skipPrimaryRetry && prevPrimary
+    ? {
+        nickId: prevPrimary.nickId || primaryPlan.primarySwarmNickId || null,
+        accountKey: prevPrimary.accountKey || primaryAccountKey,
+        email: prevPrimary.email || primaryPlan.expectedEmail || null,
+        daemonPid: prevPrimary.daemonPid || targetDaemonPid || null,
+        conversationId: prevPrimary.conversationId || finalConvId,
+        promptHash: prevPrimary.promptHash || primaryPromptHash,
+        dispatchedAt: prevPrimary.dispatchedAt || runStartedAt,
+        pushed: true,
+        error: null,
+      }
+    : {
+        nickId: primaryPlan.primarySwarmNickId || null,
+        accountKey: primaryAccountKey,
+        email: primaryPlan.expectedEmail || null,
+        daemonPid: targetDaemonPid || null,
+        conversationId: finalConvId,
+        promptHash: primaryPromptHash,
+        dispatchedAt: runStartedAt,
+        pushed: true,
+        error: null,
+      };
 
   // Persist `normalized` (original stable nickIds), NEVER `dispatchTask` with dynamic `ag-default` alias!
   const savedTask = persistTaskWithMetadata(storeImpl, {

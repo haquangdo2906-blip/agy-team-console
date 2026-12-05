@@ -696,38 +696,36 @@ function registerIpc(ctx = {}) {
   );
   handleIpc('ag:dispatchChat', (_e, rawInput) =>
     withPoolLock(() => {
-      let cleanInput = rawInput;
-      if (rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)) {
-        if (rawInput.task && typeof rawInput.task === 'object') {
-          const cleanTask = sanitizeTaskDtoFromRenderer(rawInput.task);
-          const existing = cleanTask.id ? store.loadTasks().find((item) => item && item.id === cleanTask.id) : null;
-          cleanInput = {
-            ...rawInput,
-            task: existing
-              ? {
-                  ...cleanTask,
-                  ...(existing.primarySession ? { primarySession: existing.primarySession } : {}),
-                  ...(Array.isArray(existing.secondarySessions) ? { secondarySessions: existing.secondarySessions } : {}),
-                  ...(Number.isInteger(existing.runVersion) ? { runVersion: existing.runVersion } : {}),
-                  ...(typeof existing.runStartedAt === 'string' ? { runStartedAt: existing.runStartedAt } : {}),
-                }
-              : cleanTask,
-          };
-        } else {
-          const cleanTask = sanitizeTaskDtoFromRenderer(rawInput);
-          const existing = cleanTask.id ? store.loadTasks().find((item) => item && item.id === cleanTask.id) : null;
-          cleanInput = existing
-            ? {
-                ...cleanTask,
-                ...(existing.primarySession ? { primarySession: existing.primarySession } : {}),
-                ...(Array.isArray(existing.secondarySessions) ? { secondarySessions: existing.secondarySessions } : {}),
-                ...(Number.isInteger(existing.runVersion) ? { runVersion: existing.runVersion } : {}),
-                ...(typeof existing.runStartedAt === 'string' ? { runStartedAt: existing.runStartedAt } : {}),
-              }
-            : cleanTask;
-        }
+      if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
+        throw new Error('Payload giao việc không hợp lệ.');
       }
-      return multiDispatch.dispatchChatCore(cleanInput, {
+      const isWrapped = rawInput.task && typeof rawInput.task === 'object' && !Array.isArray(rawInput.task);
+      const baseRawTask = isWrapped ? { ...rawInput.task } : { ...rawInput };
+      if (isWrapped) {
+        if (rawInput.chatMode !== undefined) baseRawTask.chatMode = rawInput.chatMode;
+        if (rawInput.conversationId !== undefined) baseRawTask.conversationId = rawInput.conversationId;
+      }
+      const cleanTask = sanitizeTaskDtoFromRenderer(baseRawTask);
+      const existing = cleanTask.id ? store.loadTasks().find((item) => item && item.id === cleanTask.id) : null;
+      const mergedTask = existing
+        ? {
+            ...cleanTask,
+            ...(existing.primarySession ? { primarySession: existing.primarySession } : {}),
+            ...(Array.isArray(existing.secondarySessions) ? { secondarySessions: existing.secondarySessions } : {}),
+            ...(Number.isInteger(existing.runVersion) ? { runVersion: existing.runVersion } : {}),
+            ...(typeof existing.runStartedAt === 'string' ? { runStartedAt: existing.runStartedAt } : {}),
+          }
+        : cleanTask;
+
+      const declaredOptions = {};
+      if (typeof rawInput.autoActivateCockpit === 'boolean') declaredOptions.autoActivateCockpit = rawInput.autoActivateCockpit;
+      if (typeof rawInput.autoLaunchSecondary === 'boolean') declaredOptions.autoLaunchSecondary = rawInput.autoLaunchSecondary;
+      if (typeof rawInput.focusAgApp === 'boolean') declaredOptions.focusAgApp = rawInput.focusAgApp;
+      if (rawInput.retryUnconfirmed === true) declaredOptions.retryUnconfirmed = true;
+      if (rawInput.forceResendAll === true) declaredOptions.forceResendAll = true;
+
+      const normalizedInput = { task: mergedTask, ...declaredOptions };
+      return multiDispatch.dispatchChatCore(normalizedInput, {
         clipboard: {
           writeText: (str) => {
             if (typeof ctx.onClipboardWrite === 'function') ctx.onClipboardWrite(str);

@@ -11,6 +11,55 @@ try {
   defaultEventBus = null;
 }
 
+function makeTrackedStateKey(task) {
+  const id = String((task && task.id) || '');
+  const rv = task && task.runVersion !== undefined && task.runVersion !== null ? String(task.runVersion) : 'null';
+  const upd = task && task.updatedAt !== undefined && task.updatedAt !== null ? String(task.updatedAt) : 'null';
+  return `${id}::v${rv}::u${upd}`;
+}
+
+function purgeOtherTrackedKeysForTask(trackedState, taskId, activeKey) {
+  const prefix = `${String(taskId || '')}::`;
+  for (const key of trackedState.keys()) {
+    if (key.startsWith(prefix) && key !== activeKey) {
+      trackedState.delete(key);
+    }
+  }
+}
+
+function isTaskSnapshotStillCurrent(storeImpl, snapshotTask) {
+  if (!storeImpl || typeof storeImpl.loadTasks !== 'function') return true;
+  const tasks = storeImpl.loadTasks();
+  const latest = Array.isArray(tasks) ? tasks.find((t) => t && t.id === snapshotTask.id) : null;
+  if (!latest || latest.status !== 'running') return false;
+  const snapRunVer = snapshotTask.runVersion ?? null;
+  const latestRunVer = latest.runVersion ?? null;
+  const snapUpdated = snapshotTask.updatedAt ?? null;
+  const latestUpdated = latest.updatedAt ?? null;
+  return snapRunVer === latestRunVer && snapUpdated === latestUpdated;
+}
+
+function parseTimestampMs(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw >= 1e12 ? raw : raw * 1000;
+  if (typeof raw === 'string' && raw.trim()) {
+    const ms = Date.parse(raw.trim());
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  return 0;
+}
+
+function didSessionUpdateAfterDispatch(runMeta, sessionObj, task) {
+  if (!runMeta || typeof runMeta !== 'object') return false;
+  if (runMeta.completedAfterDispatch === true) return true;
+  const updateMs = parseTimestampMs(runMeta.updateTime || runMeta.updatedAt);
+  if (updateMs <= 0) return false;
+  const baselineMs = parseTimestampMs(
+    (sessionObj && (sessionObj.baselineUpdateTime || sessionObj.dispatchedAt)) || (task && task.runStartedAt)
+  );
+  if (baselineMs <= 0) return false;
+  return updateMs > baselineMs;
+}
+
 function isRunningRunState(runState) {
   if (typeof runState !== 'string') return false;
   return /running|in_progress|active|streaming|generating/i.test(runState);
@@ -154,16 +203,22 @@ function createSessionWatcher(deps = {}) {
     if (!conversationId || typeof lsImpl.getRunState !== 'function') return null;
     try {
       const conn = await resolveDaemonConnection({ daemonPid, email, activeList });
+      let res = null;
       if (conn) {
-        const res = await lsImpl.getRunState(conversationId, env, conn);
-        return res && res.runState ? String(res.runState) : null;
-      }
-      // If caller gave explicit daemonPid or email and no verified daemon matched, refuse to guess!
-      if ((Number.isInteger(daemonPid) && daemonPid > 0) || (typeof email === 'string' && email.trim())) {
+        res = await lsImpl.getRunState(conversationId, env, conn);
+      } else if ((Number.isInteger(daemonPid) && daemonPid > 0) || (typeof email === 'string' && email.trim())) {
+        // If caller gave explicit daemonPid or email and no verified daemon matched, refuse to guess!
         return null;
+      } else {
+        res = await lsImpl.getRunState(conversationId, env);
       }
-      const res = await lsImpl.getRunState(conversationId, env);
-      return res && res.runState ? String(res.runState) : null;
+      if (!res || !res.runState) return null;
+      return {
+        runState: String(res.runState),
+        updateTime: res.updateTime || res.updatedAt || null,
+        summary: res.summary || null,
+        completedAfterDispatch: Boolean(res.completedAfterDispatch),
+      };
     } catch {
       return null;
     }
@@ -189,33 +244,51 @@ function createSessionWatcher(deps = {}) {
 
       const updates = [];
       for (const task of runningTasks) {
-        const prev = trackedState.get(task.id) || {
+        const stateKey = makeTrackedStateKey(task);
+        purgeOtherTrackedKeysForTask(trackedState, task.id, stateKey);
+        const prev = trackedState.get(stateKey) || {
           sawRunning: false,
           primaryState: null,
           lastSeq: 0,
           secondaryStates: {},
+          updatedPostDispatchByKey: {},
         };
 
         const primaryMeta = task.primarySession && typeof task.primarySession === 'object' ? task.primarySession : null;
         const primaryConvId = task.conversationId || (primaryMeta && primaryMeta.conversationId) || null;
+        const hasPrimarySlot = Boolean((primaryMeta && !primaryMeta.skipped) || primaryConvId);
         const primaryDispatched = Boolean(primaryConvId && (!primaryMeta || primaryMeta.pushed !== false));
 
         let expectedSessionCount = 0;
+        let unpushedCount = 0;
         let resolvedTerminalCount = 0;
+        let updatedTerminalCount = 0;
         let anyRunningNow = false;
+        const nextUpdatedPostMap = { ...(prev.updatedPostDispatchByKey || {}) };
 
         let nextPrimaryState = prev.primaryState;
-        if (primaryDispatched) {
+        if (hasPrimarySlot && !(primaryMeta && primaryMeta.skipped)) {
           expectedSessionCount += 1;
-          const st = await pollConversationState(primaryConvId, {
-            daemonPid: primaryMeta && Number.isInteger(primaryMeta.daemonPid) ? primaryMeta.daemonPid : null,
-            email: primaryMeta && typeof primaryMeta.email === 'string' ? primaryMeta.email : null,
-            activeList,
-          });
-          if (st) {
-            nextPrimaryState = st;
-            if (isRunningRunState(st)) anyRunningNow = true;
-            else if (isIdleRunState(st)) resolvedTerminalCount += 1;
+          if (!primaryDispatched) {
+            unpushedCount += 1;
+          } else {
+            const stMeta = await pollConversationState(primaryConvId, {
+              daemonPid: primaryMeta && Number.isInteger(primaryMeta.daemonPid) ? primaryMeta.daemonPid : null,
+              email: primaryMeta && typeof primaryMeta.email === 'string' ? primaryMeta.email : null,
+              activeList,
+            });
+            if (stMeta && stMeta.runState) {
+              nextPrimaryState = stMeta.runState;
+              if (isRunningRunState(stMeta.runState)) {
+                anyRunningNow = true;
+              } else if (isIdleRunState(stMeta.runState)) {
+                resolvedTerminalCount += 1;
+                if (didSessionUpdateAfterDispatch(stMeta, primaryMeta, task)) {
+                  nextUpdatedPostMap.__primary = true;
+                }
+                if (nextUpdatedPostMap.__primary) updatedTerminalCount += 1;
+              }
+            }
           }
         }
 
@@ -224,18 +297,30 @@ function createSessionWatcher(deps = {}) {
           : [];
         const nextSecondaryStates = { ...prev.secondaryStates };
         for (const sec of nextSecondarySessions) {
-          if (!sec || !sec.conversationId || sec.pushed === false) continue;
+          if (!sec || sec.skipped === true) continue;
+          const secKey = sec.nickId || sec.accountKey || sec.conversationId || `sec-${expectedSessionCount}`;
           expectedSessionCount += 1;
-          const st = await pollConversationState(sec.conversationId, {
+          if (sec.pushed === false || !sec.conversationId) {
+            unpushedCount += 1;
+            continue;
+          }
+          const stMeta = await pollConversationState(sec.conversationId, {
             daemonPid: Number.isInteger(sec.daemonPid) ? sec.daemonPid : null,
             email: typeof sec.email === 'string' ? sec.email : null,
             activeList,
           });
-          if (st) {
-            sec.runState = st;
-            nextSecondaryStates[sec.nickId || sec.conversationId] = st;
-            if (isRunningRunState(st)) anyRunningNow = true;
-            else if (isIdleRunState(st)) resolvedTerminalCount += 1;
+          if (stMeta && stMeta.runState) {
+            sec.runState = stMeta.runState;
+            nextSecondaryStates[secKey] = stMeta.runState;
+            if (isRunningRunState(stMeta.runState)) {
+              anyRunningNow = true;
+            } else if (isIdleRunState(stMeta.runState)) {
+              resolvedTerminalCount += 1;
+              if (didSessionUpdateAfterDispatch(stMeta, sec, task)) {
+                nextUpdatedPostMap[secKey] = true;
+              }
+              if (nextUpdatedPostMap[secKey]) updatedTerminalCount += 1;
+            }
           }
         }
 
@@ -246,10 +331,19 @@ function createSessionWatcher(deps = {}) {
               })
             : { hasSwarm: false, lastSeq: 0, hasCoordinatorDone: false, activeMembers: 0 };
 
-        const allExpectedTerminal = expectedSessionCount > 0 && resolvedTerminalCount === expectedSessionCount;
+        const allExpectedTerminal =
+          expectedSessionCount > 0 && unpushedCount === 0 && resolvedTerminalCount === expectedSessionCount;
+        const allUpdatedPostDispatch =
+          expectedSessionCount > 0 && unpushedCount === 0 && updatedTerminalCount === expectedSessionCount;
         const sawRunning = prev.sawRunning || anyRunningNow;
         const completed =
-          allExpectedTerminal && (sawRunning || Boolean(swarmProgress.hasCoordinatorDone));
+          allExpectedTerminal && (sawRunning || Boolean(swarmProgress.hasCoordinatorDone) || allUpdatedPostDispatch);
+
+        // Verify task was NOT deleted, edited, or re-dispatched while async RPC calls were in flight (#3/#4)
+        if (!isTaskSnapshotStillCurrent(storeImpl, task)) {
+          trackedState.delete(stateKey);
+          continue;
+        }
 
         const changed =
           nextPrimaryState !== prev.primaryState ||
@@ -257,11 +351,12 @@ function createSessionWatcher(deps = {}) {
           JSON.stringify(nextSecondaryStates) !== JSON.stringify(prev.secondaryStates) ||
           completed;
 
-        trackedState.set(task.id, {
+        trackedState.set(stateKey, {
           sawRunning,
           primaryState: nextPrimaryState,
           lastSeq: swarmProgress.lastSeq || prev.lastSeq,
           secondaryStates: nextSecondaryStates,
+          updatedPostDispatchByKey: nextUpdatedPostMap,
         });
 
         let finalStatus = task.status;
@@ -271,20 +366,21 @@ function createSessionWatcher(deps = {}) {
             secondarySessions: nextSecondarySessions,
           });
           if (!committed) {
-            // Task was modified, re-dispatched, or deleted concurrently during RPC awaits
-            trackedState.delete(task.id);
+            trackedState.delete(stateKey);
             continue;
           }
           finalStatus = 'done';
-          trackedState.delete(task.id);
+          trackedState.delete(stateKey);
         }
 
         if (changed) {
           const eventPayload = {
             taskId: task.id,
             status: finalStatus,
+            runVersion: task.runVersion ?? null,
             runState: nextPrimaryState,
             conversationId: primaryConvId,
+            partial: unpushedCount > 0,
             secondarySessions: nextSecondarySessions,
             swarm: swarmProgress.hasSwarm ? swarmProgress : null,
           };

@@ -694,6 +694,7 @@ async function getRunState(conversationId, env = process.env, connOverride = nul
   return {
     runState: r.state ? r.state.runState : null,
     summary: r.state ? r.state.summary : null,
+    updateTime: (r.state && (r.state.updateTime || r.state.updatedAt)) || r.updateTime || null,
     title: r.annotations ? r.annotations.title : null,
   };
 }

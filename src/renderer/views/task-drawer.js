@@ -1277,6 +1277,7 @@
         } else {
           S.current.status = updatedTask.status;
           S.current.conversationId = updatedTask.conversationId;
+          S.current.primarySession = updatedTask.primarySession || null;
           S.current.secondarySessions = updatedTask.secondarySessions || [];
           renderDualAgNotice();
           setupChat();

@@ -144,23 +144,53 @@ function vaultFilePath(vaultDir, shaKey) {
   return path.join(vaultDir, `${shaKey}.json`);
 }
 
-function isIncomingOlderThanVault(existingSnap, parsedAuth, newLastRefreshMs) {
-  if (!existingSnap || !existingSnap.auth || typeof existingSnap.auth !== 'object') return false;
-  const existingTokens = existingSnap.auth.tokens && typeof existingSnap.auth.tokens === 'object' ? existingSnap.auth.tokens : null;
+function compareAuthFreshness(existingSnap, parsedAuth, incomingMtimeMs = 0) {
+  if (!existingSnap || !existingSnap.auth || typeof existingSnap.auth !== 'object') {
+    return { useVault: false, reason: 'no_vault' };
+  }
+  const existingTokens =
+    existingSnap.auth.tokens && typeof existingSnap.auth.tokens === 'object' ? existingSnap.auth.tokens : null;
   const existingRefresh =
     existingTokens && typeof existingTokens.refresh_token === 'string' ? existingTokens.refresh_token.trim() : '';
-  if (!existingRefresh) return false;
+  if (!existingRefresh) {
+    return { useVault: false, reason: 'no_vault_refresh' };
+  }
 
-  const incomingTokens = parsedAuth && parsedAuth.tokens && typeof parsedAuth.tokens === 'object' ? parsedAuth.tokens : null;
+  const incomingTokens =
+    parsedAuth && parsedAuth.tokens && typeof parsedAuth.tokens === 'object' ? parsedAuth.tokens : null;
   const incomingRefresh =
     incomingTokens && typeof incomingTokens.refresh_token === 'string' ? incomingTokens.refresh_token.trim() : '';
-  if (!incomingRefresh) return true;
+  if (!incomingRefresh) {
+    return { useVault: true, reason: 'missing_incoming_refresh' };
+  }
 
-  const existingExplicitTs = parseRefreshTimestampMs(existingSnap.auth, Number(existingSnap.lastRefreshMs || 0));
+  const vaultExplicitTs = parseRefreshTimestampMs(existingSnap.auth, 0);
   const incomingExplicitTs = parseRefreshTimestampMs(parsedAuth, 0);
-  if (incomingExplicitTs > 0 && existingExplicitTs > incomingExplicitTs) return true;
-  if (incomingExplicitTs === 0 && existingExplicitTs > 0 && parseRefreshTimestampMs(existingSnap.auth, 0) > 0) return true;
-  return existingExplicitTs > newLastRefreshMs;
+  const vaultEffectiveTs = vaultExplicitTs > 0 ? vaultExplicitTs : Number(existingSnap.lastRefreshMs || 0);
+  const incomingEffectiveTs = incomingExplicitTs > 0 ? incomingExplicitTs : Number(incomingMtimeMs || 0);
+
+  if (incomingExplicitTs > 0 && vaultExplicitTs > 0) {
+    if (vaultExplicitTs > incomingExplicitTs) return { useVault: true, reason: 'newer_explicit_ts' };
+    if (incomingExplicitTs > vaultExplicitTs) return { useVault: false, reason: 'incoming_newer_explicit_ts' };
+    return { useVault: vaultEffectiveTs > incomingEffectiveTs, reason: 'tie_mtime' };
+  }
+
+  // When explicit timestamp is missing on one or both, compare effective timestamps (explicit OR file mtime)
+  // and prefer vault on an exact timestamp tie when vault carries an explicit timestamp and incoming does not.
+  if (vaultEffectiveTs > incomingEffectiveTs) {
+    return { useVault: true, reason: 'newer_effective_ts' };
+  }
+  if (incomingEffectiveTs > vaultEffectiveTs) {
+    return { useVault: false, reason: 'incoming_newer_mtime' };
+  }
+  if (vaultExplicitTs > 0 && incomingExplicitTs === 0) {
+    return { useVault: true, reason: 'vault_has_explicit_ts' };
+  }
+  return { useVault: false, reason: 'same_or_incoming_fresher' };
+}
+
+function isIncomingOlderThanVault(existingSnap, parsedAuth, newLastRefreshMs) {
+  return compareAuthFreshness(existingSnap, parsedAuth, newLastRefreshMs).useVault;
 }
 
 function saveCodexVaultSnapshotSync(parsedAuth, options = {}) {
@@ -265,30 +295,22 @@ function applyRotatedRefreshTokenGuard(parsed, srcMtimeMs, options = {}) {
   if (!vaultSnap || !vaultSnap.auth || typeof vaultSnap.auth !== 'object') {
     return parsed;
   }
+  const { useVault } = compareAuthFreshness(vaultSnap, parsed, srcMtimeMs);
+  if (!useVault) return parsed;
+
   const incomingTokens = parsed.tokens && typeof parsed.tokens === 'object' ? parsed.tokens : null;
   const vaultTokens = vaultSnap.auth.tokens && typeof vaultSnap.auth.tokens === 'object' ? vaultSnap.auth.tokens : null;
   if (!vaultTokens || typeof vaultTokens.refresh_token !== 'string' || !vaultTokens.refresh_token.trim()) {
     return parsed;
   }
-  const incomingRefresh = incomingTokens && typeof incomingTokens.refresh_token === 'string'
-    ? incomingTokens.refresh_token.trim()
-    : '';
-  const incomingRefreshTs = parseRefreshTimestampMs(parsed, 0);
-  const vaultRefreshTs = Number(vaultSnap.lastRefreshMs || 0);
-  // Protect against stale overwrite if incoming lacks refresh_token or has an older explicit last_refresh
-  const shouldUseVaultTokens =
-    !incomingRefresh ||
-    (incomingRefreshTs > 0 && vaultRefreshTs > incomingRefreshTs && vaultTokens.refresh_token !== incomingRefresh);
-  if (!shouldUseVaultTokens) return parsed;
   return {
     ...parsed,
     ...(vaultSnap.auth.last_refresh ? { last_refresh: vaultSnap.auth.last_refresh } : {}),
     tokens: {
       ...(incomingTokens || {}),
       refresh_token: vaultTokens.refresh_token,
-      ...(vaultTokens.access_token && incomingRefreshTs > 0 && vaultRefreshTs > incomingRefreshTs
-        ? { access_token: vaultTokens.access_token }
-        : {}),
+      ...(vaultTokens.access_token ? { access_token: vaultTokens.access_token } : {}),
+      ...(vaultTokens.id_token ? { id_token: vaultTokens.id_token } : {}),
     },
   };
 }

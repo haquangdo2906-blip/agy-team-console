@@ -1045,7 +1045,466 @@ test(
       } catch {
         // already closed
       }
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 60 });
+    }
+  }
+);
+
+test(
+  '7. v1.0.0 Codex Round-2 fixes: retry invalidation, partial AG_ACCOUNT_MISMATCH, watcher guards, codex freshness, and IPC DTO normalization',
+  async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'v100-r2-codex-'));
+    try {
+      const projDir = path.join(tmpRoot, 'proj');
+      const daemonDir = path.join(tmpRoot, 'daemon');
+      const brainRoot = path.join(tmpRoot, 'brain');
+      fs.mkdirSync(projDir, { recursive: true });
+      fs.mkdirSync(daemonDir, { recursive: true });
+      fs.mkdirSync(brainRoot, { recursive: true });
+
+      // (A) Retry skip invalidation + partial AG_ACCOUNT_MISMATCH (#1 & #5)
+      let alphaDispatchCount = 0;
+      let betaDispatchCount = 0;
+      const srvBeta = startLoopbackDaemonMock({
+        email: 'beta@example.com',
+        onCreateConversation: () => {
+          betaDispatchCount += 1;
+        },
+      });
+      const srvAlpha = startLoopbackDaemonMock({
+        email: 'alpha@example.com',
+        onCreateConversation: () => {
+          alphaDispatchCount += 1;
+        },
+      });
+      const srvGamma = startLoopbackDaemonMock({
+        email: 'gamma@example.com',
+      });
+      const portAlpha = await srvAlpha.listen();
+      const portBeta = await srvBeta.listen();
+      const portGamma = await srvGamma.listen();
+      try {
+
+      const writeDaemonFile = (name, port) => {
+        fs.writeFileSync(
+          path.join(daemonDir, name),
+          JSON.stringify({ pid: process.pid, httpPort: port, csrfToken: `csrf-${port}` }),
+          'utf8'
+        );
+      };
+      writeDaemonFile('hub_beta.json', portBeta);
+      writeDaemonFile('hub_alpha.json', portAlpha);
+
+      const baseCatalog = [
+        {
+          id: 'ag-default',
+          accountKey: 'ck:ag:acc-alpha',
+          label: 'Alpha',
+          email: 'alpha@example.com',
+          provider: 'antigravity',
+          authMode: 'ag-default',
+          cockpitAccountId: 'acc-alpha',
+          isCurrent: true,
+          loggedIn: true,
+          canPin: true,
+          cockpitReady: true,
+          readyState: 'ready',
+          availableModels: [{ id: 'gemini-4-hydrogen-high' }],
+        },
+        {
+          id: 'ag-ck-beta',
+          accountKey: 'ck:ag:acc-beta',
+          label: 'Beta',
+          email: 'beta@example.com',
+          provider: 'antigravity',
+          authMode: 'ag-profile',
+          profileDir: path.join(tmpRoot, 'prof-beta'),
+          cockpitAccountId: 'acc-beta',
+          isCurrent: false,
+          loggedIn: true,
+          canPin: true,
+          canSwitchAndPin: true,
+          cockpitReady: true,
+          canAutoSeedWindow: true,
+          readyState: 'ready',
+          availableModels: [{ id: 'claude-opus-5-5-high' }],
+        },
+        {
+          id: 'ag-ck-gamma',
+          accountKey: 'ck:ag:acc-gamma',
+          label: 'Gamma',
+          email: 'gamma@example.com',
+          provider: 'antigravity',
+          authMode: 'ag-profile',
+          profileDir: path.join(tmpRoot, 'prof-gamma'),
+          cockpitAccountId: 'acc-gamma',
+          isCurrent: false,
+          loggedIn: false,
+          canPin: false,
+          canSwitchAndPin: true,
+          cockpitReady: true,
+          canAutoSeedWindow: true,
+          readyState: 'ready',
+          availableModels: [{ id: 'gemini-4-hydrogen-high' }],
+        },
+      ];
+
+      let savedDual = null;
+      const makeCommonDeps = (catOverride = baseCatalog, agOverride = null) => ({
+        selftest: true,
+        daemonDir,
+        env: {},
+        secondaryWaitTimeoutMs: 500,
+        secondaryWaitPollMs: 30,
+        status: {
+          resolveNickCatalog: async () => catOverride,
+          redactSecrets: (s) => String(s || ''),
+          getCodexStatus: async () => ({ loggedIn: false }),
+        },
+        store: {
+          ...store,
+          loadNicks: () => [],
+          loadModels: () => ({ models: [{ id: 'gemini-4-hydrogen-high' }, { id: 'claude-opus-5-5-high' }] }),
+          availableModels: (ms) => ms,
+          upsertTask: (t) => {
+            savedDual = t;
+            return t;
+          },
+          loadTasks: () => (savedDual ? [savedDual] : []),
+          saveTasks: (arr) => {
+            savedDual = arr[0] || savedDual;
+            return arr;
+          },
+        },
+        cockpit: { switchCockpitAccount: async () => ({ ok: true }) },
+        lsDaemonRegistry,
+        ag: agOverride || lsDaemonRegistry,
+      });
+
+      // Primary succeeds, secondary fails first (no daemonDir match for non-existent email or throwing ag on secondary)
+      const failBetaRes = await multiDispatch.dispatchChatCore(
+        {
+          id: 'task-r2-retry-check',
+          title: 'R2 Retry Guard',
+          project: projDir,
+          goal: 'Initial goal v1',
+          chatMode: 'new',
+          agents: [
+            { name: 'a1', nickId: 'ag-default', model: 'gemini-4-hydrogen-high', mission: 'Primary v1' },
+            { name: 'b1', nickId: 'ag-ck-beta', model: 'claude-opus-5-5-high', mission: 'Secondary v1' },
+          ],
+        },
+        {
+          ...makeCommonDeps(),
+          lsDaemonRegistry: {
+            ...lsDaemonRegistry,
+            findDaemonByEmail: async () => null,
+            waitForDaemonByEmail: async () => null,
+          },
+          cockpitWsClient: null,
+          surfaceLauncher: { openIsolatedAntigravity: () => {} },
+        }
+      );
+      assert.strictEqual(failBetaRes.primary.pushed, true);
+      assert.strictEqual(failBetaRes.secondary[0].pushed, false);
+      assert.strictEqual(alphaDispatchCount, 1);
+
+      // Now edit goal (promptHash changes!) and retry: MUST NOT skip primary (sends updated prompt via SendUserCascadeMessage)!
+      const editedRetry = await multiDispatch.dispatchChatCore(
+        {
+          ...savedDual,
+          goal: 'Edited goal v2',
+        },
+        makeCommonDeps()
+      );
+      assert.strictEqual(editedRetry.primary.pushed, true);
+      assert.strictEqual(editedRetry.secondary[0].pushed, true);
+      const alphaCascadeCount = srvAlpha.requests.filter((r) => r.url.endsWith('/SendUserCascadeMessage')).length;
+      assert.strictEqual(alphaCascadeCount, 1, 'Primary MUST re-dispatch edited prompt when promptHash changes after partial failure');
+      assert.strictEqual(betaDispatchCount, 1);
+
+      // Account swap invalidation after partial failure: changing primary account to gamma MUST dispatch to gamma, not skip old alpha!
+      writeDaemonFile('hub_gamma.json', portGamma);
+      let gammaCreated = 0;
+      srvGamma.server.on('request', (req) => {
+        if (req.url === '/product.v1.ConversationService/CreateConversation') gammaCreated += 1;
+      });
+      const partialAlphaSaved = {
+        ...savedDual,
+        chatMode: 'new',
+        conversationId: null,
+        primarySession: {
+          nickId: 'ag-default',
+          accountKey: 'ck:ag:acc-alpha',
+          email: 'alpha@example.com',
+          daemonPid: process.pid,
+          conversationId: 'conv-alpha-1',
+          promptHash: editedRetry.primarySession.promptHash,
+          pushed: true,
+        },
+        secondarySessions: [{ nickId: 'ag-ck-beta', accountKey: 'ck:ag:acc-beta', email: 'beta@example.com', pushed: false }],
+      };
+      let activePrimaryId = 'acc-alpha';
+      const buildDynCatalog = () =>
+        baseCatalog.map((n) => {
+          const isAct = n.cockpitAccountId === activePrimaryId;
+          return {
+            ...n,
+            isCurrent: isAct,
+            loggedIn: isAct ? true : n.loggedIn,
+            canPin: isAct ? true : n.canPin,
+          };
+        });
+      const swappedRes = await multiDispatch.dispatchChatCore(
+        {
+          ...partialAlphaSaved,
+          agents: [
+            { name: 'a1', nickId: 'ag-ck-gamma', model: 'gemini-4-hydrogen-high', mission: 'Primary v1' },
+            { name: 'b1', nickId: 'ag-ck-beta', model: 'claude-opus-5-5-high', mission: 'Secondary v1' },
+          ],
+        },
+        {
+          ...makeCommonDeps(baseCatalog, lsDaemonRegistry),
+          retryDelayMs: 0,
+          status: {
+            resolveNickCatalog: async () => buildDynCatalog(),
+            redactSecrets: (s) => String(s || ''),
+            getCodexStatus: async () => ({ loggedIn: false }),
+          },
+          resolveNickCatalog: async () => buildDynCatalog(),
+          cockpit: {
+            switchCockpitAccount: async (id) => {
+              activePrimaryId = id;
+              return { ok: true };
+            },
+          },
+        }
+      );
+      assert.strictEqual(swappedRes.primary.pushed, true);
+      assert.ok(gammaCreated >= 1, 'Changing target account after partial failure MUST dispatch to the new account daemon');
+      assert.strictEqual(swappedRes.primarySession.email, 'gamma@example.com');
+
+      // Partial AG_ACCOUNT_MISMATCH (#5): Secondary pushed successfully while primary throws AG_ACCOUNT_MISMATCH -> returns structured result with secondarySessions
+      const mismatchPartial = await multiDispatch.dispatchChatCore(
+        {
+          id: 'task-r2-mismatch',
+          title: 'Mismatch With Sec Success',
+          project: projDir,
+          goal: 'Check partial mismatch',
+          chatMode: 'new',
+          agents: [
+            { name: 'a1', nickId: 'ag-default', model: 'gemini-4-hydrogen-high', mission: 'Primary work' },
+            { name: 'b1', nickId: 'ag-ck-beta', model: 'claude-opus-5-5-high', mission: 'Secondary work' },
+          ],
+        },
+        makeCommonDeps(baseCatalog, {
+          ...lsDaemonRegistry,
+          dispatchPromptToChat: async () => {
+            const err = new Error('Endpoint chạy tài khoản sai');
+            err.code = 'AG_ACCOUNT_MISMATCH';
+            throw err;
+          },
+        })
+      );
+      assert.strictEqual(mismatchPartial.ok, true);
+      assert.strictEqual(mismatchPartial.mode, 'partial-account-mismatch');
+      assert.strictEqual(mismatchPartial.errorCode, 'AG_ACCOUNT_MISMATCH');
+      assert.strictEqual(mismatchPartial.primary.pushed, false);
+      assert.strictEqual(mismatchPartial.secondary[0].pushed, true);
+      assert.strictEqual(savedDual.secondarySessions[0].pushed, true);
+
+      // Switch to srvGamma for short-run / watcher tests cleanly
+      await srvAlpha.close();
+      await srvBeta.close();
+
+      // (B) SessionWatcher (#2, #3, #6)
+      // #2: Partial unpushed secondary session MUST prevent done even when primary reaches IDLE
+      let wTask = {
+        id: 'task-w-partial',
+        title: 'Watcher Partial Check',
+        status: 'running',
+        conversationId: 'conv-w-1',
+        runVersion: 1,
+        runStartedAt: '2026-12-05T10:00:00.000Z',
+        updatedAt: '2026-12-05T10:00:00.000Z',
+        primarySession: { nickId: 'ag-default', email: 'alpha@example.com', daemonPid: process.pid, conversationId: 'conv-w-1', pushed: true },
+        secondarySessions: [{ nickId: 'ag-ck-beta', email: 'beta@example.com', conversationId: null, pushed: false, error: 'offline' }],
+      };
+      let wState = 'RUN_STATE_RUNNING';
+      const wEvents = [];
+      const wPartial = sessionWatcher.createSessionWatcher({
+        daemonDir,
+        brainRoot,
+        env: {},
+        swarm: { DEFAULT_BRAIN_ROOT: brainRoot, inspectSwarmProgress: () => ({ hasSwarm: false, lastSeq: 0, hasCoordinatorDone: false }) },
+        lsDaemonRegistry: {
+          listActiveDaemonsWithIdentity: async () => [{ daemonPid: process.pid, ok: true, email: 'alpha@example.com', conn: { address: `127.0.0.1:${portGamma}`, csrfToken: 'c' } }],
+          getRunState: async () => ({ runState: wState }),
+        },
+        store: {
+          loadTasks: () => (wTask ? [wTask] : []),
+          upsertTask: (p) => {
+            wTask = { ...wTask, ...p };
+            return wTask;
+          },
+        },
+        onEvent: (ev) => wEvents.push(ev),
+      });
+      await wPartial.pollOnce();
+      wState = 'RUN_STATE_IDLE';
+      const updPartial = await wPartial.pollOnce();
+      assert.strictEqual(wTask.status, 'running', 'Unpushed secondary window must keep task running');
+      assert.strictEqual(updPartial[0].partial, true);
+
+      // #3: runVersion bump resets sawRunning + deleting task mid-poll blocks event emission
+      wTask = {
+        id: 'task-w-iso',
+        title: 'Run Isolation & Delete Check',
+        status: 'running',
+        conversationId: 'conv-w-iso',
+        runVersion: 1,
+        runStartedAt: '2026-12-05T10:00:00.000Z',
+        updatedAt: '2026-12-05T10:00:00.000Z',
+        primarySession: { conversationId: 'conv-w-iso', pushed: true },
+        secondarySessions: [],
+      };
+      wState = 'RUN_STATE_RUNNING';
+      await wPartial.pollOnce(); // records sawRunning=true for runVersion=1
+      // Simulate re-dispatch bump to runVersion=2 before first IDLE poll
+      wTask = { ...wTask, runVersion: 2, updatedAt: '2026-12-05T10:01:00.000Z' };
+      wState = 'RUN_STATE_IDLE';
+      await wPartial.pollOnce();
+      assert.strictEqual(wTask.status, 'running', 'sawRunning from runVersion 1 must NOT carry over to runVersion 2');
+
+      // Deleting task during getRunState await must NOT emit task:progress
+      const eventsBeforeDelete = wEvents.length;
+      const wDeleteWatcher = sessionWatcher.createSessionWatcher({
+        brainRoot,
+        env: {},
+        swarm: { DEFAULT_BRAIN_ROOT: brainRoot, inspectSwarmProgress: () => ({ hasSwarm: false, lastSeq: 0, hasCoordinatorDone: false }) },
+        lsDaemonRegistry: {
+          listActiveDaemonsWithIdentity: async () => [],
+          getRunState: async () => {
+            wTask = null; // deleted while RPC was in flight!
+            return { runState: 'RUN_STATE_RUNNING' };
+          },
+        },
+        store: {
+          loadTasks: () => (wTask ? [wTask] : []),
+          upsertTask: () => {
+            throw new Error('deleted task must not upsert');
+          },
+        },
+        onEvent: (ev) => wEvents.push(ev),
+      });
+      await wDeleteWatcher.pollOnce();
+      assert.strictEqual(wEvents.length, eventsBeforeDelete, 'Deleted task mid-poll must not emit task:progress');
+
+      // #6: Short run finished before first poll / post-restart (IDLE with updateTime > dispatchedAt)
+      let shortTask = {
+        id: 'task-w-short',
+        title: 'Short Run',
+        status: 'running',
+        conversationId: 'conv-w-short',
+        runVersion: 1,
+        runStartedAt: '2026-12-05T10:00:00.000Z',
+        updatedAt: '2026-12-05T10:00:00.000Z',
+        primarySession: { conversationId: 'conv-w-short', dispatchedAt: '2026-12-05T10:00:00.000Z', pushed: true },
+        secondarySessions: [],
+      };
+      const wShort = sessionWatcher.createSessionWatcher({
+        brainRoot,
+        env: {},
+        swarm: { DEFAULT_BRAIN_ROOT: brainRoot, inspectSwarmProgress: () => ({ hasSwarm: false, lastSeq: 0, hasCoordinatorDone: false }) },
+        lsDaemonRegistry: {
+          listActiveDaemonsWithIdentity: async () => [],
+          getRunState: async () => ({ runState: 'RUN_STATE_IDLE', updateTime: '2026-12-05T10:00:02.500Z' }),
+        },
+        store: {
+          loadTasks: () => [shortTask],
+          upsertTask: (p) => {
+            shortTask = { ...shortTask, ...p };
+            return shortTask;
+          },
+        },
+      });
+      const updShort = await wShort.pollOnce();
+      assert.strictEqual(updShort.length, 1);
+      assert.strictEqual(shortTask.status, 'done', 'Short run / post-restart IDLE with newer updateTime completes cleanly');
+
+      // (C) Codex manager (#4): incoming older profile WITHOUT `last_refresh` uses newer vault snapshot in BOTH vault and target auth.json
+      const vaultDir = path.join(tmpRoot, 'codex-vault-r2');
+      const targetHome = path.join(tmpRoot, 'codex-target-r2');
+      const oldNoTsProf = path.join(tmpRoot, 'codex-old-no-ts');
+      fs.mkdirSync(targetHome, { recursive: true });
+      fs.mkdirSync(oldNoTsProf, { recursive: true });
+      const jwtA = `hdr.${Buffer.from(JSON.stringify({ email: 'same@example.com' })).toString('base64url')}.sig`;
+      await codexManager.saveCodexVaultSnapshot(
+        {
+          last_refresh: '2026-12-05T12:00:00.000Z',
+          tokens: { id_token: jwtA, refresh_token: 'RT_NEWEST_FROM_VAULT', access_token: 'AT_NEWEST' },
+        },
+        { vaultDir }
+      );
+      fs.writeFileSync(
+        path.join(oldNoTsProf, 'auth.json'),
+        JSON.stringify({
+          tokens: { id_token: jwtA, refresh_token: 'RT_OLD_NO_TS', access_token: 'AT_OLD' },
+        }),
+        'utf8'
+      );
+      const oldTime = new Date('2026-12-05T09:00:00.000Z');
+      fs.utimesSync(path.join(oldNoTsProf, 'auth.json'), oldTime, oldTime);
+
+      await codexManager.switchCodexAuthAsync(oldNoTsProf, targetHome, { vaultDir });
+      const writtenAuth = JSON.parse(fs.readFileSync(path.join(targetHome, 'auth.json'), 'utf8'));
+      const savedSnap = codexManager.readCodexVaultSnapshot('same@example.com', { vaultDir });
+      assert.strictEqual(writtenAuth.tokens.refresh_token, 'RT_NEWEST_FROM_VAULT');
+      assert.strictEqual(savedSnap.auth.tokens.refresh_token, 'RT_NEWEST_FROM_VAULT');
+
+      // (D) IPC ag:dispatchChat (#7): wrapped `{ task, conversationId }` and flat `{ ...task, conversationId }` apply identical bounds/validation
+      if (registerIpcMod && typeof registerIpcMod.registerIpcHandlers === 'function') {
+        const handlers = new Map();
+        const fakeWin = { isDestroyed: () => false, webContents: { id: 99, send: () => {} } };
+        registerIpcMod.registerIpcHandlers({
+          ipcMain: {
+            handle: (ch, fn) => handlers.set(ch, fn),
+          },
+          dialog: { showOpenDialog: async () => ({ canceled: true }) },
+          clipboard: { writeText: () => {} },
+          mainWin: fakeWin,
+          sessionWatcher: null,
+          cockpitWsClient: null,
+        });
+        const dispatchHandler = handlers.get('ag:dispatchChat');
+        assert.ok(dispatchHandler);
+        const ev = { sender: fakeWin.webContents };
+        await assert.rejects(
+          () =>
+            dispatchHandler(ev, {
+              task: { title: 'Wrapped Bad Conv', project: projDir, agents: [] },
+              conversationId: 'bad/../conv-id!',
+              extraUnallowedField: 'boom',
+            }),
+          /Conversation ID không hợp lệ/
+        );
+        await assert.rejects(
+          () =>
+            dispatchHandler(ev, {
+              title: 'Flat Bad Conv',
+              project: projDir,
+              agents: [],
+              conversationId: 'bad/../conv-id!',
+            }),
+          /Conversation ID không hợp lệ/
+        );
+      }
+
+      } finally {
+        await Promise.allSettled([srvAlpha.close(), srvBeta.close(), srvGamma.close()]);
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 60 });
     }
   }
 );
