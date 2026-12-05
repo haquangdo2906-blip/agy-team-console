@@ -265,7 +265,7 @@ function resolveAgyCliExe() {
   const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
   const candidates = [
     path.join(localAppData, 'agy', 'bin', 'agy.exe'),
-    path.join(localAppData, 'Programs', 'Antigravity', 'bin', 'agy.exe'),
+    path.join(localAppData, 'Programs', 'antigravity', 'bin', 'agy.exe'),
     path.join(localAppData, 'Programs', 'Antigravity IDE', 'bin', 'agy.exe'),
   ];
   for (const c of candidates) {
@@ -287,23 +287,52 @@ function resolveAgyCliExe() {
   return null;
 }
 
+function buildCleanAgyPrintEnv(conn) {
+  const childEnv = { ...process.env };
+  for (const key of Object.keys(childEnv)) {
+    const upper = key.toUpperCase();
+    if (
+      upper === 'ELECTRON_RUN_AS_NODE' ||
+      upper === 'ELECTRON_NO_ATTACH_CONSOLE' ||
+      upper === 'ELECTRON_NO_ASAR' ||
+      upper === 'NODE_OPTIONS' ||
+      upper === 'CHROME_CRASHPAD_PIPE_NAME' ||
+      upper === 'ANTIGRAVITY_CONVERSATION_ID' ||
+      upper.startsWith('VSCODE_IPC_HOOK')
+    ) {
+      delete childEnv[key];
+    } else if (
+      (upper === 'CLOUD_CODE_URL' || upper === 'GOOGLE_GEMINI_BASE_URL' || upper === 'AICODE_ENDPOINT_URL') &&
+      typeof childEnv[key] === 'string' &&
+      childEnv[key].includes('127.0.0.1:24180')
+    ) {
+      delete childEnv[key];
+    } else if (upper === 'GEMINI_API_KEY' && childEnv[key] === 'agy-byom-local') {
+      delete childEnv[key];
+    }
+  }
+  if (conn && isLoopbackLsAddress(conn.address) && conn.csrfToken) {
+    childEnv.ANTIGRAVITY_LS_ADDRESS = conn.address;
+    childEnv.ANTIGRAVITY_CSRF_TOKEN = conn.csrfToken;
+  }
+  return childEnv;
+}
+
 function spawnAgyConversationPrint(conversationId, promptText, conn) {
   const agyExe = resolveAgyCliExe();
   if (!agyExe) {
     throw new Error('Không tìm thấy agy.exe để đẩy tin nhắn vào phiên chat hiện có.');
   }
   const safePrompt = promptText.startsWith('-') ? ` ${promptText}` : promptText;
-  const childEnv = { ...process.env };
-  if (conn && isLoopbackLsAddress(conn.address) && conn.csrfToken) {
-    childEnv.ANTIGRAVITY_LS_ADDRESS = conn.address;
-    childEnv.ANTIGRAVITY_CSRF_TOKEN = conn.csrfToken;
-  }
+  const childEnv = buildCleanAgyPrintEnv(conn);
+  const safeCwd = fs.existsSync(os.homedir()) ? os.homedir() : undefined;
   // If prompt fits comfortably inside Win32 CreateProcessW arg limit, pass directly; otherwise stream via stdin.
   if (safePrompt.length <= 20000) {
     const child = spawn(agyExe, ['--conversation', conversationId, '--print', safePrompt], {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
+      cwd: safeCwd,
       env: childEnv,
     });
     child.on('error', () => {});
@@ -314,6 +343,7 @@ function spawnAgyConversationPrint(conversationId, promptText, conn) {
     detached: true,
     stdio: ['pipe', 'ignore', 'ignore'],
     windowsHide: true,
+    cwd: safeCwd,
     env: childEnv,
   });
   child.on('error', () => {});
@@ -380,6 +410,7 @@ module.exports = {
   isLoopbackLsAddress,
   discoverLiveDaemon,
   invalidateDaemonCache,
+  resolveAgyCliExe,
   getLsInfo,
   callLs,
   callCascadeRpc,

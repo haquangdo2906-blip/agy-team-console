@@ -1043,6 +1043,11 @@ function registerIpc() {
       if (!v.ok) throw new Error(v.errors.join(' '));
 
       const promptText = prompt.buildTaskPrompt(normalized, store.FILES.models, nicks);
+      const secondaryPrompt =
+        typeof prompt.buildSecondaryAgPrompt === 'function'
+          ? prompt.buildSecondaryAgPrompt(normalized, store.FILES.models, nicks)
+          : null;
+      const hasSecondaryWindow = Boolean(secondaryPrompt);
       lastClipboardWrite = String(promptText || '');
       if (lastClipboardWrite.length > 0) {
         clipboard.writeText(lastClipboardWrite);
@@ -1073,12 +1078,17 @@ function registerIpc() {
           conversationId: finalConvId,
           chatMode: finalConvId ? 'existing' : normalized.chatMode,
         });
+        const shouldFocusAg = !SELFTEST && !(rawInput && typeof rawInput === 'object' && rawInput.focusAgApp === false);
+        if (shouldFocusAg && typeof accounts.bringAgToFront === 'function') {
+          accounts.bringAgToFront();
+        }
         return {
           ok: true,
           pushed: true,
           mode: dispatchRes.mode || (normalized.chatMode === 'existing' ? 'existing' : 'created'),
           conversationId: finalConvId,
           switchedTo: switchRes.switchedTo || null,
+          hasSecondaryWindow,
           prompt: promptText,
           task: savedTask,
         };
@@ -1095,6 +1105,7 @@ function registerIpc() {
           mode: 'clipboard',
           conversationId: normalized.conversationId || null,
           switchedTo: switchRes.switchedTo || null,
+          hasSecondaryWindow,
           prompt: promptText,
           error: safeErr,
           task: savedTask,
@@ -1190,7 +1201,14 @@ function registerIpc() {
 
   handleIpc('acct:loginChatGPT', () => accounts.loginChatGPT());
   handleIpc('acct:loginCodex', () => accounts.loginCodex());
-  handleIpc('acct:openAntigravity', () => (typeof accounts.openAgentApp === 'function' ? accounts.openAgentApp() : accounts.openAntigravity()));
+  handleIpc('acct:openAgIde', (_e, projectDir) =>
+    accounts.openAgIde(projectDir && typeof projectDir === 'object' ? projectDir : { projectDir })
+  );
+  handleIpc('acct:openAgAgent', (_e, opts) => accounts.openAgentApp(opts && typeof opts === 'object' ? opts : {}));
+  handleIpc('acct:openAgCli', (_e, projectDir) =>
+    accounts.openAgCli(projectDir && typeof projectDir === 'object' ? projectDir : { projectDir })
+  );
+  handleIpc('acct:openAntigravity', () => accounts.openAgentApp());
   handleIpc('acct:openCockpit', () => accounts.openCockpitTools());
   handleIpc('acct:verifyWeb', (_e, idOrObj) =>
     withPoolLock(async () => {
