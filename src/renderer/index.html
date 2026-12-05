@@ -18,7 +18,7 @@
       <span class="brand-text">
         <strong class="brand-name">AGY</strong>
         <span id="brand-sub">Team Console</span>
-        <span class="ver-chip">v0.8</span>
+        <span class="ver-chip">v1.0</span>
       </span>
     </div>
 
@@ -158,7 +158,7 @@
           <div class="acct-head acct-section-head">
             <div>
               <h1 id="acct-main-title">Quản lý tài khoản · Chuẩn Cockpit Tools</h1>
-              <p id="acct-main-sub" class="muted">Theo dõi trực tiếp email xác thực, gói ULTRA / PRO / PLUS / FREE và lưới hạn mức 5h · tuần. Kích hoạt trực tiếp qua Cockpit Tools hoặc mở cửa sổ chạy song song.</p>
+              <p id="acct-main-sub" class="muted">Theo dõi trực tiếp email xác thực, gói ULTRA / PRO / PLUS / FREE và lưới hạn mức 5h · tuần. Tự động đồng bộ Cockpit Tools hoặc mở cửa sổ chạy song song.</p>
             </div>
             <div class="row wrap-row">
               <span id="models-time" class="muted small"></span>
@@ -383,6 +383,16 @@
   </div>
 
   <div id="toast" class="toast" hidden></div>
-  <script src="app.js"></script>
+
+  <script defer src="i18n/messages.js"></script>
+  <script defer src="state/store.js"></script>
+  <script defer src="components/topbar.js"></script>
+  <script defer src="components/agent-tile.js"></script>
+  <script defer src="components/account-card.js"></script>
+  <script defer src="views/board-view.js"></script>
+  <script defer src="views/task-drawer.js"></script>
+  <script defer src="views/accounts-view.js"></script>
+  <script defer src="views/office-view.js"></script>
+  <script defer src="app.js"></script>
 </body>
 </html>
