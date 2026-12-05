@@ -102,6 +102,7 @@ test('availableNickModels & readyQuotaPct support UI ready-threshold range slide
       cockpitReady: true,
       canActivate: true,
       canSwitchAndPin: true,
+      canAutoSeedWindow: true,
       readyQuotaPct: 60,
       loggedIn: true,
       canPin: true,
@@ -122,6 +123,7 @@ test('availableNickModels & readyQuotaPct support UI ready-threshold range slide
       cockpitReady: true,
       canActivate: true,
       canSwitchAndPin: true,
+      canAutoSeedWindow: true,
       readyQuotaPct: 93,
       loggedIn: false,
       canPin: false,
@@ -172,19 +174,56 @@ test('availableNickModels & readyQuotaPct support UI ready-threshold range slide
   assert.doesNotMatch(singlePrompt, /"launchMechanism":\s*"ag_isolated_instance"/);
   assert.strictEqual(prompt.buildSecondaryAgPrompt(singleCkTask, 'models.json', syntheticCatalog), null);
 
-  // Case (b): Pairing 2 DIFFERENT Google accounts (`ag-default` + `ag-ck-high`) in the same task ->
-  // unlogged secondary profile is rejected by validateTask; once signed into its isolated profile it validates & runs as `ag_isolated_instance`!
+  // Case (b): Pairing 2 DIFFERENT Google accounts (`ag-default` + `ag-ck-high` with `canAutoSeedWindow: true`) in the same task ->
+  // Option 1 validates immediately even before isolated profile is signed in, while an unlogged local profile without Cockpit is still rejected!
   const task = store.normalizeTask({
-    title: 'Clean v0.8 Dual Google Prompt',
+    title: 'Clean v1.0 Dual Google Prompt',
     project: projDir,
     agents: [
       { name: 'backend', nickId: 'ag-default', model: 'gemini-4-carbon-high', mission: 'Build API' },
       { name: 'worker2', nickId: 'ag-ck-high', model: 'gemini-4-neon-high', mission: 'Verify UI' },
     ],
   });
-  const vUnlogged = store.validateTask(task, null, syntheticCatalog);
-  assert.strictEqual(vUnlogged.ok, false);
-  assert.ok(vUnlogged.errors.some((e) => /cửa sổ phụ/.test(e)));
+  const vAutoSeed = store.validateTask(task, null, syntheticCatalog);
+  assert.strictEqual(vAutoSeed.ok, true, vAutoSeed.errors.join('; '));
+  assert.strictEqual(vAutoSeed.distinctAgCount, 2);
+  assert.strictEqual(vAutoSeed.hasSecondaryAgWindow, true);
+
+  const localUnloggedOnlyCatalog = [
+    ...syntheticCatalog,
+    {
+      id: 'ag-local-unlogged-2',
+      label: 'Local Unlogged #2',
+      email: 'local2@example.com',
+      provider: 'antigravity',
+      authMode: 'ag-profile',
+      profileDir: store.nickProfileDir('ag-local-unlogged-2'),
+      cockpitAccountId: null,
+      cockpitReady: false,
+      canAutoSeedWindow: false,
+      canSwitchAndPin: false,
+      readyState: 'ready',
+      isReady: false,
+      loggedIn: false,
+      canPin: false,
+      models: [{ id: 'gemini-4-neon-high' }],
+      availableModels: [{ id: 'gemini-4-neon-high' }],
+    },
+  ];
+  const vLocalUnlogged = store.validateTask(
+    store.normalizeTask({
+      title: 'Blocked Unlogged Local Secondary',
+      project: projDir,
+      agents: [
+        { name: 'backend', nickId: 'ag-default', model: 'gemini-4-carbon-high', mission: 'Build API' },
+        { name: 'worker2', nickId: 'ag-local-unlogged-2', model: 'gemini-4-neon-high', mission: 'Verify UI' },
+      ],
+    }),
+    null,
+    localUnloggedOnlyCatalog
+  );
+  assert.strictEqual(vLocalUnlogged.ok, false);
+  assert.ok(vLocalUnlogged.errors.some((e) => /cửa sổ phụ/.test(e)));
 
   const loggedDualCatalog = syntheticCatalog.map((n) =>
     n.id === 'ag-ck-high' ? { ...n, loggedIn: true, canPin: true } : n
@@ -233,6 +272,7 @@ test('availableNickModels & readyQuotaPct support UI ready-threshold range slide
       cockpitReady: true,
       canActivate: true,
       canSwitchAndPin: true,
+      canAutoSeedWindow: true,
       readyQuotaPct: 80,
       loggedIn: false,
       canPin: false,

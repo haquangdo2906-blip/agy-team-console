@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="description" content="AGY Team Console v0.8.0 — Command Deck điều phối đa tài khoản Antigravity &amp; GPT · Codex, cụm khởi chạy 1 chạm AG Agent gốc · AG IDE · AG CLI, Hàng đợi 2 tầng đẩy thẳng Chat AG và cảnh báo đa cửa sổ Google trên Windows x64." />
-  <title>AGY Team Console v0.8.0 — Command Deck điều phối đa nick &amp; đội Agent cho Antigravity</title>
+  <meta name="description" content="AGY Team Console v1.0.0 — Command Deck kiến trúc 5 tầng điều phối đa tài khoản Antigravity &amp; GPT · Codex, tự động bơm OAuth và đẩy song song đa cửa sổ AG, Cockpit WebSocket realtime và theo dõi phiên trực tiếp trên Windows x64." />
+  <title>AGY Team Console v1.0.0 — Command Deck điều phối đa nick &amp; đẩy song song đa cửa sổ Antigravity</title>
   <style>
     :root {
       color-scheme: dark;
@@ -989,7 +989,7 @@
           </span>
           <span>AGY Team Console</span>
         </a>
-        <span class="ver-badge">v0.8.0 · Windows x64</span>
+        <span class="ver-badge">v1.0.0 · Windows x64</span>
       </div>
       <nav class="header-nav" aria-label="Điều hướng chính">
         <a class="nav-link" href="#capabilities">Năng lực cốt lõi</a>
@@ -1008,9 +1008,9 @@
     <section class="hero">
       <div class="container hero-grid">
         <div class="hero-copy">
-          <h1>Command Deck điều phối đa nick &amp; đẩy thẳng Chat Antigravity.</h1>
+          <h1>Command Deck điều phối đa nick &amp; đẩy song song đa cửa sổ Antigravity.</h1>
           <p class="hero-lead">
-            Khởi chạy 1 chạm <strong>AG Agent gốc · AG IDE · AG CLI</strong>, kích hoạt tài khoản qua <strong>Cockpit Tools</strong>, điều phối <strong>Hàng đợi 2 tầng</strong> theo gói <strong>ULTRA / PRO / PLUS / FREE</strong>, và <strong>đẩy thẳng lệnh</strong> vào khung chat Antigravity hoặc tách luồng cửa sổ Google song song.
+            Kiến trúc <strong>5 tầng mô-đun</strong>: tự động bơm OAuth vào <code>state.vscdb</code> và <strong>đẩy thẳng song song đa cửa sổ AG</strong> chỉ với 1 chạm, đồng bộ hạn mức thời gian thực qua <strong>Cockpit WebSocket &amp; Automation</strong>, bảo vệ xoay vòng <code>refresh_token</code> cho <strong>GPT · Codex</strong>, và tự động cập nhật trạng thái phiên <code>RUNNING → IDLE</code>.
           </p>
 
           <div class="cta-row">
@@ -1031,7 +1031,7 @@
           <div class="sha-panel" aria-label="Kiểm chứng mã băm bản phát hành">
             <div class="sha-top">
               <div class="sha-pkg" id="pkg-title">
-                AGY-Team-Console-win32-x64.zip <span>· v0.8.0 · ~151.4 MB</span>
+                AGY-Team-Console-win32-x64.zip <span>· v1.0.0 · ~151.4 MB</span>
               </div>
               <button type="button" class="copy-btn" id="copy-sha-btn" aria-live="polite">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1048,14 +1048,14 @@
           </div>
         </div>
 
-        <div class="stage-wrapper" aria-label="Bản dựng giao diện AGY Team Console v0.8.0">
+        <div class="stage-wrapper" aria-label="Bản dựng giao diện AGY Team Console v1.0.0">
           <div class="console-stage">
             <div class="stage-chrome">
               <div class="chrome-title">
                 <span class="chrome-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-                <span>AGY Team Console · Command Deck v0.8</span>
+                <span>AGY Team Console · Command Deck v1.0</span>
               </div>
-              <span class="chrome-status">AG Trực tiếp · AG Agent · IDE · CLI</span>
+              <span class="chrome-status">WS Realtime · Đẩy song song 2 cửa sổ</span>
             </div>
 
             <div class="cockpit-card">
@@ -1156,10 +1156,10 @@
                 <path d="M3 10h18" />
                 <path d="M9 15h6" />
               </svg>
-              <h3>Kích hoạt thật Cockpit Tools &amp; Gộp GPT · Codex</h3>
+              <h3>Cockpit WebSocket Realtime &amp; Làm mới hạn mức thật</h3>
             </div>
             <p>
-              Nối trực tiếp giao thức <strong>Cockpit Tools</strong> để <code>Kích hoạt</code> làm nick chính hoặc <code>Mở cửa sổ</code> song song; gộp thống nhất <code>GPT · Codex</code>, lọc thanh trượt ngưỡng sẵn sàng (<code>0%–90%</code>) và đối chiếu lưới hạn mức 2×2.
+              Giữ kết nối <strong>Cockpit Tools WebSocket</strong> thường trực để nhận <code>event.data_changed</code> / <code>event.account_switched</code> tức thì, hỗ trợ <code>request.automation</code> làm mới hạn mức thật và gộp thống nhất <strong>GPT · Codex</strong> kèm thanh trượt ngưỡng sẵn sàng (<code>0%–90%</code>).
             </p>
           </article>
 
@@ -1171,10 +1171,10 @@
                 <rect x="3" y="13" width="8" height="8" rx="1.5" />
                 <rect x="13" y="13" width="8" height="8" rx="1.5" />
               </svg>
-              <h3>Hàng đợi 2 tầng &amp; Cảnh báo đa cửa sổ Google</h3>
+              <h3>Tự động bơm OAuth &amp; Đẩy song song đa cửa sổ AG</h3>
             </div>
             <p>
-              Hiển thị rõ từng <code>@agent</code> đi kèm email Nick, gói <code>ULTRA</code> / <code>PRO</code> / <code>PLUS</code> / <code>FREE</code> và <code>%</code> hạn mức thật; tự hiện nút <code>Copy riêng AG #2</code> và chỉ dẫn thông minh khi ghép 2 tài khoản Google song song.
+              Khi ghép 2+ nick Google Cockpit (<code>canAutoSeedWindow</code>), hệ thống tự mã hoá Protobuf vào <code>state.vscdb</code> qua <code>node:sqlite</code>, mở cửa sổ cô lập theo từng email và <strong>bơm thẳng prompt song song</strong> vào cả cửa sổ chính lẫn các <code>secondarySessions</code>.
             </p>
           </article>
 
@@ -1183,10 +1183,10 @@
               <svg class="cap-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M4 3l16 8-7.5 2.5L10 21 4 3z" />
               </svg>
-              <h3>Đẩy thẳng Chat AG &amp; Văn phòng 3D Giảm lag GPU</h3>
+              <h3>Kiến trúc 5 tầng &amp; Session Watcher tự động</h3>
             </div>
             <p>
-              Tự động dò <strong>Antigravity Daemon</strong> cục bộ để bơm thẳng lệnh vào cả chat mới lẫn phiên chat hiện có; tích hợp nút <code>Giảm lag: Bật</code> (DPI 1x, ~45 FPS, tự nghỉ GPU khi rời tab) và HUD <strong>Con trỏ Live</strong>.
+              Tách lớp sạch <code>core</code> · <code>providers</code> · <code>orchestrator</code> · <code>ipc</code> · <code>renderer</code>; <strong>Session Watcher</strong> theo dõi tiến độ <code>conversationId</code> &amp; <code>secondarySessions</code> để chuyển việc sang <code>done</code> khi hoàn tất, kèm <strong>Văn phòng 3D</strong> và HUD <strong>Con trỏ Live</strong>.
             </p>
           </article>
 
@@ -1196,20 +1196,20 @@
                 <path d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z" />
                 <path d="m9 12 2 2 4-4" />
               </svg>
-              <h3>Khởi chạy 1 chạm AG Agent gốc · AG IDE · AG CLI</h3>
+              <h3>Bảo vệ Refresh Token Codex &amp; Khởi chạy 1 chạm</h3>
             </div>
             <p>
-              Mở trực tiếp <strong>AG Agent gốc</strong>, <strong>AG IDE</strong> (tự gắn đúng thư mục code dự án) hoặc cửa sổ <strong>AG CLI</strong> (<code>agy</code>) ngay từ Topbar, hộp thoại Việc và thẻ Bề mặt gốc chuẩn Studio; an toàn tuyệt đối với Strict CSP <code>style-src 'self'</code>.
+              Sao lưu xoay vòng <code>refresh_token</code> vào kho <code>codex-vault</code> (<code>0o600</code>) trước khi chuyển <code>auth.json</code>, đồng bộ an toàn <code>AGENTS.md</code> / <code>rules</code> / <code>skills</code>, tách bạch <strong>GitHub CLI (gh)</strong> với <strong>Git trên IDE</strong> và khởi chạy <strong>AG Agent gốc · AG IDE · AG CLI</strong>.
             </p>
           </article>
         </div>
 
         <div class="v060-ledger">
           <div class="v060-summary">
-            <strong>Điểm mới bản v0.8.0:</strong> Cụm khởi chạy nhanh <strong>AG Agent gốc · AG IDE · AG CLI</strong> trên Topbar, Hộp thoại &amp; Thẻ bề mặt Studio · Hàng đợi 2 tầng kèm nút <strong>Copy riêng AG #2</strong> · Thanh chỉ dẫn thông minh khi ghép 2 tài khoản Google song song · Mốc chọn nhanh ngưỡng sẵn sàng (<code>&gt;0%</code> · <code>&gt;=30%</code> · <code>&gt;=60%</code> · <code>&gt;=80%</code>).
+            <strong>Điểm mới bản v1.0.0:</strong> Kiến trúc 5 tầng mô-đun · Tự động bơm OAuth Protobuf vào <code>state.vscdb</code> &amp; đẩy thẳng song song đa cửa sổ AG (Option 1) · Cockpit WebSocket realtime + nút <strong>Làm mới hạn mức thật</strong> · Kho bảo vệ <code>refresh_token</code> Codex · Session Watcher tự động chuyển <code>done</code>.
           </div>
           <a class="nav-link" href="https://github.com/haquangdo2906-blip/agy-team-console/releases/latest" target="_blank" rel="noopener noreferrer">
-            <span>Xem Release Notes v0.8.0 →</span>
+            <span>Xem Release Notes v1.0.0 →</span>
           </a>
         </div>
       </div>
@@ -1251,7 +1251,7 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <div>AGY Team Console v0.8.0 · Giấy phép MIT · Chạy cục bộ 100%, không thu thập dữ liệu.</div>
+      <div>AGY Team Console v1.0.0 · Giấy phép MIT · Chạy cục bộ 100%, không thu thập dữ liệu.</div>
       <div class="footer-links">
         <a href="https://github.com/haquangdo2906-blip/agy-team-console/releases/latest/download/AGY-Team-Console-win32-x64.zip">Tải bản .zip (~151.4 MB)</a>
         <a href="https://github.com/haquangdo2906-blip/agy-team-console" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
