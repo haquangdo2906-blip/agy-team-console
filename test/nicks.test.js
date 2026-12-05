@@ -295,4 +295,81 @@ test('availableNickModels & readyQuotaPct support UI ready-threshold range slide
   assert.strictEqual(adcManifest.agents.find((a) => a.name === 'oauth-worker').launchMechanism, 'swarm_worker');
   assert.strictEqual(adcManifest.agents.find((a) => a.name === 'adc-worker').launchMechanism, 'agy_adc_isolated');
   assert.strictEqual(prompt.buildSecondaryAgPrompt(agPlusAdcTask, 'models.json', dualInactiveCatalog), null);
+
+  // Case (e): Single local non-switchable `ag-profile` (`!canSwitchAndPin` / no `cockpitAccountId`, `isCurrent: false`) ->
+  // MUST get `primarySwarmNickId: null` and `ag_isolated_instance` + secondary window prompt (never sent to main session)!
+  const localOnlyProfDir = store.nickProfileDir('local-ag-only');
+  const localProfileCatalog = [
+    ...dualInactiveCatalog,
+    {
+      id: 'local-ag-only',
+      label: 'Local Isolated Window Only',
+      email: 'local.only@example.com',
+      provider: 'antigravity',
+      authMode: 'ag-profile',
+      profileDir: localOnlyProfDir,
+      cockpitAccountId: null,
+      planTier: 'PRO',
+      isCurrent: false,
+      readyState: 'ready',
+      isReady: true,
+      cockpitReady: false,
+      canActivate: false,
+      canSwitchAndPin: false,
+      readyQuotaPct: 100,
+      loggedIn: true,
+      canPin: true,
+      models: [{ id: 'gemini-4-carbon-high' }],
+      availableModels: [{ id: 'gemini-4-carbon-high' }],
+    },
+  ];
+
+  const singleLocalIsolatedTask = store.normalizeTask({
+    title: 'Single Local Non-Switchable AG Profile',
+    project: projDir,
+    agents: [{ name: 'iso-only', nickId: 'local-ag-only', model: 'gemini-4-carbon-high', mission: 'Run in isolated window' }],
+  });
+  const planSingleLocal = prompt.planTaskAgExecution(singleLocalIsolatedTask, localProfileCatalog);
+  assert.deepStrictEqual(planSingleLocal, {
+    primarySwarmNickId: null,
+    isolatedWindowNickIds: ['local-ag-only'],
+  });
+  const vSingleLocal = store.validateTask(singleLocalIsolatedTask, null, localProfileCatalog);
+  assert.strictEqual(vSingleLocal.ok, true, vSingleLocal.errors.join('; '));
+  assert.strictEqual(vSingleLocal.hasSecondaryAgWindow, true);
+  const singleLocalPrompt = prompt.buildTaskPrompt(singleLocalIsolatedTask, 'models.json', localProfileCatalog);
+  const singleLocalManifest = JSON.parse(singleLocalPrompt.match(/AGY_EXECUTION_MANIFEST:\s*```json\s*([\s\S]*?)\s*```/)[1]);
+  assert.strictEqual(singleLocalManifest.agents[0].launchMechanism, 'ag_isolated_instance');
+  const singleLocalSecPrompt = prompt.buildSecondaryAgPrompt(singleLocalIsolatedTask, 'models.json', localProfileCatalog);
+  assert.ok(singleLocalSecPrompt && singleLocalSecPrompt.includes('@iso-only'));
+  assert.match(singleLocalSecPrompt, /local\.only@example\.com/);
+
+  // Converse: Single Cockpit switchable nick (`canSwitchAndPin && cockpitAccountId`, even when `loggedIn: true`) stays `swarm_worker`!
+  const loggedSwitchableCatalog = localProfileCatalog.map((n) =>
+    n.id === 'ag-ck-high' ? { ...n, loggedIn: true, canPin: true } : n
+  );
+  const singleLoggedCkTask = store.normalizeTask({
+    title: 'Single Logged-In But Switchable Cockpit Nick',
+    project: projDir,
+    agents: [{ name: 'ck-logged', nickId: 'ag-ck-high', model: 'gemini-4-neon-high', mission: 'Switch via Cockpit' }],
+  });
+  assert.deepStrictEqual(prompt.planTaskAgExecution(singleLoggedCkTask, loggedSwitchableCatalog), {
+    primarySwarmNickId: 'ag-ck-high',
+    isolatedWindowNickIds: [],
+  });
+  assert.strictEqual(prompt.buildSecondaryAgPrompt(singleLoggedCkTask, 'models.json', loggedSwitchableCatalog), null);
+
+  // Pairing `[local-ag-only, ag-ck-high]` (non-switchable listed FIRST) picks `ag-ck-high` as primary and keeps `local-ag-only` isolated!
+  const localFirstThenCkTask = store.normalizeTask({
+    title: 'Local Non-Switchable First + Cockpit Second',
+    project: projDir,
+    agents: [
+      { name: 'iso-first', nickId: 'local-ag-only', model: 'gemini-4-carbon-high', mission: 'Isolated' },
+      { name: 'ck-second', nickId: 'ag-ck-high', model: 'gemini-4-neon-high', mission: 'Main via Cockpit' },
+    ],
+  });
+  assert.deepStrictEqual(prompt.planTaskAgExecution(localFirstThenCkTask, localProfileCatalog), {
+    primarySwarmNickId: 'ag-ck-high',
+    isolatedWindowNickIds: ['local-ag-only'],
+  });
 });
