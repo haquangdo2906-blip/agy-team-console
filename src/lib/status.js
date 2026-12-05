@@ -21,12 +21,16 @@ const STATUS_CACHE_TTL_MS = 20000;
 
 let cachedStatusPayload = null;
 let cachedStatusAt = 0;
+let statusCacheGen = 0;
 let inflightStatusPromise = null;
+let inflightStatusGen = 0;
 
 function invalidateStatusCache() {
+  statusCacheGen += 1;
   cachedStatusPayload = null;
   cachedStatusAt = 0;
   inflightStatusPromise = null;
+  inflightStatusGen = 0;
 }
 
 function findSecondaryUserRoot() {
@@ -740,7 +744,7 @@ async function computeAllStatus() {
     appSignedIn('Antigravity'),
   ]);
   const byomAccounts = { ok: true, accounts: [], pool: null };
-  const byomGateway = { ok: false, running: false };
+  const byomGateway = await getByomGateway();
   const surfaces = buildSurfaces({
     agy,
     byomAccounts,
@@ -763,22 +767,31 @@ function getAllStatus(options = {}) {
   if (allowCache && cachedStatusPayload && Date.now() - cachedStatusAt < STATUS_CACHE_TTL_MS) {
     return Promise.resolve(cachedStatusPayload);
   }
-  if (allowCache && inflightStatusPromise) {
+  if (allowCache && inflightStatusPromise && inflightStatusGen === statusCacheGen) {
     return inflightStatusPromise;
   }
-  const runPromise = computeAllStatus().then((res) => {
-    if (allowCache || opts.force) {
-      cachedStatusPayload = res;
-      cachedStatusAt = Date.now();
-    }
-    return res;
-  }).finally(() => {
-    if (inflightStatusPromise === runPromise) {
-      inflightStatusPromise = null;
-    }
-  });
+  if (opts.force) {
+    // Advance cache generation so an older in-flight probe cannot overwrite newer forced data.
+    statusCacheGen += 1;
+  }
+  const probeGen = statusCacheGen;
+  const runPromise = computeAllStatus()
+    .then((res) => {
+      if (probeGen === statusCacheGen && (allowCache || opts.force)) {
+        cachedStatusPayload = res;
+        cachedStatusAt = Date.now();
+      }
+      return res;
+    })
+    .finally(() => {
+      if (inflightStatusPromise === runPromise) {
+        inflightStatusPromise = null;
+        inflightStatusGen = 0;
+      }
+    });
   if (allowCache) {
     inflightStatusPromise = runPromise;
+    inflightStatusGen = probeGen;
   }
   return runPromise;
 }

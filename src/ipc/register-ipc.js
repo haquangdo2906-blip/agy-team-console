@@ -398,26 +398,31 @@ function registerIpc(ctx = {}) {
   handleIpc('app:snapshot', async (_e, opts = {}) => {
     const safeOpts = opts && typeof opts === 'object' ? opts : {};
     const force = Boolean(safeOpts.force);
-    const [statusData, agInfoData, modelsData, nickCatalogData, tasksData, conversationsData] = await Promise.all([
+    const settled = await Promise.allSettled([
       status.getAllStatus({ force }),
       buildAgInfoResponse(),
       buildModelsLoadResponse(safeOpts),
       buildNickCatalogResponse(),
       safeOpts.includeTasks
-        ? Promise.resolve(store.loadTasks().map((t) => multiDispatch.healTaskConversationPath(t)))
+        ? Promise.resolve().then(() => store.loadTasks().map((t) => multiDispatch.healTaskConversationPath(t)))
         : Promise.resolve(undefined),
       safeOpts.includeConversations
         ? buildAgConversationsResponse(safeOpts.conversationsDir || null)
         : Promise.resolve(undefined),
     ]);
-    return {
-      status: statusData,
-      agInfo: agInfoData,
-      models: modelsData,
-      nickCatalog: nickCatalogData,
-      ...(tasksData !== undefined ? { tasks: tasksData } : {}),
-      ...(conversationsData !== undefined ? { conversations: conversationsData } : {}),
-    };
+    const names = ['status', 'agInfo', 'models', 'nickCatalog', 'tasks', 'conversations'];
+    const errors = {};
+    const out = {};
+    settled.forEach((entry, idx) => {
+      const key = names[idx];
+      if (entry.status === 'fulfilled') {
+        if (entry.value !== undefined) out[key] = entry.value;
+      } else {
+        errors[key] = redactSafe(entry.reason && entry.reason.message ? entry.reason.message : String(entry.reason || 'Snapshot slice failed'));
+      }
+    });
+    if (Object.keys(errors).length) out.errors = errors;
+    return out;
   });
 
   handleIpc('status:all', (_e, opts = {}) => status.getAllStatus(opts && typeof opts === 'object' ? opts : {}));
@@ -425,8 +430,12 @@ function registerIpc(ctx = {}) {
   handleIpc('models:load', (_e, opts = {}) => buildModelsLoadResponse(opts));
   handleIpc('models:refreshPrompt', () => promptBuilder.buildRefreshModelsPrompt(store.FILES.models));
   handleIpc('models:refreshLive', async () => {
+    const prev = store.loadModels();
     const p = await status.refreshModelsLive(store.FILES.models);
-    return { ok: true, count: p.models.length, capturedAt: p.capturedAt };
+    const updated =
+      p.capturedAt !== prev.capturedAt ||
+      JSON.stringify(p.models || []) !== JSON.stringify(prev.models || []);
+    return { ok: true, count: p.models.length, capturedAt: p.capturedAt, updated };
   });
 
   handleIpc('nicks:catalog', () => buildNickCatalogResponse());

@@ -13,8 +13,21 @@
   const { $, toast, getBridgeFn, callBridge } = store;
   const S = store.state;
   let inflightRefresh = null;
+  let pendingForceRefresh = false;
+  let refreshReqSeq = 0;
+  let latestAppliedRefreshSeq = 0;
   let lastRefreshAt = 0;
-  let catalogRefreshTimer = null;
+  let pendingHiddenCatalogSync = false;
+  let isBootingTasks = true;
+  const bootProgressQueue = [];
+
+  function flushBootTaskProgress() {
+    isBootingTasks = false;
+    while (bootProgressQueue.length > 0) {
+      const evtPayload = bootProgressQueue.shift();
+      if (evtPayload) store.applyTaskProgressPayload(evtPayload);
+    }
+  }
 
   function view(name) {
     S.view = name;
@@ -117,6 +130,7 @@
   async function loadTasks() {
     const list = await callBridge('listTasks');
     S.tasks = Array.isArray(list) ? list : [];
+    flushBootTaskProgress();
     if (S.current && S.current.id && !S.dirty) {
       const match = S.tasks.find((t) => t.id === S.current.id);
       if (match) {
@@ -144,6 +158,7 @@
     }
     if (Array.isArray(snap.tasks)) {
       S.tasks = snap.tasks;
+      flushBootTaskProgress();
       if (S.current && S.current.id && !S.dirty) {
         const match = S.tasks.find((t) => t.id === S.current.id);
         if (match) {
@@ -163,30 +178,41 @@
 
   async function refreshStatus(opts = {}) {
     const force = Boolean(opts && opts.force);
-    if (!force && inflightRefresh) return inflightRefresh;
+    if (inflightRefresh) {
+      if (force) pendingForceRefresh = true;
+      return inflightRefresh;
+    }
+    const seq = ++refreshReqSeq;
     const runPromise = (async () => {
       try {
         const snapFn = getBridgeFn('appSnapshot');
         if (snapFn) {
           const snap = await snapFn({ force });
-          applySnapshotPayload(snap);
+          if (seq >= latestAppliedRefreshSeq) {
+            latestAppliedRefreshSeq = seq;
+            applySnapshotPayload(snap);
+            lastRefreshAt = Date.now();
+          }
         } else {
           const agFn = getBridgeFn('agInfo');
           const [st, agInfo] = await Promise.all([
             callBridge('statusAll'),
             agFn ? agFn().catch(() => null) : Promise.resolve(null),
           ]);
-          S.status = st;
-          if (agInfo && typeof agInfo === 'object') {
-            S.ag = agInfo;
-          }
           const m = await callBridge('loadModels', { byom: st ? st.byomAccounts : undefined });
-          S.models = Array.isArray(m && m.models) ? m.models.filter((x) => !store.isLegacyRemovedModel(x)) : [];
-          S.available = Array.isArray(m && m.available) ? m.available.filter((x) => !store.isLegacyRemovedModel(x)) : [];
-          S.capturedAt = (m && m.capturedAt) || S.capturedAt;
-          await loadNickCatalog();
+          if (seq >= latestAppliedRefreshSeq) {
+            latestAppliedRefreshSeq = seq;
+            S.status = st;
+            if (agInfo && typeof agInfo === 'object') {
+              S.ag = agInfo;
+            }
+            S.models = Array.isArray(m && m.models) ? m.models.filter((x) => !store.isLegacyRemovedModel(x)) : [];
+            S.available = Array.isArray(m && m.available) ? m.available.filter((x) => !store.isLegacyRemovedModel(x)) : [];
+            S.capturedAt = (m && m.capturedAt) || S.capturedAt;
+            await loadNickCatalog();
+            lastRefreshAt = Date.now();
+          }
         }
-        lastRefreshAt = Date.now();
         syncAllViews();
         if (S.view === 'accounts') {
           await accountsView.renderAccounts();
@@ -195,9 +221,13 @@
         // ignore transient status errors
       } finally {
         if (inflightRefresh === runPromise) inflightRefresh = null;
+        if (pendingForceRefresh) {
+          pendingForceRefresh = false;
+          await refreshStatus({ force: true });
+        }
       }
     })();
-    if (!force) inflightRefresh = runPromise;
+    inflightRefresh = runPromise;
     return runPromise;
   }
 
@@ -288,22 +318,26 @@
     });
   }
 
-  function scheduleCatalogRefresh() {
-    clearTimeout(catalogRefreshTimer);
-    catalogRefreshTimer = setTimeout(() => {
-      catalogRefreshTimer = null;
-      refreshStatus({ force: true });
-    }, 220);
-  }
+  const isHiddenDoc = () => typeof document !== 'undefined' && document.hidden === true;
 
   function bindRealtimeStateEvents() {
     store.bindStateEvents({
-      onCatalogRefresh: () => scheduleCatalogRefresh(),
+      onCatalogRefresh: () => {
+        if (isHiddenDoc()) {
+          pendingHiddenCatalogSync = true;
+          return;
+        }
+        pendingHiddenCatalogSync = false;
+        refreshStatus({ force: true });
+      },
       onAccountSwitched: (payload) => {
         const who = payload && (payload.email || payload.switchedTo || payload.accountId);
         if (who) toast(`Cockpit Tools đã chuyển sang "${who}".`);
       },
-      onTaskProgress: () => syncAllViews(),
+      onTaskProgress: (payload) => {
+        if (isBootingTasks && payload) bootProgressQueue.push(payload);
+        syncAllViews();
+      },
       onError: (payload) => {
         if (payload && payload.message) toast(payload.message);
       },
@@ -336,13 +370,24 @@
 
     const snapFn = getBridgeFn('appSnapshot');
     if (snapFn) {
+      let snap = null;
       try {
-        const snap = await snapFn({ includeTasks: true, includeConversations: true });
-        applySnapshotPayload(snap);
-        lastRefreshAt = Date.now();
-        syncAllViews();
+        snap = await snapFn({ includeTasks: true, includeConversations: true });
       } catch {
-        await refreshStatus();
+        snap = null;
+      }
+      if (snap && typeof snap === 'object') {
+        applySnapshotPayload(snap);
+        if (snap.status || snap.nickCatalog || snap.models) lastRefreshAt = Date.now();
+      }
+      const recoveries = [];
+      if (!snap || !snap.status || !snap.nickCatalog) recoveries.push(refreshStatus({ force: true }));
+      if (!snap || !Array.isArray(snap.tasks)) recoveries.push(loadTasks());
+      if (!snap || !snap.conversations) recoveries.push(loadAgConversations(S.ag.conversationsDir));
+      if (recoveries.length) {
+        await Promise.all(recoveries);
+      } else {
+        syncAllViews();
       }
     } else {
       const agInfoFn = getBridgeFn('agInfo');
@@ -355,19 +400,32 @@
     root.__agyInitReady = true;
     if (typeof globalThis !== 'undefined') globalThis.__agyInitReady = true;
 
+    const shouldApplyLiveModels = (liveRes, prevCapturedAt, prevCount) => {
+      if (!liveRes || typeof liveRes !== 'object') return false;
+      if (liveRes.updated === true) return true;
+      if (liveRes.capturedAt && prevCapturedAt && liveRes.capturedAt !== prevCapturedAt) return true;
+      if (typeof liveRes.count === 'number' && liveRes.count !== prevCount) return true;
+      return false;
+    };
+
     try {
+      const prevCapturedAt = S.capturedAt;
+      const prevCount = S.models.length;
       const liveRes = await callBridge('refreshModelsLive');
-      if (liveRes && (liveRes.updated || (typeof liveRes.count === 'number' && liveRes.count > 0 && liveRes.count !== S.models.length))) {
+      if (shouldApplyLiveModels(liveRes, prevCapturedAt, prevCount)) {
         await refreshStatus({ force: true });
       }
     } catch {
       // keep cached models snapshot
     }
 
-    const isHiddenDoc = () => typeof document !== 'undefined' && document.hidden === true;
     if (typeof document.addEventListener === 'function') {
       document.addEventListener('visibilitychange', () => {
-        if (!isHiddenDoc() && Date.now() - lastRefreshAt > 45000) {
+        if (isHiddenDoc()) return;
+        if (pendingHiddenCatalogSync) {
+          pendingHiddenCatalogSync = false;
+          refreshStatus({ force: true });
+        } else if (Date.now() - lastRefreshAt > 45000) {
           refreshStatus();
         }
       });
@@ -377,9 +435,11 @@
     }, 120000);
     setInterval(() => {
       if (isHiddenDoc()) return;
+      const prevCapturedAt = S.capturedAt;
+      const prevCount = S.models.length;
       callBridge('refreshModelsLive')
         .then((res) => {
-          if (res && (res.updated || res.count > 0)) return refreshStatus({ force: true });
+          if (shouldApplyLiveModels(res, prevCapturedAt, prevCount)) return refreshStatus({ force: true });
           return null;
         })
         .catch(() => {});

@@ -146,61 +146,78 @@
     const titleText = t.title || i18n.tx(S.lang, 'Việc chưa đặt tên', '(chưa đặt tên)');
 
     return h(
-      'div',
+      'article',
       {
         class: `card ${S.current && S.current.id === t.id ? 'selected' : ''} ${hasAlert ? 'has-nick-alert' : ''}`.trim(),
-        tabindex: '0',
-        role: 'button',
         'data-task-id': t.id || '',
-        'aria-label': `${titleText} — ${i18n.statusLabel(t.status, S.lang)}`,
-        onclick: activateCard,
-        onkeydown: (e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            activateCard();
-          }
+        onclick: (e) => {
+          if (e && e.target && typeof e.target.closest === 'function' && e.target.closest('button')) return;
+          activateCard();
         },
       },
       h(
-        'div',
-        { class: 'card-top' },
-        h(
-          'span',
-          { class: 'row' },
-          h('span', { class: 'card-status-dot', 'aria-hidden': 'true' }),
-          h('span', { class: 'card-tag' }, i18n.statusLabel(t.status, S.lang)),
-          livePill,
-          hasAlert ? badge(i18n.tx(S.lang, '0% / Xác minh', 'Kiểm tra nick'), 'bad') : null
-        ),
-        h('span', { class: 'card-time' }, i18n.fmtTime(t.updatedAt))
-      ),
-        h('div', { class: 'card-title' }, titleText),
+        'button',
+        {
+          type: 'button',
+          class: 'card-main-btn',
+          'aria-label': `${titleText} — ${i18n.statusLabel(t.status, S.lang)}`,
+          onclick: (e) => {
+            if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+            activateCard();
+          },
+        },
         h(
           'div',
-          { class: 'card-foot' },
+          { class: 'card-top' },
           h(
-            'div',
-            { class: 'card-foot-left' },
-            provWrap,
-            h('span', {}, `${agentsList.length} agent`),
-            nickPill
+            'span',
+            { class: 'row' },
+            h('span', { class: 'card-status-dot', 'aria-hidden': 'true' }),
+            h('span', { class: 'card-tag' }, i18n.statusLabel(t.status, S.lang)),
+            livePill,
+            hasAlert ? badge(i18n.tx(S.lang, '0% / Xác minh', 'Kiểm tra nick'), 'bad') : null
           ),
-          t.status === 'todo'
-            ? h(
-                'button',
-                {
-                  type: 'button',
-                  class: 'card-quick-dispatch',
-                  title: i18n.tx(S.lang, 'Đẩy thẳng kèo này lên Chat AG ngay', 'Đẩy ngay lên Chat AG'),
-                  onclick: (e) => {
-                    e.stopPropagation();
-                    quickDispatchTaskOnBoard(t, e.currentTarget);
-                  },
+          h('span', { class: 'card-time' }, i18n.fmtTime(t.updatedAt))
+        ),
+        h('div', { class: 'card-title' }, titleText)
+      ),
+      h(
+        'div',
+        { class: 'card-foot' },
+        h(
+          'div',
+          { class: 'card-foot-left' },
+          provWrap,
+          h('span', {}, `${agentsList.length} agent`),
+          nickPill
+        ),
+        t.status === 'todo'
+          ? h(
+              'button',
+              {
+                type: 'button',
+                class: 'card-quick-dispatch',
+                title: i18n.tx(S.lang, 'Đẩy thẳng kèo này lên Chat AG ngay', 'Đẩy ngay lên Chat AG'),
+                onclick: (e) => {
+                  e.stopPropagation();
+                  quickDispatchTaskOnBoard(t, e.currentTarget);
                 },
-                i18n.tx(S.lang, 'Đẩy AG', 'Đẩy AG')
-              )
-            : h('span', { class: 'card-open-hint' }, i18n.tx(S.lang, 'Chi tiết', 'Chi tiết'))
-        )
+              },
+              i18n.tx(S.lang, 'Đẩy AG', 'Đẩy AG')
+            )
+          : h(
+              'button',
+              {
+                type: 'button',
+                class: 'card-open-hint card-open-btn',
+                onclick: (e) => {
+                  e.stopPropagation();
+                  activateCard();
+                },
+              },
+              i18n.tx(S.lang, 'Chi tiết', 'Chi tiết')
+            )
+      )
     );
   }
 

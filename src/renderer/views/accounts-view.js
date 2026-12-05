@@ -824,17 +824,34 @@
     const addNickBtn = $('#ck-btn-add-nick');
     const parallelBlock = $('#parallel-setup-block');
     const closeParallelBtn = $('#btn-close-parallel');
+    let parallelFocusTimer = null;
+    const setParallelOpen = (open, { returnFocus = false } = {}) => {
+      if (!parallelBlock) return;
+      clearTimeout(parallelFocusTimer);
+      parallelFocusTimer = null;
+      parallelBlock.hidden = !open;
+      if (addNickBtn) {
+        addNickBtn.classList.toggle('active', open);
+        addNickBtn.setAttribute('aria-expanded', String(open));
+      }
+      if (open) {
+        parallelBlock.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        parallelFocusTimer = setTimeout(() => {
+          parallelFocusTimer = null;
+          if (!parallelBlock.hidden) {
+            const visibleInput = parallelBlock.querySelector('.nick-fields:not([hidden]) input');
+            if (visibleInput) visibleInput.focus();
+          }
+        }, 180);
+      } else if (returnFocus && addNickBtn) {
+        addNickBtn.focus();
+      }
+    };
     if (addNickBtn) {
+      if (parallelBlock) addNickBtn.setAttribute('aria-expanded', String(!parallelBlock.hidden));
       addNickBtn.addEventListener('click', () => {
         if (parallelBlock) {
-          const nextOpen = parallelBlock.hidden;
-          parallelBlock.hidden = !nextOpen;
-          addNickBtn.classList.toggle('active', nextOpen);
-          if (nextOpen) {
-            parallelBlock.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            const visibleInput = parallelBlock.querySelector('.nick-fields:not([hidden]) input');
-            if (visibleInput) setTimeout(() => visibleInput.focus(), 180);
-          }
+          setParallelOpen(parallelBlock.hidden);
         } else {
           const form = $('#nick-form');
           if (form) {
@@ -846,10 +863,7 @@
       });
     }
     if (closeParallelBtn && parallelBlock) {
-      closeParallelBtn.addEventListener('click', () => {
-        parallelBlock.hidden = true;
-        if (addNickBtn) addNickBtn.classList.remove('active');
-      });
+      closeParallelBtn.addEventListener('click', () => setParallelOpen(false, { returnFocus: true }));
     }
 
     const cockpitBtn = $('#ck-btn-open-cockpit');
