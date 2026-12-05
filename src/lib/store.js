@@ -687,20 +687,38 @@ function inspectTaskAgNicks(taskOrAgents, nickCatalog = null) {
     : [];
   const nickMap = toNickMap(nickCatalog);
   const distinctAgNickIds = new Set();
+  const orderedOauthNicks = [];
   let hasCurrentAg = false;
   for (const a of agents) {
     if (!a || !a.nickId) continue;
     const nick = nickMap ? nickMap.get(a.nickId) : null;
     if (nick) {
       if (!isAntigravityNick(nick)) continue;
-      distinctAgNickIds.add(String(nick.id));
+      const id = String(nick.id);
+      if (!distinctAgNickIds.has(id)) {
+        distinctAgNickIds.add(id);
+        orderedOauthNicks.push(nick);
+      }
       if (nick.isCurrent === true) hasCurrentAg = true;
     } else if (a.nickId === 'ag-default' || /^ag-ck-/i.test(String(a.nickId))) {
-      distinctAgNickIds.add(String(a.nickId));
-      if (a.nickId === 'ag-default') hasCurrentAg = true;
+      const id = String(a.nickId);
+      if (!distinctAgNickIds.has(id)) {
+        distinctAgNickIds.add(id);
+        orderedOauthNicks.push({ id, isCurrent: id === 'ag-default' });
+      }
+      if (id === 'ag-default') hasCurrentAg = true;
     }
   }
-  return { distinctAgNickIds, hasCurrentAg };
+  const hasPrimaryEligible = orderedOauthNicks.some(
+    (n) => Boolean(n && (n.isCurrent === true || String(n.id) === 'ag-default' || (n.canSwitchAndPin && n.cockpitAccountId)))
+  );
+  const isolatedCount =
+    orderedOauthNicks.length === 0
+      ? 0
+      : hasPrimaryEligible
+      ? orderedOauthNicks.length - 1
+      : orderedOauthNicks.length;
+  return { distinctAgNickIds, hasCurrentAg, hasSecondaryAgWindow: isolatedCount > 0 };
 }
 
 function validateTask(t, availableIds = null, nickCatalog = null) {
@@ -804,7 +822,7 @@ function validateTask(t, availableIds = null, nickCatalog = null) {
     ok: errors.length === 0,
     errors,
     distinctAgCount: agCtx.distinctAgNickIds.size,
-    hasSecondaryAgWindow: agCtx.distinctAgNickIds.size >= 2,
+    hasSecondaryAgWindow: agCtx.hasSecondaryAgWindow,
   };
 }
 

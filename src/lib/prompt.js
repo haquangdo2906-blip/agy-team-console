@@ -28,6 +28,13 @@ function isAgOauthWindowNick(nick) {
   return prov === 'antigravity' || prov === 'gemini' || prov === 'claude';
 }
 
+function canUsePrimarySwarmWindow(nick) {
+  if (!nick || typeof nick !== 'object') return false;
+  if (nick.isCurrent === true) return true;
+  if (String(nick.id || '').trim() === 'ag-default') return true;
+  return Boolean(nick.canSwitchAndPin && nick.cockpitAccountId);
+}
+
 function planFromResolvedPairs(resolvedPairs = []) {
   const orderedOauthNicks = [];
   const distinctAgNickIds = new Set();
@@ -43,22 +50,17 @@ function planFromResolvedPairs(resolvedPairs = []) {
   if (orderedOauthNicks.length === 0) {
     return { primarySwarmNickId: null, isolatedWindowNickIds: [], distinctAgNickIds };
   }
-  if (orderedOauthNicks.length === 1) {
-    return {
-      primarySwarmNickId: String(orderedOauthNicks[0].id),
-      isolatedWindowNickIds: [],
-      distinctAgNickIds,
-    };
-  }
 
+  const eligiblePrimary = orderedOauthNicks.filter((n) => canUsePrimarySwarmWindow(n));
   const primaryNick =
-    orderedOauthNicks.find((n) => n.isCurrent === true) ||
-    orderedOauthNicks.find((n) => String(n.id) === 'ag-default') ||
-    orderedOauthNicks[0];
+    eligiblePrimary.find((n) => n.isCurrent === true) ||
+    eligiblePrimary.find((n) => String(n.id).trim() === 'ag-default') ||
+    eligiblePrimary[0] ||
+    null;
 
-  const primarySwarmNickId = String(primaryNick.id);
+  const primarySwarmNickId = primaryNick ? String(primaryNick.id).trim() : null;
   const isolatedWindowNickIds = orderedOauthNicks
-    .map((n) => String(n.id))
+    .map((n) => String(n.id).trim())
     .filter((id) => id !== primarySwarmNickId);
 
   return {
@@ -132,6 +134,9 @@ function launchMechanismForNick(nickOrMode, context = {}) {
     if (nickId && activePlan.primarySwarmNickId && nickId === activePlan.primarySwarmNickId) {
       return 'swarm_worker';
     }
+    if (isObj && isAgProfileOrCk && !canUsePrimarySwarmWindow(nickOrMode)) {
+      return 'ag_isolated_instance';
+    }
   }
 
   let distinctCount = null;
@@ -144,6 +149,9 @@ function launchMechanismForNick(nickOrMode, context = {}) {
   }
 
   if (distinctCount !== null) {
+    if (isObj && isAgProfileOrCk && !canUsePrimarySwarmWindow(nickOrMode)) {
+      return 'ag_isolated_instance';
+    }
     if (distinctCount === 1) return 'swarm_worker';
     if (distinctCount >= 2) {
       const hasCurrentAg = Boolean(ctx.hasCurrentAg);
@@ -155,7 +163,7 @@ function launchMechanismForNick(nickOrMode, context = {}) {
   }
 
   if (isAgProfileOrCk) {
-    if (isObj && (nickOrMode.isCurrent === true || (nickOrMode.canSwitchAndPin && !nickOrMode.loggedIn))) {
+    if (isObj && canUsePrimarySwarmWindow(nickOrMode)) {
       return 'swarm_worker';
     }
     return 'ag_isolated_instance';
@@ -361,6 +369,7 @@ function buildRefreshModelsPrompt(modelsPath) {
 }
 
 module.exports = {
+  canUsePrimarySwarmWindow,
   planTaskAgExecution,
   launchMechanismForNick,
   buildTaskPrompt,
