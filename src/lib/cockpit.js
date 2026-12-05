@@ -638,7 +638,7 @@ function syncCurrentAccountSelection(accounts, { wsCurrentId = null, currentJson
     } else if (indexCurrentId && findById(indexCurrentId)) {
       resolvedId = indexCurrentId;
     } else {
-      resolvedId = wsCurrentId || (currentJsonMeta && currentJsonMeta.accountId) || indexCurrentId || null;
+      resolvedId = (currentJsonMeta && currentJsonMeta.accountId) || indexCurrentId || null;
     }
   }
 
@@ -718,16 +718,12 @@ function readAccountsSqliteFallback(cockpitDir) {
   }
 }
 
-function normalizeLiveAccountMetadata(rawAcc, currentAccountId) {
+function normalizeLiveAccountMetadata(rawAcc) {
   if (!rawAcc || typeof rawAcc !== 'object') return null;
   const id = String(rawAcc.id || rawAcc.account_id || '').trim();
   if (!id) return null;
   const disabled = Boolean(rawAcc.disabled);
-  const isCurrent = disabled
-    ? false
-    : currentAccountId
-    ? id === currentAccountId
-    : Boolean(rawAcc.is_current === true);
+  const isCurrent = disabled ? false : Boolean(rawAcc.is_current === true);
   const tierRaw =
     rawAcc.subscription_tier != null && String(rawAcc.subscription_tier).trim()
       ? String(rawAcc.subscription_tier).trim()
@@ -765,13 +761,16 @@ async function getLiveCockpitAccounts(options = {}) {
       const seen = new Set();
       const rawAccounts = [];
       for (const item of rawList) {
-        const clean = normalizeLiveAccountMetadata(item, wsCurrentId);
+        const clean = normalizeLiveAccountMetadata(item);
         if (!clean || seen.has(clean.id)) continue;
         seen.add(clean.id);
         rawAccounts.push(clean);
       }
-      const needsDiskFallback =
-        !wsCurrentId && !rawAccounts.some((a) => !a.disabled && a.is_current === true);
+      const validWsCurrent = Boolean(
+        wsCurrentId && rawAccounts.some((a) => !a.disabled && a.id === wsCurrentId)
+      );
+      const hasValidFlagged = rawAccounts.some((a) => !a.disabled && a.is_current === true);
+      const needsDiskFallback = !validWsCurrent && !hasValidFlagged;
       const currentJsonMeta = needsDiskFallback ? readCurrentAccountJsonMeta(cockpitDir) : null;
       const indexCurrentId = needsDiskFallback ? readAccountIndexCurrentId(cockpitDir) : null;
       const synced = syncCurrentAccountSelection(rawAccounts, {
